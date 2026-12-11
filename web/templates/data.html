@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}每日数据 · InStock{% endblock %}
+{% block pagetitle %}每日数据（多源抓取）{% endblock %}
+{% block content %}
+<div class="notice">数据由 akshare / 东方财富抓取并缓存到本地数据库。若某数据源临时限流，将自动展示最近一次缓存并标注「缓存」。点击标签即可加载。</div>
+<div class="tabs" id="feedTabs">
+  {% for f in feeds %}
+  <div class="tab {% if loop.first %}active{% endif %}" data-key="{{ f.key }}" onclick="loadFeed('{{ f.key }}',this)" title="{{ f.note }}">{{ f.name }}</div>
+  {% endfor %}
+</div>
+<div class="card">
+  <h3 id="feedTitle">选择上方数据类别</h3>
+  <div id="feedMeta" class="muted tiny" style="margin-bottom:10px"></div>
+  <div id="feedBody"><div class="muted" style="padding:10px">点击上方标签加载数据。</div></div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+let firstLoaded=false;
+async function loadFeed(key,el){
+  if(el){document.querySelectorAll('#feedTabs .tab').forEach(t=>t.classList.remove('active')); el.classList.add('active');}
+  const title=(el?el.textContent:key);
+  document.getElementById('feedTitle').textContent=title;
+  document.getElementById('feedBody').innerHTML='<div class="loading"><span class="spinner"></span>抓取中（首次可能较慢，请稍候）…</div>';
+  document.getElementById('feedMeta').textContent='';
+  try{
+    const r=await api('/api/feed/'+key);
+    let meta = r.name+' · 共 '+(r.rows||0)+' 行';
+    if(r.updated_sec!=null) meta += ' · '+(r.stale?('缓存 '+Math.round(r.updated_sec/60)+' 分钟前'):'刚刚更新');
+    if(r.error) meta += ' · ⚠ '+r.error;
+    document.getElementById('feedMeta').textContent=meta;
+    if(!r.data||!r.data.length){ document.getElementById('feedBody').innerHTML='<div class="muted" style="padding:16px">暂无数据'+(r.error?('（'+esc(r.error)+'）'):'')+'。可稍后重试。</div>'; return; }
+    let maxRows = 300;
+    let h='<div class="table-wrap" style="max-height:600px"><table><thead><tr>';
+    r.columns.forEach(c=>h+='<th>'+esc(c)+'</th>');
+    h+='</tr></thead><tbody>';
+    r.data.slice(0,maxRows).forEach(row=>{
+      h+='<tr>';
+      r.columns.forEach(c=>{let v=row[c]; if(typeof v==='number')v=v.toFixed?v.toLocaleString('zh-CN',{maximumFractionDigits:3}):v; h+='<td>'+esc(v==null?'-':v)+'</td>';});
+      h+='</tr>';
+    });
+    h+='</tbody></table></div>';
+    if(r.rows>maxRows) h+='<div class="muted tiny" style="margin-top:8px">共 '+r.rows+' 行，仅显示前 '+maxRows+' 行。</div>';
+    document.getElementById('feedBody').innerHTML=h;
+  }catch(e){ document.getElementById('feedBody').innerHTML='<div class="err">加载失败：'+esc(e.message)+'</div>'; }
+}
+// auto-load first feed
+window.addEventListener('DOMContentLoaded',()=>{ const f=document.querySelector('#feedTabs .tab'); if(f){loadFeed(f.dataset.key, f);} });
+</script>
+{% endblock %}

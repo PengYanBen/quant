@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% block title %}智能选股 · InStock{% endblock %}
+{% block pagetitle %}智能选股{% endblock %}
+{% block content %}
+<div class="tabs">
+  <div class="tab active" onclick="switchTab('fund',this)">基本面 / 行情筛选</div>
+  <div class="tab" onclick="switchTab('tech',this)">技术策略扫描</div>
+  <div class="tab" onclick="switchTab('sig',this)">买卖信号扫描</div>
+</div>
+
+<div id="tab-fund">
+  <div class="card">
+    <h3>筛选条件</h3>
+    <div class="form-row">
+      <div class="field"><label>市盈率 PE 上限</label><input id="pe_max" type="number" placeholder="如 20"></div>
+      <div class="field"><label>市净率 PB 上限</label><input id="pb_max" type="number" placeholder="如 10"></div>
+      <div class="field"><label>换手率 ≥ (%)</label><input id="turnover_min" type="number" placeholder="如 3"></div>
+      <div class="field"><label>涨幅 ≥ (%)</label><input id="pct_min" type="number" placeholder="如 0"></div>
+      <div class="field"><label>股价下限</label><input id="price_min" type="number" placeholder="如 5"></div>
+      <div class="field"><label>股价上限</label><input id="price_max" type="number" placeholder="如 100"></div>
+      <div class="field"><label>流通市值 ≥ (亿)</label><input id="mv_min_yi" type="number" placeholder="如 50"></div>
+      <div class="field"><label>行业关键字</label><input id="industry" placeholder="如 银行"></div>
+    </div>
+    <button class="btn primary" onclick="runFund()">开始筛选</button>
+    <span class="muted tiny" style="margin-left:12px">基于实时行情快照（PE/PB/市值/换手/涨幅），即时返回，无需逐只抓取。</span>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <h3>结果 <span class="muted tiny" id="fundCount"></span></h3>
+    <div id="fundResult"><div class="muted" style="padding:10px">设置条件后点击“开始筛选”。</div></div>
+  </div>
+</div>
+
+<div id="tab-tech" style="display:none">
+  <div class="card">
+    <h3>技术策略扫描（核心自选池 40 只）</h3>
+    <div style="display:flex;gap:12px;align-items:end;flex-wrap:wrap">
+      <div class="field" style="min-width:260px"><label>选择策略</label>
+        <select id="techStrategy">
+          {% for s in strategies %}<option value="{{ s.key }}">{{ s.name }} — {{ s.desc }}</option>{% endfor %}
+        </select>
+      </div>
+      <button class="btn primary" onclick="runTech()">扫描</button>
+      <span class="muted tiny">首次扫描会逐只抓取K线（有缓存，约数秒~十几秒）。</span>
+    </div>
+  </div>
+  <div class="card" style="margin-top:14px"><h3>命中 <span class="muted tiny" id="techCount"></span></h3>
+    <div id="techResult"><div class="muted" style="padding:10px">选择策略后点击扫描。</div></div></div>
+</div>
+
+<div id="tab-sig" style="display:none">
+  <div class="card">
+    <h3>买卖信号扫描（核心自选池）</h3>
+    <button class="btn primary" onclick="runSig()">扫描买卖点</button>
+    <span class="muted tiny" style="margin-left:12px">综合 KDJ/RSI/CCI/CR/WR/VR 六项指标给出买入/卖出建议。</span>
+  </div>
+  <div class="card" style="margin-top:14px"><h3>结果</h3><div id="sigResult"><div class="muted" style="padding:10px">点击扫描。</div></div></div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+function switchTab(id,el){
+  ['fund','tech','sig'].forEach(t=>{document.getElementById('tab-'+t).style.display = (t===id?'':'none');});
+  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active')); el.classList.add('active');
+}
+function v(id){const e=document.getElementById(id); const x=e.value.trim(); return x===''?null:x;}
+async function runFund(){
+  const p=new URLSearchParams();
+  [['pe_max','pe_max'],['pb_max','pb_max'],['turnover_min','turnover_min'],['pct_min','pct_min'],['price_min','price_min'],['price_max','price_max'],['mv_min_yi','mv_min_yi'],['industry','industry']].forEach(([id,k])=>{const val=v(id); if(val!==null)p.set(k,val);});
+  document.getElementById('fundResult').innerHTML='<div class="loading"><span class="spinner"></span>筛选中…</div>';
+  try{
+    const r=await api('/api/screen/fundamental?'+p.toString());
+    if(r.error){document.getElementById('fundResult').innerHTML='<div class="err">'+esc(r.error)+'</div>';return;}
+    document.getElementById('fundCount').textContent='共 '+r.total+' 只（显示前 '+r.rows.length+'）';
+    let h='<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th class="num">现价</th><th class="num">涨跌幅</th><th class="num">PE</th><th class="num">PB</th><th class="num">换手率</th><th class="num">流通市值</th><th>行业</th></tr></thead><tbody>';
+    r.rows.forEach(x=>{h+='<tr style="cursor:pointer" onclick="location.href=\'/kline?code='+x.code+'\'"><td>'+x.code+'</td><td>'+esc(x.name)+'</td><td class="num">'+fmt(x.price)+'</td><td class="num '+cls(x.pct_chg)+'">'+pct(x.pct_chg)+'</td><td class="num">'+fmt(x.pe)+'</td><td class="num">'+fmt(x.pb)+'</td><td class="num">'+fmt(x.turnover)+'%</td><td class="num">'+yi(x.circ_mv)+'</td><td class="muted tiny">'+esc(x.industry||'')+'</td></tr>';});
+    h+='</tbody></table></div>';
+    document.getElementById('fundResult').innerHTML=r.rows.length?h:'<div class="muted" style="padding:10px">无符合条件的股票。</div>';
+  }catch(e){document.getElementById('fundResult').innerHTML='<div class="err">'+esc(e.message)+'</div>';}
+}
+async function runTech(){
+  const s=document.getElementById('techStrategy').value;
+  document.getElementById('techResult').innerHTML='<div class="loading"><span class="spinner"></span>扫描中（逐只抓取K线，请稍候）…</div>';
+  try{
+    const r=await api('/api/screen/technical?strategy='+s+'&limit=60');
+    if(r.error){document.getElementById('techResult').innerHTML='<div class="err">'+esc(r.error)+'</div>';return;}
+    document.getElementById('techCount').textContent='扫描 '+r.scanned+' 只，命中 '+r.matched_count+' 只';
+    let h='<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th>命中说明</th></tr></thead><tbody>';
+    r.matched.forEach(x=>{h+='<tr style="cursor:pointer" onclick="location.href=\'/kline?code='+x.code+'\'"><td>'+x.code+'</td><td>'+esc(x.name)+'</td><td class="muted tiny">'+esc(x.reason)+'</td></tr>';});
+    h+='</tbody></table></div>';
+    document.getElementById('techResult').innerHTML=r.matched.length?h:'<div class="muted" style="padding:10px">该策略在自选池中今日无命中。</div>';
+  }catch(e){document.getElementById('techResult').innerHTML='<div class="err">'+esc(e.message)+'</div>';}
+}
+async function runSig(){
+  document.getElementById('sigResult').innerHTML='<div class="loading"><span class="spinner"></span>扫描中…</div>';
+  try{
+    const r=await api('/api/signal_scan?limit=40');
+    let h='<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th>建议</th><th class="num">买分</th><th class="num">卖分</th></tr></thead><tbody>';
+    r.rows.forEach(x=>{const bc=x.recommendation==='买入'?'buy':'sell';h+='<tr style="cursor:pointer" onclick="location.href=\'/kline?code='+x.code+'\'"><td>'+x.code+'</td><td>'+esc(x.name)+'</td><td><span class="badge '+bc+'">'+x.recommendation+'</span></td><td class="num up">'+x.buy_score+'</td><td class="num down">'+x.sell_score+'</td></tr>';});
+    h+='</tbody></table></div>';
+    document.getElementById('sigResult').innerHTML=r.rows.length?h:'<div class="muted" style="padding:10px">当前自选池无明确买卖信号。</div>';
+  }catch(e){document.getElementById('sigResult').innerHTML='<div class="err">'+esc(e.message)+'</div>';}
+}
+</script>
+{% endblock %}

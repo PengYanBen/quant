@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}仪表盘 · InStock{% endblock %}
+{% block pagetitle %}市场仪表盘{% endblock %}
+{% block content %}
+<div class="grid grid-4" id="statCards">
+  <div class="stat"><div class="label">上涨家数</div><div class="value up" id="s-up">–</div><div class="sub" id="s-up-sub"></div></div>
+  <div class="stat"><div class="label">下跌家数</div><div class="value down" id="s-down">–</div><div class="sub" id="s-down-sub"></div></div>
+  <div class="stat"><div class="label">涨停 / 跌停</div><div class="value"><span class="up" id="s-lu">–</span> / <span class="down" id="s-ld">–</span></div><div class="sub">按涨跌幅≥9.8%/≤-9.8%估算</div></div>
+  <div class="stat"><div class="label">覆盖个股</div><div class="value" id="s-count">–</div><div class="sub">沪深京 A 股实时快照</div></div>
+</div>
+
+<div class="grid grid-2" style="margin-top:16px">
+  <div class="card">
+    <h3>🔥 今日涨幅榜</h3>
+    <div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th class="num">现价</th><th class="num">涨跌幅</th><th class="num">成交额</th></tr></thead>
+    <tbody id="gainers"><tr><td colspan="5" class="loading"><span class="spinner"></span>加载中…</td></tr></tbody></table></div>
+  </div>
+  <div class="card">
+    <h3>⭐ 核心自选池 <a href="/screen" class="tiny muted" style="margin-left:auto">去选股 →</a></h3>
+    <div class="table-wrap" style="max-height:360px"><table><thead><tr><th>代码</th><th>名称</th><th class="num">现价</th><th class="num">涨跌幅</th><th class="num">PE</th></tr></thead>
+    <tbody id="universe"><tr><td colspan="5" class="loading"><span class="spinner"></span>加载中…</td></tr></tbody></table></div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:16px">
+  <h3>快速开始</h3>
+  <div class="grid grid-4">
+    <a class="stat" href="/kline?code=600519" style="cursor:pointer"><div class="label">K线分析</div><div class="value" style="font-size:16px">📈 技术面全景</div><div class="sub">K线 · 32指标 · 61形态 · 筹码</div></a>
+    <a class="stat" href="/screen" style="cursor:pointer"><div class="label">智能选股</div><div class="value" style="font-size:16px">🔍 基本面+技术面</div><div class="sub">财务指标筛选 + 策略扫描</div></a>
+    <a class="stat" href="/strategies" style="cursor:pointer"><div class="label">策略回测</div><div class="value" style="font-size:16px">🧠 11种策略验证</div><div class="sub">胜率 / 平均收益 / 最大回撤</div></a>
+    <a class="stat" href="/data" style="cursor:pointer"><div class="label">每日数据</div><div class="value" style="font-size:16px">🗂️ 12类数据</div><div class="sub">龙虎榜 · 资金流 · 分红 · ETF</div></a>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+async function load(){
+  try{
+    const mo = await api("/api/market/overview");
+    if(mo.error){ document.getElementById("statCards").innerHTML = '<div class="err" style="grid-column:1/-1">'+mo.error+'</div>'; }
+    document.getElementById("s-up").textContent = mo.up ?? "–";
+    document.getElementById("s-down").textContent = mo.down ?? "–";
+    document.getElementById("s-lu").textContent = mo.limit_up ?? "–";
+    document.getElementById("s-ld").textContent = mo.limit_down ?? "–";
+    document.getElementById("s-count").textContent = mo.count ?? "–";
+    if(mo.count){ document.getElementById("s-up-sub").textContent = (mo.up/mo.count*100).toFixed(1)+"%"; document.getElementById("s-down-sub").textContent=(mo.down/mo.count*100).toFixed(1)+"%"; }
+    const g = document.getElementById("gainers");
+    g.innerHTML = (mo.top_gainers||[]).map(r=>`<tr style="cursor:pointer" onclick="location.href='/kline?code=${r.code}'">
+      <td>${r.code}</td><td>${esc(r.name)}</td><td class="num">${fmt(r.price)}</td>
+      <td class="num ${cls(r.pct_chg)}">${pct(r.pct_chg)}</td><td class="num">${yi(r.amount)}</td></tr>`).join("")
+      || '<tr><td colspan="5" class="loading">暂无数据</td></tr>';
+  }catch(e){ toast("加载失败: "+e.message); }
+  try{
+    const u = await api("/api/universe");
+    document.getElementById("universe").innerHTML = (u.rows||[]).map(r=>`<tr style="cursor:pointer" onclick="location.href='/kline?code=${r.code}'">
+      <td>${r.code}</td><td>${esc(r.name)}</td><td class="num">${fmt(r.price)}</td>
+      <td class="num ${cls(r.pct_chg)}">${pct(r.pct_chg)}</td><td class="num">${fmt(r.pe)}</td></tr>`).join("")
+      || '<tr><td colspan="5" class="loading">暂无数据</td></tr>';
+  }catch(e){}
+}
+load();
+</script>
+{% endblock %}

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}InStock · A股智能分析系统{% endblock %}</title>
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="logo">📈</span>
+      <div>
+        <div class="brand-name">InStock</div>
+        <div class="brand-sub">A股智能分析</div>
+      </div>
+    </div>
+    <nav class="nav">
+      {% for item in nav %}
+      <a href="{{ item.href }}" class="nav-item {% if active == item.key %}active{% endif %}">
+        <span class="nav-icon">{{ item.icon }}</span><span>{{ item.label }}</span>
+      </a>
+      {% endfor %}
+    </nav>
+    <div class="sidebar-foot">
+      <div class="muted tiny">数据来源：东方财富 · akshare</div>
+      <div class="muted tiny">仅供学习研究，投资需谨慎</div>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <button class="menu-btn" onclick="document.body.classList.toggle('nav-open')">☰</button>
+      <div class="top-title">{% block pagetitle %}{% endblock %}</div>
+      <div class="top-search">
+        <input id="globalSearch" placeholder="搜索股票代码 / 名称，回车跳转…" autocomplete="off">
+      </div>
+    </header>
+    <div class="content">
+      {% block content %}{% endblock %}
+    </div>
+  </main>
+</div>
+<div id="toast" class="toast"></div>
+<script src="/static/js/app.js"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

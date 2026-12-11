@@ -1,0 +1,222 @@
+{% extends "base.html" %}
+{% block title %}K线分析 · InStock{% endblock %}
+{% block pagetitle %}K线技术分析{% endblock %}
+{% block content %}
+<div class="card" style="padding:14px 18px">
+  <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+    <input id="codeInput" placeholder="输入代码，如 600519" value="{{ default_code }}"
+           style="padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);width:160px">
+    <button class="btn primary" onclick="loadStock(document.getElementById('codeInput').value)">分析</button>
+    <span class="muted tiny">快捷：</span>
+    <span class="chip" onclick="loadStock('600519')">贵州茅台</span>
+    <span class="chip" onclick="loadStock('000001')">平安银行</span>
+    <span class="chip" onclick="loadStock('300750')">宁德时代</span>
+    <span class="chip" onclick="loadStock('600036')">招商银行</span>
+    <span class="chip" onclick="loadStock('002594')">比亚迪</span>
+    <div id="hdr" style="margin-left:auto;display:flex;gap:18px;align-items:baseline"></div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+    <span class="chip on" id="chipMA" onclick="toggleMA()">均线 MA</span>
+    <span class="chip" id="chipBOLL" onclick="toggleBOLL()">BOLL 布林带</span>
+    <span class="muted tiny" style="margin-left:8px">副图指标：</span>
+    <select id="subInd" onchange="renderChart()" style="padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg3);color:var(--txt)">
+      <option value="MACD">MACD</option>
+      <option value="KDJ">KDJ</option>
+      <option value="RSI">RSI(6)</option>
+      <option value="DMI">DMI / ADX</option>
+      <option value="CCI">CCI</option>
+      <option value="WR">W&R 威廉</option>
+      <option value="ATR">TR / ATR</option>
+      <option value="ROC">ROC</option>
+      <option value="BIAS">BIAS 乖离</option>
+      <option value="VR">VR / MAVR</option>
+      <option value="OBV">OBV</option>
+      <option value="PSY">PSY</option>
+      <option value="BRAR">BR / AR</option>
+      <option value="TRIX">TRIX / TRMA</option>
+      <option value="PPO">PPO</option>
+      <option value="MFI">MFI</option>
+      <option value="STOCHRSI">STOCHRSI</option>
+    </select>
+    <span class="muted tiny" id="barInfo" style="margin-left:auto"></span>
+  </div>
+  <div id="chart" style="width:100%;height:620px"></div>
+</div>
+
+<div class="grid grid-2" style="margin-top:14px">
+  <div class="card">
+    <h3>🎯 买卖信号研判</h3>
+    <div id="signals"><div class="loading"><span class="spinner"></span>计算中…</div></div>
+  </div>
+  <div class="card">
+    <h3>🕯️ 今日K线形态（TA-Lib 61种）</h3>
+    <div id="patterns"><div class="loading"><span class="spinner"></span>识别中…</div></div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3>💰 筹码分布 (CYQ · 近210交易日)</h3>
+  <div class="grid grid-2" style="grid-template-columns:1.4fr 1fr;align-items:start">
+    <div id="chipChart" style="width:100%;height:340px"></div>
+    <div id="chipStats"></div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+let DATA=null, chart=null, chipChart=null, showMA=true, showBOLL=false;
+const SUB_COLORS=['#3b82f6','#f59e0b','#a855f7','#ef4444','#22c55e','#06b6d4','#eab308','#ec4899'];
+
+function initECharts(){ if(!chart) chart=echarts.init(document.getElementById('chart'),'dark',{renderer:'canvas'}); }
+
+async function loadStock(code){
+  code=(code||'600000').trim(); document.getElementById('codeInput').value=code;
+  document.getElementById('chart').innerHTML='<div class="loading" style="padding:60px"><span class="spinner"></span>加载K线与指标计算中…</div>';
+  document.getElementById('signals').innerHTML='<div class="loading"><span class="spinner"></span>计算中…</div>';
+  try{
+    DATA = await api('/api/analyze?code='+encodeURIComponent(code)+'&days=300');
+    if(DATA.error){ document.getElementById('chart').innerHTML='<div class="err" style="margin:30px">'+esc(DATA.error)+'</div>'; return; }
+    renderHeader(); renderChart(); renderSignals(); renderPatterns(); renderChip();
+  }catch(e){ document.getElementById('chart').innerHTML='<div class="err" style="margin:30px">加载失败：'+esc(e.message)+'</div>'; }
+}
+
+function renderHeader(){
+  const b=DATA.basic||{};
+  const h=document.getElementById('hdr');
+  const p = b.price, pctv=b.pct_chg;
+  h.innerHTML = '<div style="font-size:20px;font-weight:700">'+esc(DATA.name)+' <span class="muted" style="font-size:13px;font-weight:400">'+DATA.code+'</span></div>'
+    + '<div class="'+(pctv>0?'up':pctv<0?'down':'')+'" style="font-size:22px;font-weight:700">'+(p==null?'-':fmt(p))+'</div>'
+    + '<div class="'+(pctv>0?'up':pctv<0?'down':'')+'" style="font-size:14px">'+(pctv==null?'-':pct(pctv))+'</div>';
+  document.getElementById('barInfo').textContent = '共 '+DATA.bars+' 个交易日';
+}
+
+function toggleMA(){ showMA=!showMA; document.getElementById('chipMA').classList.toggle('on',showMA); renderChart(); }
+function toggleBOLL(){ showBOLL=!showBOLL; document.getElementById('chipBOLL').classList.toggle('on',showBOLL); renderChart(); }
+
+function buildSubSeries(group){
+  const ind=(DATA.indicators||{})[group]; const series=[]; let maxAbs=null;
+  if(!ind) return {series, note:'无数据'};
+  const cols=Object.keys(ind);
+  cols.forEach((col,i)=>{
+    if(group==='MACD' && col==='MACD'){
+      series.push({name:'MACD',type:'bar',xAxisIndex:2,yAxisIndex:2,data:ind[col],
+        itemStyle:{color:(p)=>p.value>=0?'#ef4444':'#22c55e'}});
+    }else{
+      series.push({name:col,type:'line',xAxisIndex:2,yAxisIndex:2,data:ind[col],showSymbol:false,
+        lineStyle:{width:1,color:SUB_COLORS[i%SUB_COLORS.length]},itemStyle:{color:SUB_COLORS[i%SUB_COLORS.length]}});
+    }
+  });
+  return {series};
+}
+
+function renderChart(){
+  if(!DATA||DATA.error) return; initECharts();
+  const dates=DATA.dates, kline=DATA.ohlc, vol=DATA.volume;
+  const series=[];
+  series.push({name:'K线',type:'candlestick',xAxisIndex:0,yAxisIndex:0,
+    data:kline, itemStyle:{color:'#ef4444',color0:'#22c55e',borderColor:'#ef4444',borderColor0:'#22c55e'},
+    markLine:undefined});
+  if(showMA && DATA.indicators.MA){
+    const ma=DATA.indicators.MA;
+    [['MA5','#f59e0b'],['MA10','#3b82f6'],['MA20','#a855f7'],['MA30','#06b6d4'],['MA60','#ec4899']].forEach(([k,c])=>{
+      if(ma[k]) series.push({name:k,type:'line',xAxisIndex:0,yAxisIndex:0,data:ma[k],showSymbol:false,smooth:true,lineStyle:{width:1,color:c},itemStyle:{color:c}});
+    });
+  }
+  if(showBOLL && DATA.indicators.BOLL){
+    const bo=DATA.indicators.BOLL;
+    [['BOLL_UP','#8b97a8'],['BOLL_MID','#eab308'],['BOLL_DN','#8b97a8']].forEach(([k,c])=>{
+      if(bo[k]) series.push({name:k,type:'line',xAxisIndex:0,yAxisIndex:0,data:bo[k],showSymbol:false,lineStyle:{width:1,color:c,type:'dashed'},itemStyle:{color:c}});
+    });
+  }
+  // volume
+  series.push({name:'成交量',type:'bar',xAxisIndex:1,yAxisIndex:1,
+    data:vol.map((v,i)=>({value:v,itemStyle:{color:(kline[i][1]>=kline[i][0])?'#ef4444':'#22c55e'}}))});
+  // sub indicator
+  const group=document.getElementById('subInd').value;
+  const sub=buildSubSeries(group); sub.series.forEach(s=>series.push(s));
+
+  const grids=[
+    {left:56,right:16,top:30,height:'50%'},
+    {left:56,right:16,top:'58%',height:'12%'},
+    {left:56,right:16,top:'74%',height:'15%'}
+  ];
+  const xAxes=grids.map((g,i)=>({type:'category',data:dates,gridIndex:i,boundaryGap:true,axisPointer:{show:i===0},axisLine:{lineStyle:{color:'#2a3142'}},axisLabel:{color:'#8b97a8',show:i===2}}));
+  const yAxes=[
+    {gridIndex:0,scale:true,splitLine:{lineStyle:{color:'#1c2333'}},axisLabel:{color:'#8b97a8'}},
+    {gridIndex:1,splitLine:{show:false},axisLabel:{color:'#8b97a8'},axisLine:{show:false}},
+    {gridIndex:2,splitLine:{lineStyle:{color:'#1c2333'}},axisLabel:{color:'#8b97a8'}}
+  ];
+  const opt={
+    backgroundColor:'transparent',
+    animation:false,
+    legend:{top:0,textStyle:{color:'#8b97a8'},type:'scroll'},
+    tooltip:{trigger:'axis',axisPointer:{type:'cross',crossStyle:{color:'#555'}},backgroundColor:'#1c2333',borderColor:'#2a3142',textStyle:{color:'#e6edf3'}},
+    axisPointer:{link:[{xAxisIndex:'all'}]},
+    grid:grids, xAxis:xAxes, yAxis:yAxes, series:series,
+    dataZoom:[{type:'inside',xAxisIndex:[0,1,2],start:60,end:100},
+              {type:'slider',xAxisIndex:[0,1,2],bottom:6,height:16,start:60,end:100,textStyle:{color:'#8b97a8'}}]
+  };
+  chart.setOption(opt, true);
+  window.onresize=()=>chart.resize();
+}
+
+function renderSignals(){
+  const s=DATA.signals||{}; const rec=s.recommendation||'观望';
+  const bcls = rec==='买入'?'buy':rec==='卖出'?'sell':'neutral';
+  let html='<div style="display:flex;gap:14px;align-items:center;margin-bottom:14px">'
+    +'<span class="badge '+bcls+'" style="font-size:16px;padding:8px 16px">'+rec+'</span>'
+    +'<span class="muted tiny">买入分 '+ (s.buy_score||0) +' · 卖出分 '+(s.sell_score||0)+' · 净值 '+(s.net_score||0)+'</span></div>';
+  html+='<div class="table-wrap"><table><thead><tr><th>指标</th><th>信号</th><th>说明</th></tr></thead><tbody>';
+  (s.signals||[]).forEach(r=>{
+    const bc=r.signal==='buy'?'buy':r.signal==='sell'?'sell':'neutral';
+    const txt=r.signal==='buy'?'买入':r.signal==='sell'?'卖出':'中性';
+    html+='<tr><td><b>'+r.indicator+'</b></td><td><span class="badge '+bc+'">'+txt+'</span></td><td class="muted tiny">'+esc(r.reason)+'</td></tr>';
+  });
+  html+='</tbody></table></div>';
+  document.getElementById('signals').innerHTML=html;
+}
+
+function renderPatterns(){
+  const pats=DATA.patterns||[];
+  if(!pats.length){ document.getElementById('patterns').innerHTML='<div class="muted" style="padding:16px">今日未识别到明确K线形态。可切换查看更多。</div>'; return; }
+  let html='<div class="tabs">';
+  pats.forEach(p=>{
+    const bc=p.signal>0?'buy':p.signal<0?'sell':'neutral';
+    html+='<span class="badge '+bc+'" style="margin:4px">'+esc(p.name)+' · '+p.signal_text+'</span>';
+  });
+  html+='</div>';
+  document.getElementById('patterns').innerHTML=html;
+}
+
+function renderChip(){
+  const c=DATA.chip||{}; if(!c.levels||!c.levels.length){ document.getElementById('chipStats').innerHTML='<div class="muted">暂无筹码数据</div>'; return; }
+  if(!chipChart) chipChart=echarts.init(document.getElementById('chipChart'),'dark');
+  const levels=c.levels;
+  const prices=levels.map(l=>l.price), pcts=levels.map(l=>l.percent);
+  chipChart.setOption({
+    backgroundColor:'transparent',
+    tooltip:{trigger:'axis',axisPointer:{type:'shadow'},backgroundColor:'#1c2333',borderColor:'#2a3142',textStyle:{color:'#e6edf3'},
+      formatter:p=>{const i=p[0].dataIndex; return '价格 '+prices[i]+'<br/>占比 '+pcts[i]+'%';}},
+    grid:{left:60,right:20,top:16,bottom:30},
+    xAxis:{type:'value',name:'占比%',axisLabel:{color:'#8b97a8'},splitLine:{lineStyle:{color:'#1c2333'}}},
+    yAxis:{type:'category',data:prices,axisLabel:{color:'#8b97a8',fontSize:9,interval:9},splitLine:{show:false}},
+    series:[{type:'bar',data:pcts,itemStyle:{color:'#3b82f6'},barWidth:'80%'}]
+  },true);
+  const st=c.stats||{};
+  document.getElementById('chipStats').innerHTML=
+    '<div class="grid grid-2" style="gap:12px">'
+    +statBox('最新价', st.last_close)+statBox('平均成本', st.avg_cost)
+    +statBox('获利比例', st.profit_ratio+'%')
+    +statBox('90%成本区间', (st.cost_90?st.cost_90[0]+' ~ '+st.cost_90[1]:'-'))
+    +statBox('70%成本区间', (st.cost_70?st.cost_70[0]+' ~ '+st.cost_70[1]:'-'))
+    +statBox('集中度', st.concentration+'%')
+    +'</div>';
+}
+function statBox(l,v){ return '<div class="stat" style="padding:12px"><div class="label">'+l+'</div><div class="value" style="font-size:18px">'+(v==null?'-':v)+'</div></div>'; }
+
+loadStock('{{ default_code }}');
+</script>
+{% endblock %}

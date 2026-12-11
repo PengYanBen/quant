@@ -1,0 +1,136 @@
+"""Direct Eastmoney HTTP client (no akshare) for the highest-value, most reliable feeds:
+  * daily/weekly/monthly K-line  (push2his)  -> backbone of the charts
+  * full A-share spot snapshot   (push2 clist, one call -> price/PE/PB/mktcap/turnover)
+
+A global rate-limiter + retry/backoff protects against the push2 temporary throttling.
+All higher layers cache results into SQLite, so a throttled call degrades gracefully.
+"""
+import time
+import threading
+import requests
+import pandas as pd
+from .config import USER_AGENT, EM_MIN_INTERVAL, EM_MAX_RETRY, EM_COOKIE
+
+_session = requests.Session()
+_headers = {
+    "User-Agent": USER_AGENT,
+    "Referer": "https://quote.eastmoney.com/",
+    "Accept": "*/*",
+}
+if EM_COOKIE:
+    _headers["Cookie"] = EM_COOKIE
+_session.headers.update(_headers)
+
+_rate_lock = threading.Lock()
+_last_call = [0.0]
+
+
+def _throttle():
+    with _rate_lock:
+        dt = time.time() - _last_call[0]
+        if dt < EM_MIN_INTERVAL:
+            time.sleep(EM_MIN_INTERVAL - dt)
+        _last_call[0] = time.time()
+
+
+def _get_json(url, params):
+    import random
+    last = None
+    for attempt in range(EM_MAX_RETRY):
+        try:
+            _throttle()
+            r = _session.get(url, params=params, timeout=15)
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:                       # noqa
+            last = e
+            time.sleep(1.5 * (2 ** attempt) + random.uniform(0, 0.6))
+    raise RuntimeError(f"eastmoney request failed: {last}")
+
+
+def secid(code: str) -> str:
+    """Map a 6-digit code to eastmoney secid (market.code)."""
+    code = str(code).strip()
+    if code.startswith(("6", "9", "5")):             # SH stocks / funds / indexes
+        return f"1.{code}"
+    if code.startswith(("0", "2", "3", "1")):        # SZ
+        return f"0.{code}"
+    if code.startswith(("4", "8")):                  # BJ
+        return f"0.{code}"
+    return f"1.{code}"
+
+
+_KLT = {"daily": 101, "weekly": 102, "monthly": 103, "60m": 60, "30m": 30, "15m": 15, "5m": 5, "1m": 1}
+
+
+def kline(code: str, period: str = "daily", adjust: str = "qfq", beg: str = "0", end: str = "20500101") -> pd.DataFrame:
+    """Daily/weekly/monthly K-line. adjust: qfq|hfq|''(none). Returns tidy DataFrame."""
+    fqt = {"qfq": 1, "hfq": 2, "": 0, "none": 0}.get(adjust, 1)
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+    params = {
+        "secid": secid(code), "klt": _KLT.get(period, 101), "fqt": fqt,
+        "beg": beg, "end": end, "lmt": "100000",
+        "fields1": "f1,f2,f3,f4,f5,f6",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+    }
+    js = _get_json(url, params)
+    data = js.get("data") or {}
+    klines = data.get("klines") or []
+    if not klines:
+        return pd.DataFrame(columns=["date", "open", "close", "high", "low", "volume", "amount",
+                                     "amplitude", "pct_chg", "change", "turnover", "code", "name"])
+    rows = []
+    for line in klines:
+        p = line.split(",")
+        rows.append(p)
+    df = pd.DataFrame(rows, columns=["date", "open", "close", "high", "low", "volume", "amount",
+                                     "amplitude", "pct_chg", "change", "turnover"])
+    for col in ["open", "close", "high", "low", "volume", "amount", "amplitude", "pct_chg", "change", "turnover"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["code"] = str(code)
+    df["name"] = data.get("name", "")
+    df = df.reset_index(drop=True)
+    return df
+
+
+# spot snapshot fields: (field_code -> friendly name)
+_SPOT_FIELDS = {
+    "f12": "code", "f14": "name", "f2": "price", "f3": "pct_chg", "f4": "change",
+    "f5": "volume", "f6": "amount", "f7": "amplitude", "f8": "turnover",
+    "f9": "pe", "f10": "vol_ratio", "f15": "high", "f16": "low", "f17": "open",
+    "f18": "pre_close", "f20": "total_mv", "f21": "circ_mv", "f23": "pb",
+    "f62": "main_net_inflow", "f100": "industry", "f13": "market",
+}
+_SPOT_NUM = ["price", "pct_chg", "change", "volume", "amount", "amplitude", "turnover",
+             "pe", "vol_ratio", "high", "low", "open", "pre_close", "total_mv", "circ_mv",
+             "pb", "main_net_inflow"]
+_SPOT_FS = "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23,m:0 t:81 s:2048"   # SH + SZ + BJ A shares
+
+
+def spot() -> pd.DataFrame:
+    """Full A-share snapshot in a single request."""
+    url = "https://push2.eastmoney.com/api/qt/clist/get"
+    params = {
+        "pn": 1, "pz": 6000, "po": 1, "np": 1, "fltt": 2, "invt": 2, "fid": "f3",
+        "fs": _SPOT_FS, "fields": ",".join(_SPOT_FIELDS.keys()),
+    }
+    js = _get_json(url, params)
+    data = js.get("data") or {}
+    diff = data.get("diff") or []
+    if isinstance(diff, dict):                       # sometimes keyed by index
+        diff = list(diff.values())
+    df = pd.DataFrame(diff)
+    if df.empty:
+        return pd.DataFrame(columns=list(_SPOT_FIELDS.values()))
+    df = df.rename(columns=_SPOT_FIELDS)
+    df = df[[c for c in _SPOT_FIELDS.values() if c in df.columns]]
+    for col in _SPOT_NUM:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    # '-' placeholders -> NaN handled by to_numeric(errors=coerce) after replace
+    return df.reset_index(drop=True)
+
+
+def spot_by_code() -> dict:
+    df = spot()
+    return {str(r["code"]): r.to_dict() for _, r in df.iterrows()}

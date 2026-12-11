@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}模拟交易 · InStock{% endblock %}
+{% block pagetitle %}模拟交易（Paper Trading）{% endblock %}
+{% block content %}
+<div class="notice" style="color:#ff9b9b;background:rgba(239,68,68,.08);border-color:rgba(239,68,68,.35)">
+  ⚠️ <b>风险提示</b>：本模块仅提供「模拟盘」交易框架与交易日志，用于策略验证与学习，<b>不对接任何真实券商、不产生真实委托或资金变动</b>。真实自动交易需在本机安装同花顺/券商客户端并自行配置，涉及资金，请自行评估风险。内置「自动打新」仅做时间提醒与记录，不自动提交真实申购。
+</div>
+<div class="grid grid-3">
+  <div class="stat"><div class="label">模拟盘</div><div class="value" id="st-paper">–</div><div class="sub">Paper trading</div></div>
+  <div class="stat"><div class="label">真实交易</div><div class="value down" id="st-live">–</div><div class="sub">默认关闭（安全）</div></div>
+  <div class="stat"><div class="label">成交记录</div><div class="value" id="st-count">–</div><div class="sub">条</div></div>
+</div>
+
+<div class="grid grid-2" style="margin-top:16px">
+  <div class="card">
+    <h3>📝 手动模拟委托</h3>
+    <div class="form-row" style="grid-template-columns:1fr 1fr">
+      <div class="field"><label>代码</label><input id="t-code" value="600000"></div>
+      <div class="field"><label>方向</label><select id="t-side"><option value="buy">买入</option><option value="sell">卖出</option></select></div>
+      <div class="field"><label>数量(股)</label><input id="t-qty" type="number" value="100"></div>
+      <div class="field"><label>价格</label><input id="t-price" type="number" step="0.01" value="10"></div>
+    </div>
+    <button class="btn primary" onclick="placeOrder()">记录模拟成交</button>
+  </div>
+  <div class="card">
+    <h3>🎯 自动打新（时间提醒）</h3>
+    <p class="muted tiny" style="line-height:1.8">内置「自动打新股」策略：每个交易日 10:00 触发<b>提醒</b>，不做真实申购。不参与请在部署时不要启动交易服务。</p>
+    <button class="btn" onclick="ipoReminder()">查看打新提醒</button>
+    <div id="ipoBox" class="muted tiny" style="margin-top:12px"></div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:16px">
+  <h3>📒 交易日志</h3>
+  <div id="logs"><div class="loading"><span class="spinner"></span>加载中…</div></div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+async function loadStatus(){
+  try{
+    const s=await api('/api/trade/status');
+    document.getElementById('st-paper').textContent = s.paper_trading?'开启':'关闭';
+    document.getElementById('st-live').textContent = s.live_trading?'开启':'关闭';
+    document.getElementById('st-count').textContent = s.trade_count||0;
+  }catch(e){}
+}
+async function loadLogs(){
+  try{
+    const r=await api('/api/trade/logs?limit=200');
+    if(!r.logs.length){document.getElementById('logs').innerHTML='<div class="muted" style="padding:10px">暂无交易记录。</div>';return;}
+    let h='<div class="table-wrap" style="max-height:480px"><table><thead><tr><th>时间</th><th>策略</th><th>代码</th><th>方向</th><th class="num">数量</th><th class="num">价格</th><th class="num">金额</th><th>备注</th></tr></thead><tbody>';
+    r.logs.forEach(x=>{h+='<tr><td>'+x.time+'</td><td>'+esc(x.strategy)+'</td><td>'+esc(x.code)+'</td><td class="'+(x.side==='buy'?'up':'down')+'">'+(x.side==='buy'?'买入':'卖出')+'</td><td class="num">'+x.qty+'</td><td class="num">'+fmt(x.price)+'</td><td class="num">'+fmt(x.amount)+'</td><td class="muted tiny">'+esc(x.note||'')+'</td></tr>';});
+    h+='</tbody></table></div>';
+    document.getElementById('logs').innerHTML=h;
+  }catch(e){document.getElementById('logs').innerHTML='<div class="err">'+esc(e.message)+'</div>';}
+}
+async function placeOrder(){
+  const body={code:document.getElementById('t-code').value.trim(),side:document.getElementById('t-side').value,
+    qty:+document.getElementById('t-qty').value,price:+document.getElementById('t-price').value,strategy:'manual',note:'手动模拟'};
+  try{ const r=await post('/api/trade/order',body); if(r.ok){toast('已记录模拟成交');loadStatus();loadLogs();} }catch(e){toast('失败:'+e.message);}
+}
+async function ipoReminder(){
+  try{ const r=await api('/api/trade/ipo_reminder');
+    document.getElementById('ipoBox').innerHTML='<div class="stat" style="padding:12px"><div class="label">'+r.task+'</div><div style="font-size:13px;margin-top:6px">触发：'+r.trigger+'</div><div class="muted tiny" style="margin-top:6px">'+esc(r.message)+'</div></div>';
+  }catch(e){toast(e.message);}
+}
+loadStatus();loadLogs();
+</script>
+{% endblock %}

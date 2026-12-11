@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}策略回测 · InStock{% endblock %}
+{% block pagetitle %}策略选股与回测{% endblock %}
+{% block content %}
+<div class="card">
+  <h3>🛠️ 运行回测</h3>
+  <div class="form-row" style="grid-template-columns:2fr 1fr 1fr 1fr">
+    <div class="field"><label>策略</label>
+      <select id="strategy">
+        {% for s in strategies %}<option value="{{ s.key }}">{{ s.name }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field"><label>股票代码</label><input id="code" value="600000" placeholder="600000"></div>
+    <div class="field"><label>持有天数</label><input id="hold" type="number" value="5"></div>
+    <div class="field" style="justify-content:end"><button class="btn primary" onclick="runBT()">开始回测</button></div>
+  </div>
+  <div class="muted tiny" id="strategyDesc"></div>
+</div>
+
+<div class="card" style="margin-top:14px" id="btStatsCard" style="display:none">
+  <h3>回测结果</h3>
+  <div id="btStats"><div class="muted" style="padding:10px">运行回测后显示胜率、平均收益等统计。</div></div>
+  <div id="btTrades"></div>
+</div>
+
+<div class="section-title">内置 11 种选股策略</div>
+<div class="grid grid-2">
+  {% for s in strategies %}
+  <div class="card">
+    <h3>{{ s.name }} {% if s.requires_fundamental %}<span class="badge neutral">需基本面</span>{% endif %}</h3>
+    <div class="muted tiny" style="line-height:1.7">{{ s.desc }}</div>
+    <div style="margin-top:10px"><button class="btn sm" onclick="document.getElementById('strategy').value='{{ s.key }}';updateDesc();window.scrollTo(0,0)">选此策略回测 ↑</button></div>
+  </div>
+  {% endfor %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const STRAT = {{ strategies|tojson }};
+function updateDesc(){
+  const k=document.getElementById('strategy').value;
+  const s=STRAT.find(x=>x.key===k);
+  document.getElementById('strategyDesc').textContent = s? ('说明：'+s.desc):'';
+}
+document.getElementById('strategy').addEventListener('change',updateDesc); updateDesc();
+
+async function runBT(){
+  const strat=document.getElementById('strategy').value;
+  const code=document.getElementById('code').value.trim();
+  const hold=document.getElementById('hold').value||5;
+  document.getElementById('btStatsCard').style.display='block';
+  document.getElementById('btStats').innerHTML='<div class="loading"><span class="spinner"></span>回测中…</div>';
+  document.getElementById('btTrades').innerHTML='';
+  try{
+    const r=await api('/api/backtest?strategy='+strat+'&code='+encodeURIComponent(code)+'&hold='+hold+'&days=600');
+    if(r.error){document.getElementById('btStats').innerHTML='<div class="err">'+esc(r.error)+'</div>';return;}
+    if(r.n_trades===0){document.getElementById('btStats').innerHTML='<div class="notice">'+(r.note||'该区间无交易信号')+'</div>';return;}
+    const winCls = r.win_rate>=50?'up':'down';
+    document.getElementById('btStats').innerHTML=
+      '<div class="grid grid-4">'
+      +box('交易次数', r.n_trades)
+      +box('胜率', '<span class="'+winCls+'">'+r.win_rate+'%</span>')
+      +box('平均单笔收益', '<span class="'+cls(r.avg_ret)+'">'+r.avg_ret+'%</span>')
+      +box('累计收益(逐笔加总)', '<span class="'+cls(r.total_ret)+'">'+r.total_ret+'%</span>')
+      +box('最大盈利', '<span class="up">'+r.max_win+'%</span>')
+      +box('最大亏损', '<span class="down">'+r.max_loss+'%</span>')
+      +box('持有天数', r.hold_days)
+      +box('策略', r.strategy)
+      +'</div>';
+    let h='<div class="section-title">最近交易明细（最多60笔）</div><div class="table-wrap"><table><thead><tr><th>信号日</th><th class="num">买入价</th><th class="num">卖出价</th><th class="num">收益%</th><th class="num">持有天数</th></tr></thead><tbody>';
+    r.trades.forEach(t=>{h+='<tr><td>'+t.date+'</td><td class="num">'+t.buy+'</td><td class="num">'+t.sell+'</td><td class="num '+cls(t.ret_pct)+'">'+(t.ret_pct>0?'+':'')+t.ret_pct+'%</td><td class="num">'+t.hold_days+'</td></tr>';});
+    h+='</tbody></table></div>';
+    document.getElementById('btTrades').innerHTML=h;
+  }catch(e){document.getElementById('btStats').innerHTML='<div class="err">'+esc(e.message)+'</div>';}
+}
+function box(l,v){return '<div class="stat" style="padding:14px"><div class="label">'+l+'</div><div class="value" style="font-size:20px">'+v+'</div></div>';}
+</script>
+{% endblock %}

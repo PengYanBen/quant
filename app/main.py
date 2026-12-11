@@ -1,0 +1,212 @@
+"""FastAPI web application: pages + REST API."""
+from pathlib import Path
+from fastapi import FastAPI, Request, Query
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from fastapi.middleware.cors import CORSMiddleware
+
+from . import services, strategies, fetchers, patterns, trading, indicators
+
+BASE = Path(__file__).resolve().parent.parent
+WEB = BASE / "web"
+
+app = FastAPI(title="InStock · A股智能分析系统", version="1.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.mount("/static", StaticFiles(directory=str(WEB / "static")), name="static")
+templates = Jinja2Templates(directory=str(WEB / "templates"))
+
+NAV = [
+    {"href": "/", "key": "home", "label": "仪表盘", "icon": "📊"},
+    {"href": "/kline", "key": "kline", "label": "K线分析", "icon": "📈"},
+    {"href": "/screen", "key": "screen", "label": "智能选股", "icon": "🔍"},
+    {"href": "/strategies", "key": "strategies", "label": "策略回测", "icon": "🧠"},
+    {"href": "/data", "key": "data", "label": "每日数据", "icon": "🗂️"},
+    {"href": "/trade", "key": "trade", "label": "模拟交易", "icon": "💰"},
+]
+
+
+def page(request, name, active, **ctx):
+    # Starlette >=1.0 signature: TemplateResponse(request, name, context)
+    return templates.TemplateResponse(request=request, name=name,
+                                      context={"nav": NAV, "active": active, **ctx})
+
+
+# ------------------------------- pages -------------------------------
+@app.get("/", response_class=HTMLResponse)
+def index(request: Request):
+    return page(request, "index.html", "home")
+
+
+@app.get("/kline", response_class=HTMLResponse)
+def kline_page(request: Request, code: str = "600000"):
+    return page(request, "kline.html", "kline", default_code=code)
+
+
+@app.get("/screen", response_class=HTMLResponse)
+def screen_page(request: Request):
+    return page(request, "screen.html", "screen", strategies=strategies.list_strategies())
+
+
+@app.get("/strategies", response_class=HTMLResponse)
+def strategies_page(request: Request):
+    return page(request, "strategies.html", "strategies", strategies=strategies.list_strategies())
+
+
+@app.get("/data", response_class=HTMLResponse)
+def data_page(request: Request):
+    return page(request, "data.html", "data", feeds=fetchers.feed_catalog())
+
+
+@app.get("/trade", response_class=HTMLResponse)
+def trade_page(request: Request):
+    return page(request, "trade.html", "trade")
+
+
+# ------------------------------- API -------------------------------
+@app.get("/api/market/overview")
+def api_market_overview():
+    return services.market_overview()
+
+
+@app.get("/api/universe")
+def api_universe():
+    return {"rows": services.universe_list()}
+
+
+@app.get("/api/search")
+def api_search(q: str = Query("", description="代码/名称")):
+    spot = services.get_spot()
+    if len(spot) == 0:
+        # fall back to curated universe
+        rows = [r for r in services.universe_list()
+                if q in r["code"] or q in r["name"]][:20]
+        return {"rows": rows}
+    df = spot
+    if q:
+        m = df["code"].astype(str).str.contains(q, na=False) | df["name"].astype(str).str.contains(q, na=False)
+        df = df[m]
+    df = df.head(20)
+    cols = ["code", "name", "price", "pct_chg", "pe", "pb", "industry"]
+    rows = df[[c for c in cols if c in df.columns]].to_dict("records")
+    rows = [{k: (None if isinstance(v, float) and v != v else v) for k, v in r.items()} for r in rows]
+    return {"rows": rows}
+
+
+@app.get("/api/analyze")
+def api_analyze(code: str = "600000", days: int = 300, groups: str | None = None):
+    glist = groups.split(",") if groups else None
+    return services.analyze(code, days=days, indicator_groups=glist)
+
+
+@app.get("/api/kline")
+def api_kline(code: str = "600000", days: int = 300, adjust: str = "qfq", period: str = "daily"):
+    df = services.get_kline(code, days=days, adjust=adjust, period=period)
+    return {"code": code, "rows": df.to_dict("records")}
+
+
+@app.get("/api/signal")
+def api_signal(code: str = "600000"):
+    return services.quick_signal(code)
+
+
+@app.get("/api/patterns")
+def api_patterns(code: str = "600000", ids: str | None = None, window: int = 1):
+    df = services.get_kline(code, days=300)
+    if len(df) == 0:
+        return {"error": "无K线数据"}
+    sel = [int(x) for x in ids.split(",")] if ids else None
+    return {"active": patterns.active(df, window=window),
+            "all": list(patterns.compute_all(df, selected_ids=sel).values()) if sel else []}
+
+
+@app.get("/api/chip")
+def api_chip(code: str = "600000", days: int = 210):
+    from . import chip
+    df = services.get_kline(code, days=max(days, 260))
+    if len(df) == 0:
+        return {"error": "无K线数据"}
+    return chip.compute(df, days=days)
+
+
+@app.get("/api/screen/fundamental")
+def api_screen_fundamental(pe_max: float = None, pe_min: float = None, pb_max: float = None,
+                           price_min: float = None, price_max: float = None, pct_min: float = None,
+                           turnover_min: float = None, mv_min_yi: float = None, industry: str = None,
+                           limit: int = 200):
+    return services.fundamental_screen(pe_max, pe_min, pb_max, price_min, price_max, pct_min,
+                                       turnover_min, mv_min_yi, industry, limit)
+
+
+@app.get("/api/screen/technical")
+def api_screen_technical(strategy: str = "break_platform", limit: int = 60):
+    return services.technical_screen(strategy, limit=limit)
+
+
+@app.get("/api/signal_scan")
+def api_signal_scan(limit: int = 40):
+    return services.signal_scan(limit=limit)
+
+
+@app.get("/api/strategies")
+def api_strategies():
+    return {"strategies": strategies.list_strategies()}
+
+
+@app.get("/api/backtest")
+def api_backtest(strategy: str = "break_platform", code: str = "600000", hold: int = 5, days: int = 500):
+    df = services.get_kline(code, days=days)
+    if len(df) == 0:
+        return {"error": f"无法获取 {code} 的K线数据（可能限流，请稍后重试）", "trades": []}
+    return strategies.backtest(strategy, df, hold_days=hold)
+
+
+@app.get("/api/feeds")
+def api_feeds():
+    return {"feeds": fetchers.feed_catalog()}
+
+
+@app.get("/api/feed/{key}")
+def api_feed(key: str, force: bool = False):
+    return fetchers.fetch_feed(key, force=force)
+
+
+@app.get("/api/stock/{code}")
+def api_stock(code: str):
+    return services.stock_basic(code)
+
+
+# ------------------------------- trading -------------------------------
+@app.get("/api/trade/status")
+def api_trade_status():
+    return trading.status()
+
+
+@app.get("/api/trade/logs")
+def api_trade_logs(strategy: str | None = None, limit: int = 200):
+    return {"logs": trading.get_logs(strategy=strategy, limit=limit)}
+
+
+@app.get("/api/trade/configs")
+def api_trade_configs():
+    return {"configs": trading.get_configs()}
+
+
+@app.post("/api/trade/order")
+async def api_trade_order(request: Request):
+    body = await request.json()
+    oid = trading.place_order(body.get("code", ""), body.get("side", "buy"),
+                              body.get("qty", 100), body.get("price", 0),
+                              strategy=body.get("strategy", "manual"), name=body.get("name", ""),
+                              note=body.get("note", ""))
+    return {"ok": True, "id": oid}
+
+
+@app.get("/api/trade/ipo_reminder")
+def api_ipo_reminder():
+    return trading.ipo_reminder()
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True}

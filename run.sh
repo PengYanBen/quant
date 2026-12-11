@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# InStock · A股智能分析系统 — 启动脚本
+set -e
+cd "$(dirname "$0")"
+
+PORT="${1:-8080}"
+
+# 端口占用检查（占用则自动换端口）
+if command -v ss >/dev/null 2>&1; then
+  if ss -tlnp 2>/dev/null | grep -q ":${PORT} "; then
+    echo "端口 ${PORT} 已被占用，尝试 8081/8082…"
+    for p in 8081 8082 8083 8090; do
+      if ! ss -tlnp 2>/dev/null | grep -q ":${p} "; then PORT=$p; break; fi
+    done
+  fi
+fi
+
+echo "启动 InStock 于 http://0.0.0.0:${PORT}"
+exec python3 -m uvicorn app.main:app --host 0.0.0.0 --port "${PORT}" --workers 1
