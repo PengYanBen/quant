@@ -32,6 +32,9 @@ def compute(df: pd.DataFrame, days: int = 210, bins: int = 120) -> dict:
     df = df.reset_index(drop=True).tail(days).copy()
     if df.empty:
         return {"levels": [], "stats": {}}
+    for _c in ["open", "high", "low", "close", "volume"]:
+        if _c in df.columns:
+            df[_c] = pd.to_numeric(df[_c], errors="coerce")
     lo = float(df["low"].min()); hi = float(df["high"].max())
     if hi <= lo:
         hi = lo + 0.01
@@ -41,8 +44,12 @@ def compute(df: pd.DataFrame, days: int = 210, bins: int = 120) -> dict:
 
     # turnover decay factor per bar (recent bars weighted more).
     # use provided turnover (%) if present else estimate from volume.
-    turn = df["turnover"].values if "turnover" in df else np.full(len(df), 1.0)
-    turn = np.clip(np.nan_to_num(turn, nan=1.0), 0.05, 100) / 100.0
+    if "turnover" in df.columns:
+        turn = pd.to_numeric(df["turnover"], errors="coerce").to_numpy(dtype=float)
+    else:
+        turn = np.full(len(df), 1.0)
+    turn = np.where(np.isfinite(turn), turn, 1.0)
+    turn = np.clip(turn, 0.05, 100) / 100.0
 
     # iterate oldest->newest; each bar's chips *decay* by turnover of subsequent trading
     total_weight = np.zeros(bins)

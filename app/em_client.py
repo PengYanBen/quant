@@ -8,6 +8,8 @@ All higher layers cache results into SQLite, so a throttled call degrades gracef
 import time
 import threading
 import requests
+import json
+import re
 import pandas as pd
 from .config import USER_AGENT, EM_MIN_INTERVAL, EM_MAX_RETRY, EM_COOKIE
 
@@ -60,6 +62,47 @@ def secid(code: str) -> str:
     return f"1.{code}"
 
 
+def _sina_symbol(code: str) -> str:
+    code = str(code).strip()
+    if code.startswith(("6", "9", "5")):
+        return "sh" + code
+    if code.startswith(("4", "8")):
+        return "bj" + code
+    return "sz" + code
+
+
+def _sina_kline(code: str, datalen: int = 1200) -> pd.DataFrame:
+    """Fallback daily K-line from Sina finance (unadjusted); same schema as eastmoney kline."""
+    url = "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
+    params = {"symbol": _sina_symbol(code), "scale": "240", "ma": "no", "datalen": str(datalen)}
+    r = _session.get(url, params=params, timeout=15)
+    r.raise_for_status()
+    txt = (r.text or "").strip()
+    if not txt or txt in ("null", "[]"):
+        return pd.DataFrame()
+    txt = re.sub(r'([{,])\s*([A-Za-z_]\w*)\s*:', r'\1"\2":', txt)
+    arr = json.loads(txt)
+    if not arr:
+        return pd.DataFrame()
+    rows = []
+    prev_close = None
+    for it in arr:
+        try:
+            o = float(it["open"]); h = float(it["high"]); l = float(it["low"]); c = float(it["close"])
+            v = float(it["volume"]) / 100.0
+        except Exception:
+            continue
+        pc = prev_close if prev_close else o
+        rows.append({"date": str(it["day"]), "open": o, "close": c, "high": h, "low": l,
+                     "volume": v, "amount": round(c * v * 100, 2),
+                     "amplitude": round((h - l) / pc * 100, 2) if pc else 0.0,
+                     "pct_chg": round((c / pc - 1) * 100, 2) if pc else 0.0,
+                     "change": round(c - pc, 3) if pc else 0.0, "turnover": float("nan")})
+        prev_close = c
+    df = pd.DataFrame(rows); df["code"] = str(code); df["name"] = ""
+    return df
+
+
 _KLT = {"daily": 101, "weekly": 102, "monthly": 103, "60m": 60, "30m": 30, "15m": 15, "5m": 5, "1m": 1}
 
 
@@ -73,24 +116,37 @@ def kline(code: str, period: str = "daily", adjust: str = "qfq", beg: str = "0",
         "fields1": "f1,f2,f3,f4,f5,f6",
         "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
     }
-    js = _get_json(url, params)
-    data = js.get("data") or {}
-    klines = data.get("klines") or []
-    if not klines:
-        return pd.DataFrame(columns=["date", "open", "close", "high", "low", "volume", "amount",
-                                     "amplitude", "pct_chg", "change", "turnover", "code", "name"])
-    rows = []
-    for line in klines:
-        p = line.split(",")
-        rows.append(p)
-    df = pd.DataFrame(rows, columns=["date", "open", "close", "high", "low", "volume", "amount",
-                                     "amplitude", "pct_chg", "change", "turnover"])
-    for col in ["open", "close", "high", "low", "volume", "amount", "amplitude", "pct_chg", "change", "turnover"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["code"] = str(code)
-    df["name"] = data.get("name", "")
-    df = df.reset_index(drop=True)
-    return df
+    cols = ["date", "open", "close", "high", "low", "volume", "amount",
+            "amplitude", "pct_chg", "change", "turnover"]
+    df = None
+    try:
+        _throttle()
+        _resp = _session.get(url, params=params, timeout=5)
+        _resp.raise_for_status()
+        js = _resp.json()
+        data = js.get("data") or {}
+        klines = data.get("klines") or []
+        if klines:
+            rows = [line.split(",") for line in klines]
+            df = pd.DataFrame(rows, columns=cols)
+            for col in ["open", "close", "high", "low", "volume", "amount", "amplitude", "pct_chg", "change", "turnover"]:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+            df["code"] = str(code)
+            df["name"] = data.get("name", "")
+            df = df.reset_index(drop=True)
+    except Exception:
+        df = None
+    if df is not None and len(df):
+        return df
+    # fallback to Sina when eastmoney fails / throttled (daily only)
+    if period == "daily":
+        try:
+            sd = _sina_kline(code)
+            if sd is not None and len(sd):
+                return sd
+        except Exception:
+            pass
+    return pd.DataFrame(columns=cols + ["code", "name"])
 
 
 # spot snapshot fields: (field_code -> friendly name)

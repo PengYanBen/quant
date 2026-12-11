@@ -166,7 +166,10 @@ def analyze(code, days=300, indicator_groups=None) -> dict:
 
     sig = signals.evaluate(kline)
     pats = patterns.active(kline, window=1)
-    chip_res = chip.compute(kline, days=210)
+    try:
+        chip_res = chip.compute(kline, days=210)
+    except Exception:
+        chip_res = {"levels": [], "stats": {}}
 
     # latest highlight values
     latest = {}
