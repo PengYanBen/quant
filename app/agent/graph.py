@@ -1,138 +1,318 @@
-"""选股状态图（LangGraph）—— Phase 0 骨架，Phase 1 完善。
+"""选股状态图（LangGraph）—— Phase 1 · MVP 智能选股。
 
-主链（对齐 docs/agent-stock-selection-architecture.md §5.2）：
-    START
-      → parse_intent（解析意图；信息不足则 need_clarify）
-      → (need_clarify? ask_user ↺ : build_pool)
-      → build_pool（结构化筛选候选池）
-      → narrow（多策略/因子交叉，Phase 0 直通）
-      → analyze_each（逐票深度分析）
-      → score_rank（打分排序）
-      → write_report（可解释报告 + 免责声明）
-      → END
-    （写操作 commit（加自选/模拟建仓）不在本图内，Phase 2 用 interrupt() 单独 gate）
+主链（对齐 architecture §5.2）：
+    START → parse_intent →(need_clarify? ask_user : build_pool) → narrow
+          → analyze_each → score_rank → write_report → END
 
-设计原则：
-- **无 LLM 也能跑**：各节点走规则降级路径，产出“数据版报告”，绝不空转。
-- 有 LLM 时：parse_intent 用结构化输出抽取意图，write_report 用 LLM 生成可解释报告。
-- 只读：本图只调用只读工具（tools.py），不触发任何写操作。
+要点：
+- **自然语言 → 候选池 → 逐票分析 → 打分 → 可解释报告**。
+- 有 LLM：parse_intent 用结构化输出；write_report 用 LLM 基于工具证据生成报告。
+- 无 LLM：启发式意图 + 数据版报告（降级，不空转）。
+- **数值 grounding 自检**：报告中出现的每个数字都要能在工具证据里找到（容差匹配），
+  返回 grounding 比率，作为“数值可信”的量化验收。
+- 只读：所有节点只调用只读工具（tools.py），不触发写操作。
+- 会话持久化：可选 SqliteSaver checkpointer（thread_id = 会话 ID）。
 """
-from . import config, llm
+import json
+import re
+
+from . import config, llm, prompts
 from .state import AgentState
 from . import tools as T
 
 
-# ------------------------------- 节点 -------------------------------
-def node_parse_intent(state: AgentState) -> dict:
-    query = ""
+# --------------------------------- helpers ---------------------------------
+def _last_user_text(state: AgentState) -> str:
     msgs = state.get("messages") or []
-    if msgs:
-        last = msgs[-1]
-        query = last.get("content", "") if isinstance(last, dict) else str(last)
-    model = llm.get_llm(strong=False)
-    intent = {"raw_query": query, "industry": None, "style": None, "risk": None,
-              "horizon": None, "hard_filters": {}}
-    if model is not None:
+    if not msgs:
+        return ""
+    m = msgs[-1]
+    return m.get("content", "") if isinstance(m, dict) else str(m)
+
+
+def _num_tokens(text: str):
+    """抽取文本中的所有数字（含小数/负号/百分号前数字）。"""
+    out = []
+    for s in re.findall(r"-?\d+(?:\.\d+)?", text or ""):
         try:
-            from .state import StockIntent
-            structured = model.with_structured_output(StockIntent)
-            parsed = structured.invoke(
-                "从用户诉求中抽取结构化选股意图。只抽取，不要编造过滤阈值；没有的字段留空。\n用户诉求：" + query
-            )
-            intent = parsed.model_dump() if hasattr(parsed, "model_dump") else dict(parsed)
+            out.append(float(s))
+        except ValueError:
+            pass
+    return out
+
+
+def _grounding_check(report: str, evidence_obj) -> dict:
+    """数值二次校验：report 里每个数字是否能在 evidence 里找到（容差匹配）。"""
+    ev_text = json.dumps(evidence_obj, ensure_ascii=False, default=str)
+    ev_nums = _num_tokens(ev_text)
+    rep_nums = _num_tokens(report)
+    if not rep_nums:
+        return {"checked": 0, "matched": 0, "ratio": 1.0, "missing_sample": []}
+    matched, missing = 0, []
+    for r in rep_nums:
+        hit = False
+        for e in ev_nums:
+            tol = max(0.01, abs(e) * 0.02)
+            if abs(e - r) <= tol:
+                hit = True
+                break
+        if hit:
+            matched += 1
+        else:
+            missing.append(r)
+    return {"checked": len(rep_nums), "matched": matched,
+            "ratio": round(matched / len(rep_nums), 3),
+            "missing_sample": sorted(set(missing))[:15]}
+
+
+# --------------------------------- 节点 ---------------------------------
+def node_parse_intent(state: AgentState) -> dict:
+    import re as _re
+    import json as _json
+    query = _last_user_text(state)
+    intent = {"raw_query": query, "industry": None, "style": None, "risk": None,
+              "horizon": None, "keywords": [], "hard_filters": {}}
+    model = llm.get_llm(strong=False)
+    if model is not None and query.strip():
+        try:
+            sys_p = "你是信息抽取器。只输出一个 JSON 对象，不要任何解释或 Markdown。"
+            usr = ("从用户诉求抽取选股意图，输出 JSON，字段：industry(string|null), style(string|null), "
+                   "risk(string|null), horizon(string|null), keywords(array), "
+                   "hard_filters(object，仅含用户明确给出的数值阈值 pe_max/pb_max/pct_min/turnover_min/mv_min_yi)。\n"
+                   "用户诉求：" + query)
+            msg = model.invoke([{"role": "system", "content": sys_p}, {"role": "user", "content": usr}])
+            txt = getattr(msg, "content", "") or ""
+            m = _re.search(r"\{[\s\S]*\}", txt)
+            if m:
+                data = _json.loads(m.group(0))
+                for k in ("industry", "style", "risk", "horizon", "keywords", "hard_filters"):
+                    if k in data and data[k] not in (None, "", [], {}):
+                        intent[k] = data[k]
         except Exception:
-            pass  # 抽取失败 -> 保留启发式空意图
+            pass
+    # 关键词/正则兜底（不依赖模型，保证可用）
+    if not intent.get("industry"):
+        for kw in ("半导体", "芯片", "白酒", "医药", "新能源", "银行", "证券", "汽车", "光伏", "军工", "消费", "地产", "人工智能"):
+            if kw in query:
+                intent["industry"] = kw
+                break
+    hf = dict(intent.get("hard_filters") or {})
+    mpe = _re.search(r"(?:PE|市盈率)\s*(?:小于等于|小于|低于|不超过|不高于|<|≤)?\s*(\d+(?:\.\d+)?)", query, _re.I)
+    if mpe and "pe_max" not in hf:
+        hf["pe_max"] = float(mpe.group(1))
+    mpb = _re.search(r"(?:PB|市净率)\s*(?:小于等于|小于|低于|不超过|不高于|<|≤)?\s*(\d+(?:\.\d+)?)", query, _re.I)
+    if mpb and "pb_max" not in hf:
+        hf["pb_max"] = float(mpb.group(1))
+    intent["hard_filters"] = hf
     need_clarify = not query.strip()
     return {"intent": intent, "need_clarify": need_clarify,
-            "clarify_question": "" if not need_clarify else "请补充你的选股诉求（行业/风格/风险偏好/持仓周期）。"}
+            "clarify_question": "" if not need_clarify else "请补充选股诉求：行业/风格/风险偏好/持仓周期（或直接说想找什么样的股票）。"}
 
 
 def node_ask_user(state: AgentState) -> dict:
-    # 反问由前端/对话层承担；此处仅记录，Phase 1 接 HITL/SSE
-    return {}
+    return {"report": ""}
 
 
 def node_build_pool(state: AgentState) -> dict:
     intent = state.get("intent") or {}
     f = intent.get("hard_filters") or {}
     industry = intent.get("industry")
-    if f or industry:
-        res = T.screen_fundamental_impl(
-            pe_max=f.get("pe_max"), pb_max=f.get("pb_max"), pct_min=f.get("pct_min"),
-            turnover_min=f.get("turnover_min"), mv_min_yi=f.get("mv_min_yi"),
-            industry=industry, limit=max(config.MAX_CANDIDATES, 10))
-    else:
-        res = T.get_universe_impl()
-    rows = (res.get("data") or {}).get("rows") or []
-    candidates = [{"code": str(r.get("code")), "name": r.get("name"),
-                   "source": "screen" if (f or industry) else "universe"} for r in rows
-                  if r.get("code")]
-    candidates = candidates[:config.MAX_CANDIDATES]
-    return {"candidates": candidates}
+    has_filter = bool(f) or bool(industry)
+    cand = {}
+
+    res = T.screen_fundamental_impl(pe_max=f.get("pe_max"), pb_max=f.get("pb_max"),
+                                    pct_min=f.get("pct_min"), turnover_min=f.get("turnover_min"),
+                                    mv_min_yi=f.get("mv_min_yi"), industry=industry,
+                                    limit=max(config.MAX_CANDIDATES, 20))
+    for r in (res.get("data") or {}).get("rows") or []:
+        c = str(r.get("code") or "")
+        if c:
+            cand[c] = {"code": c, "name": r.get("name"), "source": "screen",
+                       "snapshot": {k: r.get(k) for k in ("price", "pct_chg", "pe", "pb", "turnover", "industry")}}
+
+    notes = []
+    fill_universe = (not has_filter and len(cand) < 5) or (has_filter and len(cand) == 0)
+    if fill_universe:
+        uni = T.get_universe_impl()
+        for r in (uni.get("data") or {}).get("rows") or []:
+            c = str(r.get("code") or "")
+            if c and c not in cand:
+                cand[c] = {"code": c, "name": r.get("name"), "source": "universe",
+                           "snapshot": {k: r.get(k) for k in ("price", "pct_chg", "pe", "pb", "industry")}}
+        if has_filter:
+            notes.append("行业/条件在实时快照中无命中，已回退核心自选池演示（受 spot 快照覆盖范围限制）")
+
+    candidates = list(cand.values())[:config.MAX_CANDIDATES]
+    notes.insert(0, "候选池 %d 只（has_filter=%s）" % (len(candidates), has_filter))
+    return {"candidates": candidates, "notes": (state.get("notes") or []) + notes}
 
 
 def node_narrow(state: AgentState) -> dict:
-    # Phase 0：直通。Phase 1：叠加 run_strategy/scan_signals 交叉命中缩池。
-    return {"candidates": state.get("candidates") or []}
+    # Phase 1：直通（多策略/因子交叉留待后续更充分使用）。Phase 2 可在此叠加 run_strategy/scan_signals 缩池。
+    q = _last_user_text(state)
+    notes = list(state.get("notes") or [])
+    for key, label in (("突破", "break_platform"), ("均线", "ma_bull"), ("放量", "vol_up"), ("海龟", "turtle")):
+        if key in q:
+            notes.append(f"识别到风格关键词“{key}”（策略 {label} 可作交叉验证，Phase 2 启用）")
+            break
+    return {"candidates": state.get("candidates") or [], "notes": notes}
 
 
 def node_analyze_each(state: AgentState) -> dict:
-    cands = (state.get("candidates") or [])[:5]  # Phase 0 限流：最多分析 5 只
+    cands = (state.get("candidates") or [])[:5]  # 限流：最多深度分析 5 只
     analyses = []
     for c in cands:
         r = T.analyze_stock_impl(c["code"])
-        analyses.append({"code": c["code"], "name": c.get("name"), "result": r})
+        q = T.get_quote_impl(c["code"])
+        analyses.append({"code": c["code"], "name": c.get("name"),
+                         "source": c.get("source"), "result": r, "quote": q})
     return {"analyses": analyses}
+
+
+def _score_one(a: dict):
+    data = (a.get("result") or {}).get("data") or {}
+    sig = data.get("signals") or {}
+    chip = data.get("chip_stats") or {}
+    quote = (a.get("quote") or {}).get("data") or {}
+    net = sig.get("net_score") or 0
+    profit = chip.get("profit_ratio")
+    pct = quote.get("pct_chg")
+    pe = quote.get("pe")
+    score, reasons = 0.0, []
+    score += float(net) * 8
+    reasons.append(f"买卖信号净分 {net}")
+    if profit is not None:
+        score += max(0.0, float(profit) - 50) * 0.1
+        reasons.append(f"获利盘 {profit}%")
+    if pct is not None:
+        score += float(pct)
+        reasons.append(f"当日涨跌 {pct}%")
+    if pe is not None and float(pe) > 0:
+        score += max(0.0, 30 - float(pe)) * 0.3
+        reasons.append(f"PE {pe}")
+    metrics = {"net_score": net, "profit_ratio": profit, "pct_chg": pct, "pe": pe}
+    return round(score, 2), reasons, metrics
 
 
 def node_score_rank(state: AgentState) -> dict:
     ranked = []
     for a in state.get("analyses") or []:
-        r = a.get("result") or {}
-        data = r.get("data") or {}
-        sig = (data.get("signals") or {})
-        net = sig.get("net_score") or 0
-        chip = data.get("chip_stats") or {}
-        profit = chip.get("profit_ratio") or 0
-        score = round(float(net) * 10 + float(profit) * 0.2, 2)  # 仅示意打分
-        reasons = [f"信号净分 {net}", f"获利比例 {profit}%"]
-        ranked.append({"code": a["code"], "name": a.get("name"), "score": score,
-                       "reasons": reasons, "evidence": [r.get("meta")]})
+        res = a.get("result") or {}
+        data = res.get("data") or {}
+        score, reasons, metrics = _score_one(a)
+        evidence = []
+        if res.get("meta"):
+            evidence.append({"stock": a["code"], "tool": "analyze_stock", **res["meta"]})
+        if (a.get("quote") or {}).get("meta"):
+            evidence.append({"stock": a["code"], "tool": "get_quote", **(a["quote"]["meta"])})
+        ranked.append({"code": a["code"], "name": a.get("name") or data.get("name"),
+                       "score": score, "reasons": reasons, "metrics": metrics,
+                       "evidence": evidence,
+                       "signals": {"recommendation": (data.get("signals") or {}).get("recommendation"),
+                                   "net_score": (data.get("signals") or {}).get("net_score")},
+                       "chip": data.get("chip_stats")})
     ranked.sort(key=lambda x: x["score"], reverse=True)
     return {"ranked": ranked}
+
+
+def _evidence_digest(state: AgentState) -> str:
+    lines = []
+    for a in (state.get("analyses") or [])[:5]:
+        res = a.get("result") or {}
+        d = res.get("data") or {}
+        sig = d.get("signals") or {}
+        chip = d.get("chip_stats") or {}
+        quote = (a.get("quote") or {}).get("data") or {}
+        asof = (res.get("meta") or {}).get("asof")
+        sig_reasons = "; ".join(s.get("reason", "") for s in (sig.get("signals") or [])[:4])
+        lines.append(
+            f"- {a['code']} {a.get('name')}（来源 {res.get('meta',{}).get('source')}，asof {asof}）："
+            f"最新DIF={d.get('latest',{}).get('DIF')},DEA={d.get('latest',{}).get('DEA')},MACD={d.get('latest',{}).get('MACD')},"
+            f"K={d.get('latest',{}).get('K')},D={d.get('latest',{}).get('D')},J={d.get('latest',{}).get('J')}; "
+            f"研判={sig.get('recommendation')}(净分{sig.get('net_score')},买{sig.get('buy_score')},卖{sig.get('sell_score')}); "
+            f"信号要点={sig_reasons or '无'}; "
+            f"获利盘={chip.get('profit_ratio')}%,平均成本={chip.get('avg_cost')},90%区间={chip.get('cost_90')}; "
+            f"快照: 价格={quote.get('price')},涨跌={quote.get('pct_chg')}%,PE={quote.get('pe')},PB={quote.get('pb')},行业={quote.get('industry')}"
+        )
+    return "\n".join(lines)
 
 
 def node_write_report(state: AgentState) -> dict:
     ranked = state.get("ranked") or []
     analyses = state.get("analyses") or []
-    from .prompts import DISCLAIMER
+    if not analyses:
+        return {"report": "未能获取到可分析的候选股（可能上游限流或筛选无结果）。" + "\n\n" + prompts.DISCLAIMER,
+                "degraded": True}
+
+    evidence_obj = {
+        "ranked": [{k: v for k, v in r.items() if k in ("code", "name", "score", "reasons", "metrics", "signals", "chip")} for r in ranked],
+        "stocks": [{ "code": a["code"], "name": a.get("name"),
+                     "analyze": a.get("result"), "quote": a.get("quote")} for a in analyses],
+    }
     model = llm.get_llm(strong=True)
-    if model is not None and analyses:
+    report = ""
+    if model is not None:
         try:
-            bullets = "\n".join(f"- {a['code']} {a.get('name')}: 净分={(a['result'].get('data') or {}).get('signals',{}).get('net_score')}"
-                                for a in analyses)
-            txt = model.invoke(
-                "基于以下工具结果撰写一份简洁的选股/分析报告（Markdown）。所有数字只能引用给定数据，不得编造。\n"
-                + bullets).content
-            return {"report": txt + "\n\n" + DISCLAIMER}
-        except Exception:
-            pass
-    # 降级：数据版报告
-    lines = ["## 选股分析（数据版·无 LLM）", ""]
-    for x in ranked:
-        lines.append(f"- **{x['code']} {x.get('name')}** 评分 {x['score']}；" + "；".join(x["reasons"]))
-    md = "\n".join(lines) + "\n\n" + DISCLAIMER
-    return {"report": md, "degraded": model is None}
+            evidence_text = _evidence_digest(state)
+            prompt = prompts.SELECTION_REPORT_PROMPT.format(
+                query=_last_user_text(state),
+                intent=json.dumps(state.get("intent") or {}, ensure_ascii=False),
+                evidence=evidence_text)
+            msg = model.invoke([{"role": "system", "content": prompts.SELECTION_SYSTEM_PROMPT},
+                                {"role": "user", "content": prompt}])
+            report = getattr(msg, "content", "") or ""
+        except Exception as e:  # noqa
+            report = ""
+            state_note = f"LLM 报告生成失败，降级为数据版：{e}"
+        else:
+            state_note = None
+    else:
+        state_note = None
+
+    degraded = False
+    if not report:
+        # 降级：数据版报告
+        degraded = True
+        lines = ["## 智能选股分析（数据版·无 LLM 可用）", ""]
+        for r in ranked:
+            lines.append(f"- **{r['code']} {r.get('name')}** 评分 {r['score']}；" + "；".join(r["reasons"]))
+        report = "\n".join(lines)
+
+    if prompts.DISCLAIMER not in report:
+        report = report + "\n\n" + prompts.DISCLAIMER
+
+    ground = _grounding_check(report, evidence_obj)
+    notes = list(state.get("notes") or [])
+    if state_note:
+        notes.append(state_note)
+    if ground["ratio"] < 1.0 and ground["checked"] > 0:
+        notes.append(f"数值自检：{ground['matched']}/{ground['checked']} 个数字可在证据中找到（可能含模型归纳性表述）")
+    return {"report": report, "grounding": ground, "degraded": degraded, "notes": notes}
 
 
 def route_after_intent(state: AgentState) -> str:
     return "ask_user" if state.get("need_clarify") else "build_pool"
 
 
-# ------------------------------- 构建图 -------------------------------
-def build_select_graph(checkpointer=None):
-    """构建并编译选股状态图。未配置 LLM 亦可运行（降级）。"""
+# --------------------------------- 构建图 ---------------------------------
+def _make_checkpointer():
+    try:
+        import sqlite3
+        from pathlib import Path
+        from langgraph.checkpoint.sqlite import SqliteSaver
+        p = Path(config.AGENT_DB_PATH)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(p), check_same_thread=False)
+        return SqliteSaver(conn)
+    except Exception:
+        return None
+
+
+def build_select_graph(checkpointer="auto"):
     from langgraph.graph import StateGraph, START, END
+
+    if checkpointer == "auto":
+        checkpointer = _make_checkpointer()
 
     g = StateGraph(AgentState)
     g.add_node("parse_intent", node_parse_intent)
@@ -155,9 +335,18 @@ def build_select_graph(checkpointer=None):
     return g.compile(checkpointer=checkpointer)
 
 
-def run_select(query: str, thread_id: str | None = None) -> dict:
-    """便捷入口：跑一次选股主链，返回最终 state。"""
-    app = build_select_graph()
-    init = {"messages": [{"role": "user", "content": query}]}
+def run_select(query: str, thread_id: str = None) -> dict:
+    """便捷入口：跑一次选股主链，返回最终 state（含 report / ranked / intent / grounding）。"""
+    app = build_select_graph(checkpointer=("auto" if thread_id else None))
+    init = {"messages": [{"role": "user", "content": query}], "thread_id": thread_id or ""}
     cfg = {"configurable": {"thread_id": thread_id}} if thread_id else None
     return app.invoke(init, cfg)
+
+
+def stream_select(query: str, thread_id: str = None):
+    """生成器：逐步产出每个节点的更新（供 SSE 使用）。"""
+    app = build_select_graph(checkpointer=("auto" if thread_id else None))
+    init = {"messages": [{"role": "user", "content": query}], "thread_id": thread_id or ""}
+    cfg = {"configurable": {"thread_id": thread_id}} if thread_id else None
+    for update in app.stream(init, cfg, stream_mode="updates"):
+        yield update
