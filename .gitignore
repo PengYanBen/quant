@@ -7,3 +7,5 @@ data/
 # runtime error logs (keep only .gitkeep)
 app/logs/*
 !app/logs/.gitkeep
+# python venv (Phase 0 Agent)
+.venv/
