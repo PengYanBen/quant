@@ -109,3 +109,48 @@ def agent_run(run_id: str):
     if res is None:
         return JSONResponse(status_code=404, content={"ok": False, "error": f"run {run_id} 不存在"})
     return {"ok": True, "run_id": run_id, **res} if isinstance(res, dict) else {"ok": True, "run_id": run_id, "result": res}
+
+
+# --------------------------- Phase 2: 深度研究（Deep Agents）---------------------------
+@router.post("/research")
+async def agent_research(request: Request):
+    """深度研究：主代理 + 4 子代理（技术/基本面/资金/风险）+ 虚拟文件 + 综合报告。"""
+    body = await _read_body(request)
+    query = str(body.get("query") or "")
+    run_id = body.get("run_id") or ("research-" + uuid.uuid4().hex[:10])
+    if not query.strip():
+        return JSONResponse(status_code=400, content={"ok": False, "error": "query 不能为空"})
+    if not llm.is_available():
+        return JSONResponse(status_code=503, content={"ok": False, "error": "LLM 未配置", "meta": config.summary()})
+    try:
+        from .deep_agent import run_research
+        res = run_research(query, run_id=run_id)
+        try:
+            memory.save_run(run_id, run_id, query, res)
+        except Exception:
+            pass
+        return {"ok": True, **res}
+    except Exception as e:  # noqa
+        return JSONResponse(status_code=500, content={"ok": False, "error": str(e)})
+
+
+@router.post("/research/stream")
+async def agent_research_stream(request: Request):
+    """深度研究 SSE 流式：逐步推送节点/工具调用/中间文件事件（过程时间线）。"""
+    body = await _read_body(request)
+    query = str(body.get("query") or "")
+    run_id = body.get("run_id") or ("research-" + uuid.uuid4().hex[:10])
+    if not query.strip():
+        return JSONResponse(status_code=400, content={"ok": False, "error": "query 不能为空"})
+    if not llm.is_available():
+        return JSONResponse(status_code=503, content={"ok": False, "error": "LLM 未配置"})
+
+    def gen():
+        from .deep_agent import stream_research
+        try:
+            for ev in stream_research(query, run_id=run_id):
+                yield f"data: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"
+        except Exception as e:  # noqa
+            yield f"data: {json.dumps({'event': 'error', 'error': str(e)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")

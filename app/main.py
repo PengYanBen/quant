@@ -303,3 +303,22 @@ def api_ipo_reminder():
 @app.get("/api/health")
 def health():
     return {"ok": True}
+
+
+# ---------------------- 智能选股 Agent（Phase 1/2，默认关闭，不影响主系统）----------------------
+# 默认 AGENT_ENABLED=0：不挂载路由、不加导航，主系统行为完全不变。
+# 启用：.env 置 AGENT_ENABLED=1 并配置 AGENT_LLM_* 后重启。
+try:
+    from .agent import config as _agent_config
+    if _agent_config.AGENT_ENABLED:
+        from .agent import api as _agent_api
+        app.include_router(_agent_api.router)
+        if not any(n.get("key") == "agent" for n in NAV):
+            NAV.append({"href": "/agent", "key": "agent", "label": "AI选股", "icon": "🤖"})
+
+        @app.get("/agent", response_class=HTMLResponse)
+        def agent_page(request: Request):
+            return page(request, "agent.html", "agent")
+except Exception as _e:  # 任何情况下都不影响主系统
+    import logging as _logging
+    _logging.getLogger(__name__).warning("agent module not mounted: %s", _e)

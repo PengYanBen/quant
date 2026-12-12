@@ -1,4 +1,4 @@
-# ===== InStock 智能选股 Agent 依赖（Phase 0 PoC 锁定版本）=====
+# ===== InStock 智能选股 Agent 依赖（锁定版本）=====
 # 单独安装，不并入主 requirements.txt；靠 AGENT_ENABLED 开关启用。
 # 通用 LLM：统一走 OpenAI 兼容协议，换模型/换厂商只改 .env 的 base_url + model，
 #           无需改动代码（DeepSeek / Qwen / OpenAI / vLLM / LiteLLM 均适用）。
@@ -9,7 +9,8 @@ langchain-openai==1.8.9          # ChatOpenAI(base_url=...) —— 通用 OpenAI
 langgraph==1.3.3                 # 主骨架：StateGraph / checkpointer / interrupt / 流式
 langgraph-checkpoint-sqlite==3.2.0   # 会话持久化 AsyncSqliteSaver
 langsmith==0.16.12               # 追踪/评估（生产可关）
-# ---- 可选：按需解注释 ----
-# deepagents~=0.7               # Phase 2 深度研究子图
+# ---- Phase 2：深度研究（Deep Agents）----
+deepagents==0.7.49               # create_deep_agent：子代理 / 虚拟文件 / HITL
+# ---- 可选（按需）----
 # langchain-deepseek            # DeepSeek 厂商专属包（需要 reasoning_content 时）
 # langchain-openrouter          # OpenRouter 厂商专属包

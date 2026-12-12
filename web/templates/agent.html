@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}AI 智能选股 · 深度研究 · InStock{% endblock %}
+{% block pagetitle %}AI 智能选股 · 深度研究{% endblock %}
+
+{% block content %}
+<style>
+  .agent-input { display:flex; gap:10px; align-items:flex-start; margin-bottom:14px; flex-wrap:wrap; }
+  .agent-input textarea { flex:1; min-width:280px; min-height:64px; padding:10px; border:1px solid #d0d5dd;
+    border-radius:8px; font-size:14px; font-family:inherit; resize:vertical; }
+  .agent-input .hint { width:100%; }
+  .agent-btn { padding:10px 20px; background:#2563eb; color:#fff; border:none; border-radius:8px; cursor:pointer; font-size:14px; }
+  .agent-btn:disabled { background:#9aa7c7; cursor:not-allowed; }
+  .agent-grid { display:grid; grid-template-columns: 360px 1fr; gap:16px; }
+  @media (max-width:900px){ .agent-grid{ grid-template-columns:1fr; } }
+  .agent-timeline, .agent-result { background:#fff; border:1px solid #e5e7eb; border-radius:10px; padding:14px; }
+  .agent-timeline h3, .agent-result h3 { margin:0 0 10px; font-size:15px; }
+  #timeline { font-size:13px; max-height:70vh; overflow:auto; }
+  .tl-item { padding:6px 8px; border-left:3px solid #93c5fd; margin-bottom:6px; background:#f8fafc; border-radius:4px; }
+  .tl-item.done { border-left-color:#22c55e; }
+  .tl-item.err { border-left-color:#ef4444; background:#fef2f2; }
+  .report-pre { white-space:pre-wrap; word-break:break-word; font-size:13px; line-height:1.6;
+    max-height:72vh; overflow:auto; background:#0f172a; color:#e2e8f0; padding:14px; border-radius:8px; margin:0; }
+</style>
+
+<div class="agent-input">
+  <textarea id="agentQuery" placeholder="例：对 600519 贵州茅台 和 000858 五粮液 做深度研究对比：分别从技术面、基本面、风险面分析，汇总成对比报告。"></textarea>
+  <button id="agentRun" class="agent-btn">开始深度研究</button>
+  <div class="hint muted tiny">主代理 + 子代理（技术面 / 基本面 / 风险面）分工 → 中间产物写入虚拟文件 → 主代理综合成可解释报告。所有数字来自真实工具，缺失如实标注；仅供研究，不构成投资建议。</div>
+</div>
+
+<div class="agent-grid">
+  <div class="agent-timeline">
+    <h3>过程时间线</h3>
+    <div id="timeline"><div class="muted tiny">尚未开始</div></div>
+  </div>
+  <div class="agent-result">
+    <h3>研究结果</h3>
+    <div id="result"><div class="muted">尚未开始</div></div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function(){
+  var btn = document.getElementById('agentRun');
+  var tl = document.getElementById('timeline');
+  var res = document.getElementById('result');
+
+  function addItem(text, cls){
+    var d = document.createElement('div');
+    d.className = 'tl-item' + (cls ? ' ' + cls : '');
+    d.textContent = text;
+    tl.appendChild(d);
+    tl.scrollTop = tl.scrollHeight;
+  }
+  function showReport(md){
+    res.innerHTML = '';
+    var pre = document.createElement('pre');
+    pre.className = 'report-pre';
+    pre.textContent = md || '(空)';
+    res.appendChild(pre);
+  }
+  function setResultText(t){ res.innerHTML = '<div class="muted">' + t + '</div>'; }
+
+  function handleEvent(ev){
+    if(ev.event === 'start'){
+      addItem('▶ 开始研究，标的：' + ((ev.codes||[]).join('、') || '(核心池)') + (ev.note ? ('（' + ev.note + '）') : ''));
+    } else if(ev.event === 'subagent'){
+      addItem('子代理[' + ev.subagent + '] 分析 ' + ev.code + ' → ' + ev.file);
+    } else if(ev.event === 'synthesis'){
+      addItem('主代理综合中…');
+    } else if(ev.event === 'report'){
+      showReport(ev.report);
+    } else if(ev.event === 'files'){
+      addItem('虚拟文件：' + (ev.files||[]).map(function(f){return f.path;}).join(' , '), 'done');
+    } else if(ev.event === 'done'){
+      addItem('✔ 研究结束', 'done');
+    } else if(ev.event === 'error'){
+      addItem('错误：' + ev.error, 'err');
+    }
+  }
+
+  async function runResearch(){
+    var q = document.getElementById('agentQuery').value.trim();
+    if(!q){ alert('请输入研究诉求'); return; }
+    tl.innerHTML = ''; setResultText('研究进行中，请稍候…');
+    btn.disabled = true;
+    addItem('提交研究诉求：' + q);
+    try{
+      var resp = await fetch('/api/agent/research/stream', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({query: q})
+      });
+      if(!resp.ok || !resp.body){
+        var t = await resp.text().catch(function(){return '';});
+        addItem('请求失败 ' + resp.status + '：' + (t||'').slice(0,300), 'err');
+        setResultText('失败（HTTP ' + resp.status + '）');
+        btn.disabled = false; return;
+      }
+      var reader = resp.body.getReader();
+      var dec = new TextDecoder(); var buf = '';
+      while(true){
+        var r = await reader.read();
+        if(r.done) break;
+        buf += dec.decode(r.value, {stream:true});
+        var idx;
+        while((idx = buf.indexOf('\n\n')) >= 0){
+          var chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          var line = chunk.split('\n').filter(function(l){return l.indexOf('data:')===0;})[0];
+          if(!line) continue;
+          var ev; try{ ev = JSON.parse(line.slice(5).trim()); }catch(e){ continue; }
+          handleEvent(ev);
+        }
+      }
+    }catch(e){
+      addItem('连接异常：' + e, 'err');
+      setResultText('异常');
+    }
+    btn.disabled = false;
+  }
+
+  btn.addEventListener('click', runResearch);
+})();
+</script>
+{% endblock %}
