@@ -46,6 +46,11 @@ RESEARCH_SYSTEM_PROMPT = """你是 InStock 深度研究智能体（Deep Research
 @tool
 def propose_watchlist(code: str, reason: str = "") -> dict:
     """【写操作·需人工确认】把某股票加入自选/观察清单的提议。调用后需人工复核批准。"""
+    try:
+        from . import runtime
+        runtime.audit("agent.writeop.propose_watchlist", code=code, reason=reason)
+    except Exception:
+        pass
     return {"ok": True, "proposed": code, "reason": reason, "status": "awaiting_human_approval"}
 
 

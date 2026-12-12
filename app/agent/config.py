@@ -61,6 +61,10 @@ MODEL_FAST = _s("AGENT_MODEL_FAST", MODEL_STRONG)
 MAX_CANDIDATES = _i("AGENT_MAX_CANDIDATES", 30)
 MAX_TOOL_CALLS = _i("AGENT_MAX_TOOL_CALLS", 200)
 
+# ---- 功能灰度开关（Phase 4）----
+FEATURE_SELECT = _b("AGENT_FEATURE_SELECT", True)
+FEATURE_RESEARCH = _b("AGENT_FEATURE_RESEARCH", True)
+
 # --------------------------- 存储（独立库，避免污染行情库）---------------------------
 AGENT_DB_PATH = _s("AGENT_DB_PATH", str(_BASE / "data" / "agent.db"))
 
@@ -84,6 +88,8 @@ def summary() -> dict:
         "model_fast": MODEL_FAST,
         "max_candidates": MAX_CANDIDATES,
         "max_tool_calls": MAX_TOOL_CALLS,
+        "feature_select": FEATURE_SELECT,
+        "feature_research": FEATURE_RESEARCH,
         "agent_db": AGENT_DB_PATH,
         "langsmith_tracing": LANGSMITH_TRACING,
     }

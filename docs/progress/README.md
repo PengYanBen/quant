@@ -7,12 +7,14 @@
 | Phase 0 · 调研与 PoC | ✅ 通过（已提交 GitHub） | [phase0.md](./phase0.md) | 工具层 grounding 校验 PASS；单票 LLM 报告跑通；`run_poc.py` |
 | Phase 1 · MVP 智能选股 | ✅ 通过（已提交 GitHub） | [phase1.md](./phase1.md) | 主链 + `/api/agent/select`(+SSE)；有 LLM 可解释报告、无 LLM 降级 |
 | Phase 2 · Deep Agents 深度研究 | ✅ 通过（已提交 GitHub） | [phase2.md](./phase2.md) | `deepagents.create_deep_agent` + 可靠编排；子代理 + 虚拟文件 + `/agent` 页面 + `/api/agent/research(/stream)` |
-| Phase 3 · 评估与优化 | ✅ 通过（已提交 GitHub） | [phase3.md](./phase3.md) · [评估报告](./phase3-eval-report.md) | walk-forward 评估框架 + 基准对比 + 信号门控优化版；记忆/偏好/指标基础设施；LangSmith env 可开 |
-| Phase 4 · 产品化与稳定性 | ⬜ 待开始 | — | 并发/预算/限流/审计/灰度 |
+| Phase 3 · 评估与优化 | ✅ 通过（已提交 GitHub） | [phase3.md](./phase3.md) · [评估报告](./phase3-eval-report.md) | walk-forward 评估框架 + 基准对比 + 信号门控优化版 |
+| Phase 4 · 产品化与稳定性 | ✅ 通过（已提交 GitHub） | [phase4.md](./phase4.md) | 并发/限流/预算/审计/灰度/健康 + [使用与运维手册](../agent-usage.md) |
+
+> Phase 0–4 全部完成。使用/运维见 [docs/agent-usage.md](../agent-usage.md)。
 
 ## 测试与运行说明
 - 测试使用**作业环境预置模型**（tokenhub / `deepseek-v4.1-flash-1017`），通过环境变量注入，未写入仓库。
-- **生产用可配置 DeepSeek / Qwen**：`.env` 设 `AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_MODEL_STRONG`，代码 provider 无关、无需改代码。
+- **生产用可配置 DeepSeek / Qwen**：`.env` 设 `AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_MODEL_STRONG`，代码 provider 无关。
 - Agent 依赖单独 `requirements-agent.txt`；代码自包含 `app/agent/`，默认不挂载、不影响主系统（`AGENT_ENABLED=0`）。
 - 单票 PoC：`scripts/agent_poc/run_poc.py --code 600000 [--report]`
 - 选股主链：`scripts/agent_poc/run_select_demo.py --query "..." [--json]`
