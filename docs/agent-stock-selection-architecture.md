@@ -3,7 +3,7 @@
 > 文档类型：架构设计与实施方案（**仅方案，不含代码实现**）
 > 适用系统：`quant`（InStock · A股智能分析系统，FastAPI + akshare/东方财富 + SQLite 缓存）
 > 目标能力：接入 **LangChain / LangGraph / Deep Agents**，实现「自然语言 → 智能选股 → 可解释报告」的 Agent 化选股
-> 版本：v0.1（草案）　日期：2026-12-12　状态：待评审
+> 版本：v0.2（已结合官方文档核对，2026-12-12）　状态：待评审
 
 ---
 
@@ -113,34 +113,39 @@ flowchart TD
 - **Deep Agents 做深度研究**：当需要"对一个行业/一批票做多轮资料研究、并行子任务、把大量中间结果放到虚拟文件再综合"时，Deep Agents 的规划/子代理/虚拟文件天然契合。定位为**进阶能力（Phase 2）**，跑在 LangGraph 主线内的一个"深度研究子图"。
 
 ### 3.3 LLM 接入
-- 统一用 **OpenAI 兼容协议**接入：`ChatOpenAI(base_url=..., api_key=..., model=...)`。可选后端：DeepSeek、华为云盘古/ModelArts 推理、Qwen（DashScope 兼容）、或本地 vLLM。
-- 复杂推理用"强模型"（如 DeepSeek-V3/R1 类），简单工具调度/格式化用"快模型"，**分档降本**。
-- 结构化输出用 `model.with_structured_output(PydanticModel)`，把"选股意图/过滤条件/评分卡"约束成 schema，降低幻觉。
+- 统一走 **OpenAI 兼容协议**：`from langchain_openai import ChatOpenAI` → `ChatOpenAI(model="...", base_url=".../v1", api_key="...")`。base_url 解析优先级：显式 `base_url` → `OPENAI_API_BASE` → `OPENAI_BASE_URL`。
+- **重要（2026-12，版本敏感）**：新版 `ChatOpenAI` 官方定位"仅面向 OpenAI 官方规范"，对 **DeepSeek / OpenRouter / LiteLLM / vLLM** 等扩展型服务，建议优先用**厂商专属包**（如 `langchain-deepseek`、`langchain-openrouter`）或写一个薄的 `ChatOpenAI` 子类；直接 `ChatOpenAI(base_url=...)` 对标准工具调用仍可用，但可能丢失 `reasoning_content` 等非标准字段。
+- **华为云盘古 / ModelArts**：暂无可核实的一方 LangChain 集成文档，作为**集成验证（spike）**：确认其推理端点是否真正支持 OpenAI Chat Completions + 工具调用，否则用自定义 `ChatModel` 子类封装。（此项标记为不确定，需实测）
+- **结构化输出策略**：仅 OpenAI/Anthropic/Gemini/xAI 支持原生 JSON Schema（`ProviderStrategy`）；DeepSeek/Qwen/vLLM 等走 **`ToolStrategy`（工具调用兜底）+ Pydantic 校验**，把"选股意图/过滤条件/评分卡/选股清单"约束成 schema，显著降低幻觉。
+- 分档降本：复杂推理用强模型，工具调度/格式化用快模型。
 
 ### 3.4 可观测与评估
 - **LangSmith** 追踪每个 run / 节点 / 工具调用的输入输出、耗时、token、成本，便于调 prompt 与定位问题（生产可关闭）。
 - **离线评估**：把"Agent 选出的组合作 walk-forward 历史回测"，与 **11 个内置策略 / 等权持有 / 沪深300** 对比。
 
-### 3.5 依赖清单（示意，安装以 pip 最新稳定为准）
+### 3.5 依赖清单（点对点核对，2026-12-12；版本会快速漂移，落地时重新锁定）
 ```text
-langchain            >= 0.3
-langchain-core       >= 0.3
-langgraph            >= 0.2 (含 prebuilt: create_react_agent)
-langgraph-checkpoint-sqlite   # AsyncSqliteSaver 持久化
-langchain-openai     >= 0.2   # ChatOpenAI(base_url=...) 兼容各类 OpenAI 协议
-langsmith            # 追踪/评估（可选，生产可关）
-deepagents           # 深度智能体脚手架（Phase 2 引入）
-# 可选：检索/新闻
-tavily-python        # Web 搜索工具（可选）
-chromadb / langchain-community  # 向量库（RAG，可选）
+langchain                    ~= 1.6    # 1.6.0；含 create_agent / 中间件
+langchain-core               ~= 1.9    # 1.9.4
+langgraph                    ~= 1.3    # 1.3.3；运行时 / StateGraph
+langgraph-checkpoint-sqlite  ~= 3.2    # AsyncSqliteSaver 持久化
+langchain-openai             ~= 1.8    # 1.8.9；ChatOpenAI(base_url=...)
+deepagents                   ~= 0.7    # 0.7.49；深度智能体脚手架（Phase 2）
+langsmith                    ~= 0.16   # 追踪 / 评估（生产可关）
+# 可选
+langchain-tavily             ~= 0.2    # Web 搜索（需 TAVILY_API_KEY）
+langgraph-checkpoint-postgres ~= 3.x   # 生产级持久化（可选）
+# 说明：DeepSeek/Qwen 等按厂商另加 langchain-* 或薄子类
 ```
-> 版本敏感，落地时锁定到当时最新稳定版本并写 `requirements-agent.txt`。
+> 关键：LangChain v1 中 **`langgraph.prebuilt.create_react_agent` 已由 `langchain.agents.create_agent` 取代**（仍基于 LangGraph，继承持久化/流式/HITL）。全部依赖 Python ≥ 3.11，单独 `requirements-agent.txt`，不默认并入主 requirements。
 
-### 3.6 参考来源
-- LangChain 文档：<https://python.langchain.com>（Tools / Structured output / RAG / ChatOpenAI OpenAI-compatible）
-- LangGraph 文档：<https://langchain-ai.github.io/langgraph/>（StateGraph / Persistence / Human-in-the-loop / Streaming）
-- Deep Agents 仓库：<https://github.com/langchain-ai/deepagents>
-- LangSmith：<https://docs.smith.langchain.com>
+### 3.6 参考来源（官方文档，2026-12-12 核对）
+- Deep Agents 概览：https://docs.langchain.com/oss/python/deepagents/overview ；PyPI：https://pypi.org/project/deepagents/
+- LangGraph（概览/持久化/中断/流式）：https://docs.langchain.com/oss/python/langgraph/overview · /persistence · /interrupts · /streaming
+- LangChain（智能体/模型/结构化输出/检索）：https://docs.langchain.com/oss/python/langchain/agents · /models · /structured-output · /retrieval
+- LangChain v1 变更（create_agent 替代 create_react_agent、中间件）：https://docs.langchain.com/oss/python/releases/langchain-v1
+- ChatOpenAI 集成（base_url / OpenAI 兼容）：https://docs.langchain.com/oss/python/integrations/chat/openai
+- LangSmith 评估概念：https://docs.langchain.com/langsmith/evaluation-concepts
 
 ---
 
@@ -256,12 +261,26 @@ flowchart LR
 - **流式**：`astream(..., stream_mode="updates")` 把"正在分析哪只票/步骤"实时推给前端（SSE）。
 
 ### 5.3 Deep Agent（深度研究子图，Phase 2）
-把 `analyze → score → report` 中"针对一批候选/一个行业做深入调研"包装为一个 **Deep Agent 子图**：
-- **规划**：主代理用 todo 列表拆解"先筛基本面→再看看资金→最后技术面共振→写报告"。
-- **子代理**：`技术面代理`（调指标/信号/形态工具）、`基本面代理`、`资金面代理`、`风险代理`（回撤/波动/集中度）、`报告代理`。
-- **虚拟文件系统**：每个子代理把中间分析写进虚拟文件（如 `/analyses/600519.md`），主代理后续读取综合，**避免上下文爆炸**。
-- **human-in-the-loop**：关键写操作/低置信结论，`interrupt` 等人工确认。
-- 用 `deepagents.create_deep_agent(tools=[...], instructions=<选股守则>, subagents=[...], model=...)` 创建，作为主图的一个节点接入。
+把"针对一批候选/一个行业做深入调研"包装为一个 **Deep Agent 子图**（`deepagents` 构建在 LangGraph + LangChain `create_agent` 之上）：
+- **创建**（示意，参数以安装版 API 为准）：
+  ```python
+  from deepagents import create_deep_agent
+  from langchain.agents.middleware import TodoListMiddleware
+  agent = create_deep_agent(
+      model=llm, tools=[...],
+      system_prompt="你是选股研究助手，所有数字必须来自工具……",
+      middleware=[TodoListMiddleware()],     # v0.7+ 规划默认关闭，需显式开启
+      interrupt_on={"commit_action": True},  # 写操作前中断等人工确认
+      checkpointer=checkpointer,
+  )
+  ```
+- **规划**：v0.7 起 todo 列表默认关闭，用 `TodoListMiddleware` 开启（`write_todos`，状态 pending/in_progress/completed）。
+- **子代理**：内置 `task` 工具 + 默认 general-purpose 子代理；支持**同步**与**异步（并行 launch/check/cancel）**；上下文 `isolated`（默认）或 `fork`。拆分：技术面/基本面/资金面/风险/报告子代理。
+- **虚拟文件系统**：`ls/read_file/write_file/edit_file/glob/grep`，后端可选内存/本地磁盘/`Store`；子代理把中间分析写文件（如 `/analyses/600519.md`），**避免上下文爆炸**；支持按 glob 的读写**权限**（first-match-wins）。
+- **上下文管理**：大工具输出自动摘要/离载、`AGENTS.md` 记忆、`Skills(SKILL.md)` 渐进披露。
+- **HITL**：`interrupt_on={...}` 在敏感工具调用前暂停（底层是 LangGraph `interrupt`）。
+- **工具/MCP**：`tools=` 接受 Python 函数 / LangChain 工具 / MCP server。
+- 定位：仅在"复杂/长程研究"诉求启用；简单单票分析走 LangGraph 主图即可，控制成本与可控性。
 
 ---
 
@@ -415,7 +434,7 @@ app/agent/
 
 ### Phase 0 · 调研与 PoC（约 1 周）
 - 目标：验证"工具 + 单 Agent"能否对**一只票**跑通"分析→报告"。
-- 任务：锁定依赖版本；写 `tools.py` 最小集（analyze_stock / get_quote / backtest）；用 `create_react_agent` 跑单票；跑通 LLM 接入（OpenAI 兼容）。
+- 任务：锁定依赖版本；写 `tools.py` 最小集（analyze_stock / get_quote / backtest）；用 `create_agent`（LangChain v1，替代旧 `create_react_agent`）跑单票；跑通 LLM 接入（OpenAI 兼容）。
 - 交付：可运行的 PoC 脚本 + 一段单票分析报告样例。
 - 验收：单票报告数值与 `/api/analyze` 一致（工具 grounding 校验通过）。
 
