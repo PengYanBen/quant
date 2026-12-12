@@ -424,22 +424,40 @@ def get_logs(code=None, strategy=None, limit=200):
     return _rows_to_logs(rows)
 
 
-def log_query(code=None, page=1, page_size=20):
+def _boundary_ts(s, end_of_day=False):
+    """日期/时间边界 -> Unix 秒；仅日期时按当天 00:00:00 或 23:59:59。"""
+    if s is None or s == "":
+        return None
+    s = str(s).strip().replace("T", " ")
+    if len(s) <= 10:                         # 'YYYY-MM-DD'
+        s = s + (" 23:59:59" if end_of_day else " 00:00:00")
+    return _parse_ts(s)
+
+
+def log_query(code=None, page=1, page_size=20, order="desc", start=None, end=None):
+    """分页查询交易流水；支持按 code 过滤、按时间排序(asc/desc)、按时间范围(start/end)筛选。"""
     try:
         page = max(1, int(page or 1))
         page_size = max(1, min(200, int(page_size or 20)))
     except Exception:
         page, page_size = 1, 20
+    order_dir = "ASC" if str(order).lower() == "asc" else "DESC"
+    conds, params = [], []
+    if code:
+        conds.append("code=?"); params.append(str(code))
+    st = _boundary_ts(start, end_of_day=False)
+    en = _boundary_ts(end, end_of_day=True)
+    if st is not None:
+        conds.append("ts >= ?"); params.append(st)
+    if en is not None:
+        conds.append("ts <= ?"); params.append(en)
+    where = ("WHERE " + " AND ".join(conds)) if conds else ""
     with _lock:
         with _conn() as c:
-            if code:
-                total = c.execute("SELECT COUNT(*) FROM trade_log WHERE code=?", (str(code),)).fetchone()[0]
-                cur = c.execute("SELECT * FROM trade_log WHERE code=? ORDER BY id DESC LIMIT ? OFFSET ?",
-                                (str(code), page_size, (page - 1) * page_size))
-            else:
-                total = c.execute("SELECT COUNT(*) FROM trade_log").fetchone()[0]
-                cur = c.execute("SELECT * FROM trade_log ORDER BY id DESC LIMIT ? OFFSET ?",
-                                (page_size, (page - 1) * page_size))
+            total = c.execute(f"SELECT COUNT(*) FROM trade_log {where}", params).fetchone()[0]
+            cur = c.execute(
+                f"SELECT * FROM trade_log {where} ORDER BY ts {order_dir}, id {order_dir} LIMIT ? OFFSET ?",
+                params + [page_size, (page - 1) * page_size])
             rows = cur.fetchall()
     pages = ((total + page_size - 1) // page_size) if total else 0
     return {"logs": _rows_to_logs(rows), "total": total, "page": page, "page_size": page_size, "pages": pages}

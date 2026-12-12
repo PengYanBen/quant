@@ -195,8 +195,9 @@ def api_trade_status():
 
 
 @app.get("/api/trade/logs")
-def api_trade_logs(code: str | None = None, page: int = 1, page_size: int = 20):
-    return trading.log_query(code=code, page=page, page_size=page_size)
+def api_trade_logs(code: str | None = None, page: int = 1, page_size: int = 20,
+                   order: str = "desc", start: str | None = None, end: str | None = None):
+    return trading.log_query(code=code, page=page, page_size=page_size, order=order, start=start, end=end)
 
 
 @app.delete("/api/trade/log/{log_id}")

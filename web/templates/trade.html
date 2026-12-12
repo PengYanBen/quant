@@ -24,7 +24,7 @@
       <div class="field"><label>方向</label><select id="t-side"><option value="buy">买入</option><option value="sell">卖出</option></select></div>
       <div class="field"><label>数量(股)</label><input id="t-qty" type="number" value="100"></div>
       <div class="field"><label>价格（可手动改）</label><input id="t-price" type="number" step="0.01" value="10"></div>
-      <div class="field"><label>成交时间</label><input id="t-dt" type="datetime-local" step="1" onchange="onDtChange()"></div>
+      <div class="field"><label>成交时间（可点选/可直接输入）</label><input id="t-dt" type="text" placeholder="YYYY-MM-DD HH:MM:SS" onchange="onDtChange()"></div>
     </div>
     <button class="btn primary" onclick="submitOrder()">记账成交</button>
     <p class="muted tiny" style="margin-top:10px;line-height:1.7">买入：按金额加入并摊薄持仓成本；卖出：按现价实现盈亏并扣减持股。改动「成交时间」会自动带出该日收盘价作参考（仍可手动改价）。均为模拟记账。</p>
@@ -49,16 +49,30 @@
 
 <div class="card" style="margin-top:16px">
   <h3>📒 全部交易日志</h3>
+  <div id="gFilter" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+    <span class="muted tiny">排序</span>
+    <select id="gOrder" class="t-sel" onchange="GL.page=1;loadGlobalLogs()"><option value="desc">时间↓ 新→旧</option><option value="asc">时间↑ 旧→新</option></select>
+    <span class="muted tiny">起</span><input id="gStart" type="date" class="t-sel" onchange="GL.page=1;loadGlobalLogs()">
+    <span class="muted tiny">止</span><input id="gEnd" type="date" class="t-sel" onchange="GL.page=1;loadGlobalLogs()">
+    <button class="btn" style="padding:5px 10px" onclick="resetGlFilter()">重置</button>
+  </div>
   <div id="logsBody"><div class="loading"><span class="spinner"></span>加载中…</div></div>
   <div id="logsPager"></div>
 </div>
 
 <!-- 单只股票的交易日志弹窗 -->
 <div id="slModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;align-items:center;justify-content:center">
-  <div class="card" style="max-width:920px;width:92%;max-height:82vh;overflow:auto">
+  <div class="card" style="max-width:960px;width:94%;max-height:84vh;overflow:auto">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
       <h3 id="slTitle" style="margin:0">交易日志</h3>
       <button class="btn" onclick="closeStockLogs()">关闭</button>
+    </div>
+    <div id="slFilter" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+      <span class="muted tiny">排序</span>
+      <select id="slOrder" class="t-sel" onchange="SL.page=1;renderStockLogs()"><option value="desc">时间↓ 新→旧</option><option value="asc">时间↑ 旧→新</option></select>
+      <span class="muted tiny">起</span><input id="slStart" type="date" class="t-sel" onchange="SL.page=1;renderStockLogs()">
+      <span class="muted tiny">止</span><input id="slEnd" type="date" class="t-sel" onchange="SL.page=1;renderStockLogs()">
+      <button class="btn" style="padding:5px 10px" onclick="resetSlFilter()">重置</button>
     </div>
     <div id="slBody"></div>
     <div id="slPager"></div>
@@ -66,9 +80,23 @@
 </div>
 {% endblock %}
 {% block scripts %}
+<link rel="stylesheet" href="/static/vendor/flatpickr/flatpickr.min.css">
+<style>
+.t-sel{padding:5px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg3);color:var(--txt)}
+.flatpickr-calendar{background:#1c2333;border:1px solid #2a3142;box-shadow:0 6px 20px rgba(0,0,0,.5)}
+.flatpickr-calendar *{color:#e6edf3}
+.flatpickr-months,.flatpickr-month,.flatpickr-weekdays,.flatpickr-time,.flatpickr-time input{background:#1c2333;border-color:#2a3142}
+.flatpickr-day:hover,.flatpickr-time input:hover,.flatpickr-time .flatpickr-am-pm:hover{background:#2a3142}
+.flatpickr-day.today{border-color:#3b82f6}
+.flatpickr-day.selected,.flatpickr-day.startRange,.flatpickr-day.endRange{background:#3b82f6;border-color:#3b82f6;color:#fff}
+.flatpickr-day.flatpickr-disabled,.flatpickr-day.prevMonthDay,.flatpickr-day.nextMonthDay{color:#4b5563}
+span.flatpickr-weekday{color:#8b97a8}
+</style>
+<script src="/static/vendor/flatpickr/flatpickr.min.js"></script>
+<script src="/static/vendor/flatpickr/l10n/zh.js"></script>
 <script>
-var GL = { page: 1, pageSize: 15 };
-var SL = { code: null, page: 1, pageSize: 10 };
+var GL = { page: 1, pageSize: 15, order: 'desc', start: '', end: '' };
+var SL = { code: null, page: 1, pageSize: 10, order: 'desc', start: '', end: '' };
 
 function pnlCls(v){ return (v>0)?'up':(v<0?'down':'muted'); }
 function sideLabel(s){ return ({buy:'买入',sell:'卖出',edit:'编辑',delete:'删除',clear:'清空'})[s] || s; }
@@ -78,10 +106,21 @@ function pad(n){ return ('0'+n).slice(-2); }
 function setDefaultDt(){
   var d = new Date();
   document.getElementById('t-dt').value = d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())
-    +'T'+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());
+    +' '+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());
 }
 function dtToStr(v){ return v ? v.replace('T',' ') : undefined; }
 function datePart(v){ return v ? v.slice(0,10) : ''; }
+
+function initPicker(){
+  var el = document.getElementById('t-dt');
+  if(window.flatpickr){
+    flatpickr(el, { enableTime:true, enableSeconds:true, time_24hr:true,
+      dateFormat:'Y-m-d H:i:S', allowInput:true, defaultDate:new Date(), locale:'zh',
+      onChange:function(){ onDtChange(); } });
+  } else {
+    setDefaultDt();   // 兜底：flatpickr 未加载时也能用
+  }
+}
 
 async function lookupByCode(){
   var code = document.getElementById('t-code').value.trim();
@@ -229,9 +268,16 @@ function pagerHTML(data, prefix){
     + '</div>';
 }
 
+/* ---------------- 全部日志 ---------------- */
 async function loadGlobalLogs(){
+  GL.order = document.getElementById('gOrder').value;
+  GL.start = document.getElementById('gStart').value;
+  GL.end = document.getElementById('gEnd').value;
+  var url = '/api/trade/logs?page='+GL.page+'&page_size='+GL.pageSize+'&order='+GL.order;
+  if(GL.start) url += '&start='+GL.start;
+  if(GL.end) url += '&end='+GL.end;
   try{
-    var r = await api('/api/trade/logs?page='+GL.page+'&page_size='+GL.pageSize);
+    var r = await api(url);
     if(GL.page > (r.pages||1) && r.pages>0){ GL.page = r.pages; return loadGlobalLogs(); }
     renderLogTable('logsBody', r, true);
     document.getElementById('logsPager').innerHTML = pagerHTML(r, 'g');
@@ -241,6 +287,12 @@ function gGo(d){ GL.page = Math.max(1, GL.page + d); loadGlobalLogs(); }
 async function gClear(){
   if(!confirm('确认清空【全部】交易日志？')) return;
   await post('/api/trade/logs/clear', {});
+  GL.page = 1; loadGlobalLogs();
+}
+function resetGlFilter(){
+  document.getElementById('gOrder').value = 'desc';
+  document.getElementById('gStart').value = '';
+  document.getElementById('gEnd').value = '';
   GL.page = 1; loadGlobalLogs();
 }
 
@@ -253,8 +305,14 @@ async function openStockLogs(code){
 }
 function closeStockLogs(){ document.getElementById('slModal').style.display = 'none'; }
 async function renderStockLogs(){
+  SL.order = document.getElementById('slOrder').value;
+  SL.start = document.getElementById('slStart').value;
+  SL.end = document.getElementById('slEnd').value;
+  var url = '/api/trade/logs?code='+encodeURIComponent(SL.code)+'&page='+SL.page+'&page_size='+SL.pageSize+'&order='+SL.order;
+  if(SL.start) url += '&start='+SL.start;
+  if(SL.end) url += '&end='+SL.end;
   try{
-    var r = await api('/api/trade/logs?code='+encodeURIComponent(SL.code)+'&page='+SL.page+'&page_size='+SL.pageSize);
+    var r = await api(url);
     if(SL.page > (r.pages||1) && r.pages>0){ SL.page = r.pages; return renderStockLogs(); }
     document.getElementById('slBody').innerHTML = '';
     renderLogTable('slBody', r, false);
@@ -266,6 +324,12 @@ async function sClear(){
   if(!confirm('确认清空 '+SL.code+' 的全部日志？')) return;
   await post('/api/trade/logs/clear', {code: SL.code});
   SL.page = 1; renderStockLogs(); loadGlobalLogs();
+}
+function resetSlFilter(){
+  document.getElementById('slOrder').value = 'desc';
+  document.getElementById('slStart').value = '';
+  document.getElementById('slEnd').value = '';
+  SL.page = 1; renderStockLogs();
 }
 
 async function deleteLog(id){
@@ -299,7 +363,7 @@ async function ipoReminder(){
   }catch(e){ toast(e.message); }
 }
 
-setDefaultDt();
+initPicker();
 refresh();
 loadGlobalLogs();
 </script>
