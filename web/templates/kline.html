@@ -113,7 +113,9 @@ function buildSubSeries(group){
 }
 
 function renderChart(){
-  if(!DATA||DATA.error) return; initECharts();
+  if(!DATA||DATA.error) return;
+  if(typeof echarts==='undefined'){ document.getElementById('chart').innerHTML='<div class="err" style="margin:30px">图表库加载失败，请刷新页面重试</div>'; return; }
+  initECharts();
   const dates=DATA.dates, kline=DATA.ohlc, vol=DATA.volume;
   const series=[];
   series.push({name:'K线',type:'candlestick',xAxisIndex:0,yAxisIndex:0,
@@ -193,6 +195,7 @@ function renderPatterns(){
 
 function renderChip(){
   const c=DATA.chip||{}; if(!c.levels||!c.levels.length){ document.getElementById('chipStats').innerHTML='<div class="muted">暂无筹码数据</div>'; return; }
+  if(typeof echarts==='undefined'){ document.getElementById('chipStats').innerHTML='<div class="err">图表库加载失败，请刷新页面重试</div>'; return; }
   if(!chipChart) chipChart=echarts.init(document.getElementById('chipChart'),'dark');
   const levels=c.levels;
   const prices=levels.map(l=>l.price), pcts=levels.map(l=>l.percent);
