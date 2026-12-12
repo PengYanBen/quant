@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from . import services, strategies, fetchers, patterns, trading, indicators, logging_setup
+from .jsonutil import SafeJSONResponse
 
 BASE = Path(__file__).resolve().parent.parent
 WEB = BASE / "web"
@@ -20,7 +21,8 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="InStock · A股智能分析系统", version="1.0", lifespan=lifespan)
+app = FastAPI(title="InStock · A股智能分析系统", version="1.0", lifespan=lifespan,
+              default_response_class=SafeJSONResponse)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.add_middleware(logging_setup.TraceMiddleware)
 app.mount("/static", StaticFiles(directory=str(WEB / "static")), name="static")
@@ -204,7 +206,12 @@ def api_trade_configs():
 
 @app.post("/api/trade/order")
 async def api_trade_order(request: Request):
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "invalid JSON body"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "JSON object expected"})
     oid = trading.place_order(body.get("code", ""), body.get("side", "buy"),
                               body.get("qty", 100), body.get("price", 0),
                               strategy=body.get("strategy", "manual"), name=body.get("name", ""),

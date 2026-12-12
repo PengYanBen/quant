@@ -97,12 +97,22 @@ def _merge_params(key, params):
     return p
 
 
+def _records(df: pd.DataFrame):
+    """Convert DataFrame to JSON-safe records: NaN / ±Inf -> None (not NaN)."""
+    if df is None or len(df) == 0:
+        return []
+    d = df.replace([float("inf"), float("-inf")], float("nan"))
+    mask = d.notna()
+    d = d.astype(object).where(mask, None)
+    return d.to_dict("records")
+
+
 def _payload(spec, df, stale, updated, error=None):
     df = _to_native(df)
     return {
         "key": spec.key, "name": spec.name, "category": spec.category,
         "columns": [str(c) for c in df.columns],
-        "data": df.where(pd.notna(df), None).to_dict("records") if len(df) else [],
+        "data": _records(df),
         "rows": int(len(df)), "stale": stale, "error": error,
         "updated_sec": None if updated is None else round(float(updated)),
     }

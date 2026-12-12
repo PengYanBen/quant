@@ -184,6 +184,7 @@ LOG_LEVEL=INFO
 
 ## 七、更新日志
 
+- **2026-12-12**：修复「每日数据」feed 接口在数据含 `NaN`/`Infinity` 时返回 500 的重大问题（新增 `SafeJSONResponse` 全站兜底 + `fetchers` 记录序列化修正）；`/api/trade/order` 非法 JSON 改为返回 400。
 - **2026-12-12**：新增错误日志追踪模块（`app/logging_setup.py` + `app/logs/`），记录请求失败与后端异常，支持按 `MAX_LOG_TIME` 定时清理；新增根目录 `.env` / `.env.example` 配置。
 - **2026-12-12**：K 线图表库 ECharts 改为本地托管（`web/static/js/echarts.min.js`），修复受限网络下 K 线页卡死；K 线页图表库加载失败时给出降级提示。
 
