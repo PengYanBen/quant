@@ -9,14 +9,21 @@
 ## 一、快速开始
 
 ```bash
-cd stock-analyzer
+cd quant
 pip install -r requirements.txt
+
+# 可选：按需配置（日志级别/日志保留时长/东财请求节流等），不配置则用默认值
+cp .env.example .env
+
 bash run.sh            # 默认 http://0.0.0.0:8080，端口占用会自动换端口
+# 或直接：python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8080
 ```
 
 浏览器打开 `http://<主机>:8080/` 即可。首次打开某个页面时，系统按需抓取并缓存数据，之后秒开。
 
-> 数据依赖东方财富接口。若短时间访问过频会被临时限流，系统会自动回退到本地缓存并标注「缓存」。建议配置环境变量 `EAST_MONEY_COOKIE` 提升稳定性，或通过 `EM_MIN_INTERVAL`（默认 0.35s）调大请求间隔。
+> 图表库 ECharts 已**本地托管**（`web/static/js/echarts.min.js`），不依赖任何外网 CDN，内网 / 受限网络下 K 线页也能正常出图。
+>
+> 数据依赖东方财富接口。若短时间访问过频会被临时限流，系统会自动回退到本地缓存并标注「缓存」。可在 `.env` 配置 `EAST_MONEY_COOKIE` 提升稳定性，或调大 `EM_MIN_INTERVAL`（默认 0.35s）。
 
 ---
 
@@ -55,32 +62,46 @@ MACD、KDJ、BOLL、TRIX/TRMA、CR、SMA、RSI、VR/MAVR、ROC、DMI(+DI/-DI/DX/
 ## 三、项目结构
 
 ```
-stock-analyzer/
+quant/
 ├── app/
-│   ├── config.py        # 配置：路径、限流间隔、缓存 TTL
-│   ├── cache.py         # SQLite 缓存层（DataFrame 存表 + TTL 元数据）
-│   ├── em_client.py     # 东方财富直连客户端（K线/实时快照，限流+重试+backoff）
-│   ├── indicators.py    # 32 个技术指标（pandas/numpy）
-│   ├── patterns.py      # 61 个 K 线形态（TA-Lib CDL*）
-│   ├── signals.py       # 买卖信号规则
-│   ├── chip.py          # 筹码分布 CYQ
-│   ├── strategies.py    # 11 个选股策略 + 回测引擎 + 策略模板
-│   ├── fetchers.py      # 每日数据源注册表（可扩展）
-│   ├── services.py      # 编排层：抓取/缓存/分析/选股
-│   ├── trading.py       # 模拟交易 + 交易日志 + 打新提醒
-│   └── main.py          # FastAPI 应用：页面 + REST API
+│   ├── config.py          # 配置：路径、限流间隔、缓存 TTL、日志配置（读取根目录 .env）
+│   ├── logging_setup.py   # 【错误日志追踪】请求失败 / 后端异常记录 + 定时清理
+│   ├── cache.py           # SQLite 缓存层（DataFrame 存表 + TTL 元数据）
+│   ├── em_client.py       # 东方财富直连客户端（K线/实时快照，限流+重试+backoff）
+│   ├── indicators.py      # 32 个技术指标（pandas/numpy）
+│   ├── patterns.py        # 61 个 K 线形态（TA-Lib CDL*）
+│   ├── signals.py         # 买卖信号规则
+│   ├── chip.py            # 筹码分布 CYQ
+│   ├── strategies.py      # 11 个选股策略 + 回测引擎 + 策略模板
+│   ├── fetchers.py        # 每日数据源注册表（可扩展）
+│   ├── services.py        # 编排层：抓取/缓存/分析/选股
+│   ├── trading.py         # 模拟交易 + 交易日志 + 打新提醒
+│   ├── main.py            # FastAPI 应用：页面 + REST API（接入日志中间件 / 异常处理 / lifespan）
+│   └── logs/              # 错误日志目录（app.log 运行时生成；除 .gitkeep 外均被 .gitignore 忽略）
 ├── web/
-│   ├── templates/       # Jinja2 页面（base/index/kline/screen/strategies/data/trade）
-│   └── static/          # app.css / app.js
-├── data/stock.db        # SQLite（自动创建）
+│   ├── templates/         # Jinja2 页面（base/index/kline/screen/strategies/data/trade）
+│   └── static/            # app.css / app.js / echarts.min.js（ECharts 本地托管）
+├── data/                  # SQLite（stock.db 自动创建；.gitignore 忽略）
+├── seed_data.py           # 预热度脚本：批量缓存自选池 K 线
+├── .env                   # 本地配置（不入库，.gitignore 忽略）
+├── .env.example           # 配置模板（入库）
 ├── requirements.txt
 └── run.sh
 ```
 
+### 运行机制（请求流向）
+```
+浏览器 → FastAPI(uvicorn)
+        → TraceMiddleware(日志/异常捕获, logging_setup.py)
+        → 路由(main.py) → services(编排) → em_client / fetchers(抓取) → cache(SQLite)
+                                        → indicators / signals / patterns / chip / strategies(计算)
+```
+所有上游数据先落 SQLite 缓存，UI 优先读缓存；抓取失败自动回退最近缓存，保证页面稳定。
+
 ### REST API 速览
 `/api/analyze`（K线+指标+信号+形态+筹码）、`/api/kline`、`/api/signal`、`/api/chip`、`/api/patterns`、
 `/api/market/overview`、`/api/screen/fundamental`、`/api/screen/technical`、`/api/signal_scan`、
-`/api/backtest`、`/api/feed/{key}`、`/api/search`、`/api/trade/*`。
+`/api/backtest`、`/api/feed/{key}`、`/api/search`、`/api/trade/*`、`/api/health`。
 
 ---
 
@@ -111,15 +132,61 @@ class MyStrategy(Strategy):
 
 **新增指标**：在 `indicators.py` 加函数并加入 `compute_all()` 字典即可；前端副图下拉可选用。
 
+**主动记录后端错误**（任意模块）：
+```python
+from app.logging_setup import log_error, get_logger
+try:
+    ...
+except Exception as e:
+    log_error("抓取 K 线失败 code=%s" % code, exc=e)   # 写入 app/logs/app.log
+```
+
 ---
 
-## 五、数据与稳定性说明
+## 五、日志与错误追踪
+
+系统内置错误日志追踪模块 `app/logging_setup.py`，用于排查线上问题：
+
+- **记录什么**
+  - **请求失败**：任何返回状态码 ≥ 400 的请求（方法、路径、query、耗时、来源 IP）；
+  - **后端执行错误**：请求处理中未捕获的异常（记录完整 traceback，并向前端返回干净的 JSON `500`）；
+  - **主线程 / 后台线程**的未捕获异常（通过 `sys.excepthook` / `threading.excepthook` 兜底）。
+- **记录到哪**：`app/logs/app.log`，按小时自动轮转。示例：
+  ```
+  2026-12-12 10:53:02 [WARNING] REQUEST FAILED GET /api/does-not-exist -> 404 (0.4ms) client=127.0.0.1
+  2026-12-12 10:53:02 [ERROR] UNHANDLED EXCEPTION during request: POST /api/trade/order client=127.0.0.1
+  Traceback (most recent call last): ...
+  ```
+- **自动清理**：后台守护线程按 `MAX_LOG_TIME` 周期删除过期日志文件（当前正在写的 `app.log` 不会被删除）。
+
+相关配置见根目录 `.env`（模板为 `.env.example`）：
+
+```ini
+# 日志保留 / 清理周期（秒）：3600 = 每 1 小时清理一次，超过该时长的日志文件会被删除
+MAX_LOG_TIME=3600
+# 日志级别：DEBUG / INFO / WARNING / ERROR
+LOG_LEVEL=INFO
+# 日志目录（相对项目根目录或绝对路径；默认 app/logs）
+# LOG_DIR=app/logs
+```
+
+> `.env` 含本地配置，已在 `.gitignore` 中忽略，不会入库；请用 `cp .env.example .env` 生成自己的配置。
+
+---
+
+## 六、数据与稳定性说明
 
 - 所有数据先落 SQLite 缓存，UI 优先读缓存，抓取失败自动回退到最近一次缓存（标注「缓存」）。
 - 东方财富对高频请求有限流；系统内置请求间隔 `EM_MIN_INTERVAL`、重试指数退避、可选 Cookie。
 - 分红/龙虎榜/大宗交易/财务/人气等来自 akshare 的封装接口；K线与实时快照走东方财富直连（更稳）。
-- 首次预热度：可运行 `python3 /tmp/seed.py` 之类的脚本，把自选池 K 线批量缓存，之后选股/回测秒开。
+- 图表库 ECharts 采用本地托管，避免外网 CDN 不可达时 K 线页卡死。
+- 首次预热度：可运行 `python3 seed_data.py`，把自选池 K 线批量缓存，之后选股/回测秒开。
 
-## 六、免责声明
+## 七、更新日志
+
+- **2026-12-12**：新增错误日志追踪模块（`app/logging_setup.py` + `app/logs/`），记录请求失败与后端异常，支持按 `MAX_LOG_TIME` 定时清理；新增根目录 `.env` / `.env.example` 配置。
+- **2026-12-12**：K 线图表库 ECharts 改为本地托管（`web/static/js/echarts.min.js`），修复受限网络下 K 线页卡死；K 线页图表库加载失败时给出降级提示。
+
+## 八、免责声明
 
 本系统仅用于学习与研究，所有指标、信号、策略、回测结果仅供参考，**不构成任何投资建议**。模拟交易模块不对接真实券商、不产生真实委托与资金变动。据此操作风险自负。

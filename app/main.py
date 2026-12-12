@@ -6,13 +6,23 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import services, strategies, fetchers, patterns, trading, indicators
+from contextlib import asynccontextmanager
+
+from . import services, strategies, fetchers, patterns, trading, indicators, logging_setup
 
 BASE = Path(__file__).resolve().parent.parent
 WEB = BASE / "web"
 
-app = FastAPI(title="InStock · A股智能分析系统", version="1.0")
+@asynccontextmanager
+async def lifespan(_app):
+    logging_setup.setup_logging()
+    logging_setup.start_cleanup_task()
+    yield
+
+
+app = FastAPI(title="InStock · A股智能分析系统", version="1.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(logging_setup.TraceMiddleware)
 app.mount("/static", StaticFiles(directory=str(WEB / "static")), name="static")
 templates = Jinja2Templates(directory=str(WEB / "templates"))
 

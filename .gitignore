@@ -3,3 +3,7 @@ __pycache__/
 data/
 *.log
 .env
+
+# runtime error logs (keep only .gitkeep)
+app/logs/*
+!app/logs/.gitkeep
