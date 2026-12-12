@@ -204,19 +204,78 @@ def api_trade_configs():
     return {"configs": trading.get_configs()}
 
 
-@app.post("/api/trade/order")
-async def api_trade_order(request: Request):
+@app.get("/api/trade/positions")
+def api_trade_positions():
+    return {"positions": trading.get_positions(), "summary": trading.summary()}
+
+
+@app.get("/api/trade/summary")
+def api_trade_summary():
+    return trading.summary()
+
+
+async def _trade_body(request: Request):
+    """解析 JSON body；非法 JSON 或非对象返回 None。"""
     try:
         body = await request.json()
     except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+@app.post("/api/trade/order")
+async def api_trade_order(request: Request):
+    body = await _trade_body(request)
+    if body is None:
         return JSONResponse(status_code=400, content={"ok": False, "error": "invalid JSON body"})
-    if not isinstance(body, dict):
-        return JSONResponse(status_code=400, content={"ok": False, "error": "JSON object expected"})
-    oid = trading.place_order(body.get("code", ""), body.get("side", "buy"),
-                              body.get("qty", 100), body.get("price", 0),
-                              strategy=body.get("strategy", "manual"), name=body.get("name", ""),
+    side = str(body.get("side") or "buy").lower()
+    if side == "sell":
+        r = trading.sell(body.get("code", ""), body.get("qty", 0), body.get("price", 0),
+                         note=body.get("note", ""))
+    else:
+        r = trading.buy(body.get("code", ""), body.get("qty", 0), body.get("price", 0),
+                        name=body.get("name", ""), note=body.get("note", ""))
+    if not r.get("ok"):
+        return JSONResponse(status_code=400, content=r)
+    return r
+
+
+@app.post("/api/trade/position/edit")
+async def api_trade_edit(request: Request):
+    body = await _trade_body(request)
+    if body is None:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "invalid JSON body"})
+    r = trading.edit_position(body.get("code", ""), qty=body.get("qty"),
+                              avg_cost=body.get("avg_cost"), name=body.get("name"),
                               note=body.get("note", ""))
-    return {"ok": True, "id": oid}
+    if not r.get("ok"):
+        return JSONResponse(status_code=400, content=r)
+    return r
+
+
+@app.delete("/api/trade/position/{code}")
+def api_trade_delete(code: str):
+    r = trading.delete_position(code)
+    if not r.get("ok"):
+        return JSONResponse(status_code=400, content=r)
+    return r
+
+
+@app.post("/api/trade/settings")
+async def api_trade_settings(request: Request):
+    body = await _trade_body(request)
+    if body is None:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "invalid JSON body"})
+    if "initial_capital" in body:
+        r = trading.set_initial_capital(body["initial_capital"])
+        if not r.get("ok"):
+            return JSONResponse(status_code=400, content=r)
+    return {"ok": True, "summary": trading.summary()}
+
+
+@app.post("/api/trade/clear")
+def api_trade_clear():
+    return trading.clear_positions()
 
 
 @app.get("/api/trade/ipo_reminder")

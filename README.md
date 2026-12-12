@@ -36,7 +36,7 @@ bash run.sh            # 默认 http://0.0.0.0:8080，端口占用会自动换�
 | 智能选股 | 基本面/行情筛选 + 技术策略扫描 + 买卖信号扫描 | `/screen` |
 | 策略回测 | 11 种选股策略一键回测（胜率/平均收益/最大盈亏/交易明细） | `/strategies` |
 | 每日数据 | 分红配送、龙虎榜、大宗交易、行业/概念资金流、涨停、ETF、人气、千股千评、板块等 | `/data` |
-| 模拟交易 | 模拟盘下单与交易日志、自动打新时间提醒（仅模拟，不对接真实券商） | `/trade` |
+| 模拟交易 | 模拟持仓记账本：买入/卖出、持股列表、每票与总体盈亏、仓位与可用资金（可编辑/删除，含交易日志；仅模拟，不对接真实券商） | `/trade` |
 
 ### 技术指标（32 类，纯 pandas/numpy 实现，公式对齐通达信/同花顺习惯）
 MACD、KDJ、BOLL、TRIX/TRMA、CR、SMA、RSI、VR/MAVR、ROC、DMI(+DI/-DI/DX/ADX/ADXR)、W&R、CCI、TR/ATR、DMA/AMA、OBV、SAR、PSY、BRAR、EMV、BIAS、TEMA、MFI、VWMA、PPO、WT、Supertrend、DPO、VHF、RVI、FI、ENE、STOCHRSI。
@@ -75,7 +75,7 @@ quant/
 │   ├── strategies.py      # 11 个选股策略 + 回测引擎 + 策略模板
 │   ├── fetchers.py        # 每日数据源注册表（可扩展）
 │   ├── services.py        # 编排层：抓取/缓存/分析/选股
-│   ├── trading.py         # 模拟交易 + 交易日志 + 打新提醒
+│   ├── trading.py         # 模拟交易：持仓记账 + 买卖/编辑/删除 + 盈亏/仓位汇总
 │   ├── main.py            # FastAPI 应用：页面 + REST API（接入日志中间件 / 异常处理 / lifespan）
 │   └── logs/              # 错误日志目录（app.log 运行时生成；除 .gitkeep 外均被 .gitignore 忽略）
 ├── web/
@@ -184,6 +184,7 @@ LOG_LEVEL=INFO
 
 ## 七、更新日志
 
+- **2026-12-12**：重构「模拟交易」为**模拟持仓/记账本**——买入即进入持股列表，实时按现价估算每票与总体盈亏、市值、仓位、可用资金；支持买入/卖出/编辑/删除/清空与初始资金设置（新增 `positions` 表、`trade_log.realized_pnl`，新增 `/api/trade/positions`、`/summary`、`/position/edit`、`/position/{code}`(DELETE)、`/settings`、`/clear` 接口）。
 - **2026-12-12**：修复「每日数据」feed 接口在数据含 `NaN`/`Infinity` 时返回 500 的重大问题（新增 `SafeJSONResponse` 全站兜底 + `fetchers` 记录序列化修正）；`/api/trade/order` 非法 JSON 改为返回 400。
 - **2026-12-12**：新增错误日志追踪模块（`app/logging_setup.py` + `app/logs/`），记录请求失败与后端异常，支持按 `MAX_LOG_TIME` 定时清理；新增根目录 `.env` / `.env.example` 配置。
 - **2026-12-12**：K 线图表库 ECharts 改为本地托管（`web/static/js/echarts.min.js`），修复受限网络下 K 线页卡死；K 线页图表库加载失败时给出降级提示。

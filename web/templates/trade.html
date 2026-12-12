@@ -1,33 +1,49 @@
 {% extends "base.html" %}
 {% block title %}模拟交易 · InStock{% endblock %}
-{% block pagetitle %}模拟交易（Paper Trading）{% endblock %}
+{% block pagetitle %}模拟交易（模拟持仓 · 记账本）{% endblock %}
 {% block content %}
 <div class="notice" style="color:#ff9b9b;background:rgba(239,68,68,.08);border-color:rgba(239,68,68,.35)">
-  ⚠️ <b>风险提示</b>：本模块仅提供「模拟盘」交易框架与交易日志，用于策略验证与学习，<b>不对接任何真实券商、不产生真实委托或资金变动</b>。真实自动交易需在本机安装同花顺/券商客户端并自行配置，涉及资金，请自行评估风险。内置「自动打新」仅做时间提醒与记录，不自动提交真实申购。
+  ⚠️ <b>风险提示</b>：本模块为「模拟盘 / 持仓记账本」，仅用于学习与策略验证，<b>不对接任何真实券商、不产生真实委托或资金变动</b>。下方盈亏均按现价估算，仅供参考。
 </div>
-<div class="grid grid-3">
-  <div class="stat"><div class="label">模拟盘</div><div class="value" id="st-paper">–</div><div class="sub">Paper trading</div></div>
-  <div class="stat"><div class="label">真实交易</div><div class="value down" id="st-live">–</div><div class="sub">默认关闭（安全）</div></div>
-  <div class="stat"><div class="label">成交记录</div><div class="value" id="st-count">–</div><div class="sub">条</div></div>
+
+<div class="grid grid-3" id="acct">
+  <div class="stat"><div class="label">总资产</div><div class="value" id="ac-total">–</div><div class="sub" id="ac-total-sub">初始资金 + 总盈亏</div></div>
+  <div class="stat"><div class="label">总盈亏</div><div class="value" id="ac-pnl">–</div><div class="sub" id="ac-pnl-sub">浮动 + 已实现</div></div>
+  <div class="stat"><div class="label">持仓市值</div><div class="value" id="ac-mv">–</div><div class="sub">按现价估算</div></div>
+  <div class="stat"><div class="label">可用资金</div><div class="value" id="ac-cash">–</div><div class="sub">初始资金−持仓成本+已实现</div></div>
+  <div class="stat"><div class="label">仓位</div><div class="value" id="ac-ratio">–</div><div class="sub">持仓市值 / 总资产</div></div>
+  <div class="stat"><div class="label">持股数</div><div class="value" id="ac-hol">–</div><div class="sub">只</div></div>
 </div>
 
 <div class="grid grid-2" style="margin-top:16px">
   <div class="card">
-    <h3>📝 手动模拟委托</h3>
+    <h3>📝 买入 / 卖出记账</h3>
     <div class="form-row" style="grid-template-columns:1fr 1fr">
       <div class="field"><label>代码</label><input id="t-code" value="600000"></div>
+      <div class="field"><label>名称（可选）</label><input id="t-name" placeholder="可留空"></div>
       <div class="field"><label>方向</label><select id="t-side"><option value="buy">买入</option><option value="sell">卖出</option></select></div>
       <div class="field"><label>数量(股)</label><input id="t-qty" type="number" value="100"></div>
       <div class="field"><label>价格</label><input id="t-price" type="number" step="0.01" value="10"></div>
     </div>
-    <button class="btn primary" onclick="placeOrder()">记录模拟成交</button>
+    <button class="btn primary" onclick="submitOrder()">记账成交</button>
+    <p class="muted tiny" style="margin-top:10px;line-height:1.7">买入：按金额加入并摊薄持仓成本；卖出：按现价实现盈亏并扣减持股。均为模拟记账，不产生真实委托。</p>
   </div>
   <div class="card">
-    <h3>🎯 自动打新（时间提醒）</h3>
-    <p class="muted tiny" style="line-height:1.8">内置「自动打新股」策略：每个交易日 10:00 触发<b>提醒</b>，不做真实申购。不参与请在部署时不要启动交易服务。</p>
-    <button class="btn" onclick="ipoReminder()">查看打新提醒</button>
-    <div id="ipoBox" class="muted tiny" style="margin-top:12px"></div>
+    <h3>⚙️ 账户设置</h3>
+    <div class="field"><label>初始资金（元）</label><input id="t-cap" type="number" step="1000" value="1000000"></div>
+    <button class="btn" onclick="saveCap()">保存初始资金</button>
+    <button class="btn" onclick="clearAll()" style="margin-left:8px">清空全部持仓</button>
+    <div style="margin-top:12px">
+      <button class="btn" onclick="ipoReminder()">打新提醒</button>
+      <div id="ipoBox" class="muted tiny" style="margin-top:8px;line-height:1.7"></div>
+    </div>
+    <p class="muted tiny" style="margin-top:10px;line-height:1.7">初始资金用于计算仓位比例与总盈亏率。本系统仅模拟，不涉及真实资金。</p>
   </div>
+</div>
+
+<div class="card" style="margin-top:16px">
+  <h3>📊 我的模拟持股</h3>
+  <div id="holdings"><div class="loading"><span class="spinner"></span>加载中…</div></div>
 </div>
 
 <div class="card" style="margin-top:16px">
@@ -37,34 +53,129 @@
 {% endblock %}
 {% block scripts %}
 <script>
-async function loadStatus(){
+function pnlCls(v){ return (v>0)?'up':(v<0?'down':'muted'); }
+
+async function refresh(){
   try{
-    const s=await api('/api/trade/status');
-    document.getElementById('st-paper').textContent = s.paper_trading?'开启':'关闭';
-    document.getElementById('st-live').textContent = s.live_trading?'开启':'关闭';
-    document.getElementById('st-count').textContent = s.trade_count||0;
-  }catch(e){}
+    const r = await api('/api/trade/positions');
+    const s = r.summary || {};
+    const tp = s.total_pnl;
+    const pnlEl = document.getElementById('ac-pnl');
+    pnlEl.textContent = (tp>0?'+':'') + fmt(tp);
+    pnlEl.className = 'value ' + pnlCls(tp);
+    document.getElementById('ac-total').textContent = fmt(s.total_assets);
+    document.getElementById('ac-total-sub').textContent = '初始资金 ' + fmt(s.initial_capital);
+    document.getElementById('ac-mv').textContent = fmt(s.market_value);
+    document.getElementById('ac-cash').textContent = fmt(s.cash);
+    document.getElementById('ac-ratio').textContent = (s.position_ratio!=null) ? (s.position_ratio.toFixed(2)+'%') : '–';
+    document.getElementById('ac-hol').textContent = (s.holdings!=null ? s.holdings : '–');
+    let sub = '浮动 '+fmt(s.unrealized_pnl)+' · 已实现 '+fmt(s.realized_pnl);
+    if(s.pnl_pct!=null) sub += ' · '+pct(s.pnl_pct);
+    document.getElementById('ac-pnl-sub').textContent = sub;
+    document.getElementById('t-cap').value = (s.initial_capital!=null ? s.initial_capital : 1000000);
+    renderHoldings(r.positions || []);
+  }catch(e){ document.getElementById('holdings').innerHTML = '<div class="err">'+esc(e.message)+'</div>'; }
 }
+
+function renderHoldings(pos){
+  const box = document.getElementById('holdings');
+  if(!pos.length){ box.innerHTML='<div class="muted" style="padding:12px">暂无持仓。用上方「买入」记账后即出现在这里。</div>'; return; }
+  let h='<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th class="num">持股</th><th class="num">成本价</th><th class="num">现价</th><th class="num">涨跌幅</th><th class="num">市值</th><th class="num">浮动盈亏</th><th class="num">盈亏率</th><th class="num">当日盈亏</th><th>操作</th></tr></thead><tbody>';
+  pos.forEach(function(p){
+    const pc=p.pnl, pp=p.pnl_pct, dp=p.day_pnl;
+    h += '<tr>'
+      + '<td>'+esc(p.code)+'</td>'
+      + '<td>'+esc(p.name||'')+'</td>'
+      + '<td class="num">'+p.qty+'</td>'
+      + '<td class="num">'+fmt(p.avg_cost)+'</td>'
+      + '<td class="num">'+(p.price!=null?fmt(p.price):'-')+'</td>'
+      + '<td class="num '+cls(p.pct_chg)+'">'+(p.pct_chg!=null?pct(p.pct_chg):'-')+'</td>'
+      + '<td class="num">'+(p.market_value!=null?fmt(p.market_value):'-')+'</td>'
+      + '<td class="num '+pnlCls(pc)+'">'+(pc!=null?((pc>0?'+':'')+fmt(pc)):'-')+'</td>'
+      + '<td class="num '+pnlCls(pp)+'">'+(pp!=null?pct(pp):'-')+'</td>'
+      + '<td class="num '+pnlCls(dp)+'">'+(dp!=null?((dp>0?'+':'')+fmt(dp)):'-')+'</td>'
+      + '<td><button class="btn" style="padding:4px 9px" onclick="editPos(\''+esc(p.code)+'\','+p.qty+','+p.avg_cost+')">编辑</button> '
+      + '<button class="btn" style="padding:4px 9px" onclick="delPos(\''+esc(p.code)+'\')">删除</button></td>'
+      + '</tr>';
+  });
+  h += '</tbody></table></div>';
+  box.innerHTML = h;
+}
+
+async function submitOrder(){
+  const body = {
+    code: document.getElementById('t-code').value.trim(),
+    name: document.getElementById('t-name').value.trim(),
+    side: document.getElementById('t-side').value,
+    qty: +document.getElementById('t-qty').value,
+    price: +document.getElementById('t-price').value,
+    note: '手动记账'
+  };
+  const r = await post('/api/trade/order', body);
+  if(r.ok){ toast(body.side==='sell' ? '已卖出记账' : '已买入记账'); refresh(); loadLogs(); }
+  else { toast('失败：' + (r.error || '未知错误')); }
+}
+
+async function editPos(code, qty, avg){
+  const nq = prompt('修改「'+code+'」持股数量（股）：', qty);
+  if(nq===null) return;
+  const na = prompt('修改「'+code+'」成本价：', avg);
+  if(na===null) return;
+  const r = await post('/api/trade/position/edit', {code: code, qty: +nq, avg_cost: +na});
+  if(r.ok){ toast('已修改 '+code); refresh(); loadLogs(); }
+  else { toast('失败：' + (r.error || '未知错误')); }
+}
+
+async function delPos(code){
+  if(!confirm('确认删除 '+code+' 的持仓？（历史仍保留在交易日志中）')) return;
+  try{
+    const resp = await fetch('/api/trade/position/'+encodeURIComponent(code), {method:'DELETE'});
+    const r = await resp.json();
+    if(r.ok){ toast('已删除 '+code); refresh(); loadLogs(); }
+    else { toast('失败：' + (r.error || '未知错误')); }
+  }catch(e){ toast('失败：'+e.message); }
+}
+
+async function saveCap(){
+  const v = +document.getElementById('t-cap').value;
+  const r = await post('/api/trade/settings', {initial_capital: v});
+  if(r.ok){ toast('初始资金已保存'); refresh(); }
+  else { toast('失败：' + (r.error || '未知错误')); }
+}
+
+async function clearAll(){
+  if(!confirm('确认清空全部模拟持仓？')) return;
+  const r = await post('/api/trade/clear', {});
+  if(r.ok){ toast('已清空持仓'); refresh(); loadLogs(); }
+  else { toast('失败'); }
+}
+
+async function ipoReminder(){
+  try{
+    const r = await api('/api/trade/ipo_reminder');
+    document.getElementById('ipoBox').innerHTML = '<b>'+esc(r.task)+'</b> · '+esc(r.trigger)+'<br>'+esc(r.message);
+  }catch(e){ toast(e.message); }
+}
+
 async function loadLogs(){
   try{
-    const r=await api('/api/trade/logs?limit=200');
-    if(!r.logs.length){document.getElementById('logs').innerHTML='<div class="muted" style="padding:10px">暂无交易记录。</div>';return;}
-    let h='<div class="table-wrap" style="max-height:480px"><table><thead><tr><th>时间</th><th>策略</th><th>代码</th><th>方向</th><th class="num">数量</th><th class="num">价格</th><th class="num">金额</th><th>备注</th></tr></thead><tbody>';
-    r.logs.forEach(x=>{h+='<tr><td>'+x.time+'</td><td>'+esc(x.strategy)+'</td><td>'+esc(x.code)+'</td><td class="'+(x.side==='buy'?'up':'down')+'">'+(x.side==='buy'?'买入':'卖出')+'</td><td class="num">'+x.qty+'</td><td class="num">'+fmt(x.price)+'</td><td class="num">'+fmt(x.amount)+'</td><td class="muted tiny">'+esc(x.note||'')+'</td></tr>';});
-    h+='</tbody></table></div>';
-    document.getElementById('logs').innerHTML=h;
-  }catch(e){document.getElementById('logs').innerHTML='<div class="err">'+esc(e.message)+'</div>';}
+    const r = await api('/api/trade/logs?limit=200');
+    if(!r.logs.length){ document.getElementById('logs').innerHTML='<div class="muted" style="padding:10px">暂无交易记录。</div>'; return; }
+    const sideTxt = {buy:'买入', sell:'卖出', edit:'编辑', delete:'删除', clear:'清空'};
+    let h='<div class="table-wrap" style="max-height:420px"><table><thead><tr><th>时间</th><th>代码</th><th>方向</th><th class="num">数量</th><th class="num">价格</th><th class="num">金额</th><th class="num">已实现盈亏</th><th>备注</th></tr></thead><tbody>';
+    r.logs.forEach(function(x){
+      const st = sideTxt[x.side] || x.side;
+      const sc = (x.side==='buy') ? 'up' : (x.side==='sell' ? 'down' : 'muted');
+      const rp = (x.realized_pnl!=null && x.realized_pnl!==0) ? ((x.realized_pnl>0?'+':'')+fmt(x.realized_pnl)) : '-';
+      h += '<tr><td>'+x.time+'</td><td>'+esc(x.code)+'</td><td class="'+sc+'">'+st+'</td>'
+        + '<td class="num">'+x.qty+'</td><td class="num">'+fmt(x.price)+'</td><td class="num">'+fmt(x.amount)+'</td>'
+        + '<td class="num">'+rp+'</td><td class="muted tiny">'+esc(x.note||'')+'</td></tr>';
+    });
+    h += '</tbody></table></div>';
+    document.getElementById('logs').innerHTML = h;
+  }catch(e){ document.getElementById('logs').innerHTML='<div class="err">'+esc(e.message)+'</div>'; }
 }
-async function placeOrder(){
-  const body={code:document.getElementById('t-code').value.trim(),side:document.getElementById('t-side').value,
-    qty:+document.getElementById('t-qty').value,price:+document.getElementById('t-price').value,strategy:'manual',note:'手动模拟'};
-  try{ const r=await post('/api/trade/order',body); if(r.ok){toast('已记录模拟成交');loadStatus();loadLogs();} }catch(e){toast('失败:'+e.message);}
-}
-async function ipoReminder(){
-  try{ const r=await api('/api/trade/ipo_reminder');
-    document.getElementById('ipoBox').innerHTML='<div class="stat" style="padding:12px"><div class="label">'+r.task+'</div><div style="font-size:13px;margin-top:6px">触发：'+r.trigger+'</div><div class="muted tiny" style="margin-top:6px">'+esc(r.message)+'</div></div>';
-  }catch(e){toast(e.message);}
-}
-loadStatus();loadLogs();
+
+refresh(); loadLogs();
 </script>
 {% endblock %}
