@@ -19,14 +19,15 @@
   <div class="card">
     <h3>📝 买入 / 卖出记账</h3>
     <div class="form-row" style="grid-template-columns:1fr 1fr">
-      <div class="field"><label>代码</label><input id="t-code" value="600000"></div>
-      <div class="field"><label>名称（可选）</label><input id="t-name" placeholder="可留空"></div>
+      <div class="field"><label>代码</label><input id="t-code" value="600000" onchange="lookupByCode()"></div>
+      <div class="field"><label>名称（可选，留空自动带出）</label><input id="t-name" placeholder="自动带出"></div>
       <div class="field"><label>方向</label><select id="t-side"><option value="buy">买入</option><option value="sell">卖出</option></select></div>
       <div class="field"><label>数量(股)</label><input id="t-qty" type="number" value="100"></div>
-      <div class="field"><label>价格</label><input id="t-price" type="number" step="0.01" value="10"></div>
+      <div class="field"><label>价格（可手动改）</label><input id="t-price" type="number" step="0.01" value="10"></div>
+      <div class="field"><label>成交时间</label><input id="t-dt" type="datetime-local" step="1" onchange="onDtChange()"></div>
     </div>
     <button class="btn primary" onclick="submitOrder()">记账成交</button>
-    <p class="muted tiny" style="margin-top:10px;line-height:1.7">买入：按金额加入并摊薄持仓成本；卖出：按现价实现盈亏并扣减持股。均为模拟记账，不产生真实委托。</p>
+    <p class="muted tiny" style="margin-top:10px;line-height:1.7">买入：按金额加入并摊薄持仓成本；卖出：按现价实现盈亏并扣减持股。改动「成交时间」会自动带出该日收盘价作参考（仍可手动改价）。均为模拟记账。</p>
   </div>
   <div class="card">
     <h3>⚙️ 账户设置</h3>
@@ -47,20 +48,75 @@
 </div>
 
 <div class="card" style="margin-top:16px">
-  <h3>📒 交易日志</h3>
-  <div id="logs"><div class="loading"><span class="spinner"></span>加载中…</div></div>
+  <h3>📒 全部交易日志</h3>
+  <div id="logsBody"><div class="loading"><span class="spinner"></span>加载中…</div></div>
+  <div id="logsPager"></div>
+</div>
+
+<!-- 单只股票的交易日志弹窗 -->
+<div id="slModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;align-items:center;justify-content:center">
+  <div class="card" style="max-width:920px;width:92%;max-height:82vh;overflow:auto">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h3 id="slTitle" style="margin:0">交易日志</h3>
+      <button class="btn" onclick="closeStockLogs()">关闭</button>
+    </div>
+    <div id="slBody"></div>
+    <div id="slPager"></div>
+  </div>
 </div>
 {% endblock %}
 {% block scripts %}
 <script>
+var GL = { page: 1, pageSize: 15 };
+var SL = { code: null, page: 1, pageSize: 10 };
+
 function pnlCls(v){ return (v>0)?'up':(v<0?'down':'muted'); }
+function sideLabel(s){ return ({buy:'买入',sell:'卖出',edit:'编辑',delete:'删除',clear:'清空'})[s] || s; }
+function sideCls(s){ return s==='buy'?'up':(s==='sell'?'down':'muted'); }
+
+function pad(n){ return ('0'+n).slice(-2); }
+function setDefaultDt(){
+  var d = new Date();
+  document.getElementById('t-dt').value = d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())
+    +'T'+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());
+}
+function dtToStr(v){ return v ? v.replace('T',' ') : undefined; }
+function datePart(v){ return v ? v.slice(0,10) : ''; }
+
+async function lookupByCode(){
+  var code = document.getElementById('t-code').value.trim();
+  if(!code) return;
+  try{
+    var r = await api('/api/trade/lookup?code='+encodeURIComponent(code));
+    if(r && r.ok){
+      var nameEl = document.getElementById('t-name');
+      if(r.name && !nameEl.value.trim()) nameEl.value = r.name;
+      var priceEl = document.getElementById('t-price');
+      if(r.price!=null && (!priceEl.value || +priceEl.value<=0)) priceEl.value = r.price;
+    }
+  }catch(e){}
+}
+async function onDtChange(){
+  var code = document.getElementById('t-code').value.trim();
+  var dt = document.getElementById('t-dt').value;
+  if(!code || !dt) return;
+  try{
+    var r = await api('/api/trade/lookup?code='+encodeURIComponent(code)+'&date='+encodeURIComponent(datePart(dt)));
+    if(r && r.ok){
+      if(r.price!=null) document.getElementById('t-price').value = r.price;
+      var nameEl = document.getElementById('t-name');
+      if(r.name && !nameEl.value.trim()) nameEl.value = r.name;
+      if(r.price!=null) toast('已按 '+(r.date||datePart(dt))+' 收盘价填入参考价 '+r.price);
+    }
+  }catch(e){}
+}
 
 async function refresh(){
   try{
-    const r = await api('/api/trade/positions');
-    const s = r.summary || {};
-    const tp = s.total_pnl;
-    const pnlEl = document.getElementById('ac-pnl');
+    var r = await api('/api/trade/positions');
+    var s = r.summary || {};
+    var tp = s.total_pnl;
+    var pnlEl = document.getElementById('ac-pnl');
     pnlEl.textContent = (tp>0?'+':'') + fmt(tp);
     pnlEl.className = 'value ' + pnlCls(tp);
     document.getElementById('ac-total').textContent = fmt(s.total_assets);
@@ -69,7 +125,7 @@ async function refresh(){
     document.getElementById('ac-cash').textContent = fmt(s.cash);
     document.getElementById('ac-ratio').textContent = (s.position_ratio!=null) ? (s.position_ratio.toFixed(2)+'%') : '–';
     document.getElementById('ac-hol').textContent = (s.holdings!=null ? s.holdings : '–');
-    let sub = '浮动 '+fmt(s.unrealized_pnl)+' · 已实现 '+fmt(s.realized_pnl);
+    var sub = '浮动 '+fmt(s.unrealized_pnl)+' · 已实现 '+fmt(s.realized_pnl);
     if(s.pnl_pct!=null) sub += ' · '+pct(s.pnl_pct);
     document.getElementById('ac-pnl-sub').textContent = sub;
     document.getElementById('t-cap').value = (s.initial_capital!=null ? s.initial_capital : 1000000);
@@ -78,13 +134,13 @@ async function refresh(){
 }
 
 function renderHoldings(pos){
-  const box = document.getElementById('holdings');
+  var box = document.getElementById('holdings');
   if(!pos.length){ box.innerHTML='<div class="muted" style="padding:12px">暂无持仓。用上方「买入」记账后即出现在这里。</div>'; return; }
-  let h='<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th class="num">持股</th><th class="num">成本价</th><th class="num">现价</th><th class="num">涨跌幅</th><th class="num">市值</th><th class="num">浮动盈亏</th><th class="num">盈亏率</th><th class="num">当日盈亏</th><th>操作</th></tr></thead><tbody>';
+  var h='<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th class="num">持股</th><th class="num">成本价</th><th class="num">现价</th><th class="num">涨跌幅</th><th class="num">市值</th><th class="num">浮动盈亏</th><th class="num">盈亏率</th><th class="num">当日盈亏</th><th>操作</th></tr></thead><tbody>';
   pos.forEach(function(p){
-    const pc=p.pnl, pp=p.pnl_pct, dp=p.day_pnl;
+    var pc=p.pnl, pp=p.pnl_pct, dp=p.day_pnl;
     h += '<tr>'
-      + '<td>'+esc(p.code)+'</td>'
+      + '<td><a href="/kline?code='+encodeURIComponent(p.code)+'" target="_blank" style="color:#4da3ff;text-decoration:none" title="查看K线">'+esc(p.code)+'</a></td>'
       + '<td>'+esc(p.name||'')+'</td>'
       + '<td class="num">'+p.qty+'</td>'
       + '<td class="num">'+fmt(p.avg_cost)+'</td>'
@@ -94,88 +150,157 @@ function renderHoldings(pos){
       + '<td class="num '+pnlCls(pc)+'">'+(pc!=null?((pc>0?'+':'')+fmt(pc)):'-')+'</td>'
       + '<td class="num '+pnlCls(pp)+'">'+(pp!=null?pct(pp):'-')+'</td>'
       + '<td class="num '+pnlCls(dp)+'">'+(dp!=null?((dp>0?'+':'')+fmt(dp)):'-')+'</td>'
-      + '<td><button class="btn" style="padding:4px 9px" onclick="editPos(\''+esc(p.code)+'\','+p.qty+','+p.avg_cost+')">编辑</button> '
-      + '<button class="btn" style="padding:4px 9px" onclick="delPos(\''+esc(p.code)+'\')">删除</button></td>'
-      + '</tr>';
+      + '<td style="white-space:nowrap">'
+      + '<button class="btn" style="padding:4px 8px" onclick="openStockLogs(\''+esc(p.code)+'\')">日志</button> '
+      + '<button class="btn" style="padding:4px 8px" onclick="editPos(\''+esc(p.code)+'\','+p.qty+','+p.avg_cost+')">编辑</button> '
+      + '<button class="btn" style="padding:4px 8px" onclick="delPos(\''+esc(p.code)+'\')">删除</button>'
+      + '</td></tr>';
   });
   h += '</tbody></table></div>';
   box.innerHTML = h;
 }
 
 async function submitOrder(){
-  const body = {
+  var dt = document.getElementById('t-dt').value;
+  var body = {
     code: document.getElementById('t-code').value.trim(),
     name: document.getElementById('t-name').value.trim(),
     side: document.getElementById('t-side').value,
     qty: +document.getElementById('t-qty').value,
     price: +document.getElementById('t-price').value,
-    note: '手动记账'
+    note: '手动记账',
+    ts: dtToStr(dt)
   };
-  const r = await post('/api/trade/order', body);
-  if(r.ok){ toast(body.side==='sell' ? '已卖出记账' : '已买入记账'); refresh(); loadLogs(); }
-  else { toast('失败：' + (r.error || '未知错误')); }
+  var r = await post('/api/trade/order', body);
+  if(r.ok){
+    toast(body.side==='sell' ? '已卖出记账' : '已买入记账');
+    document.getElementById('t-name').value = '';
+    setDefaultDt();
+    refresh(); loadGlobalLogs();
+    if(document.getElementById('slModal').style.display==='flex' && SL.code===body.code) renderStockLogs();
+  } else { toast('失败：' + (r.error || '未知错误')); }
 }
 
 async function editPos(code, qty, avg){
-  const nq = prompt('修改「'+code+'」持股数量（股）：', qty);
+  var nq = prompt('修改「'+code+'」持股数量（股）：', qty);
   if(nq===null) return;
-  const na = prompt('修改「'+code+'」成本价：', avg);
+  var na = prompt('修改「'+code+'」成本价：', avg);
   if(na===null) return;
-  const r = await post('/api/trade/position/edit', {code: code, qty: +nq, avg_cost: +na});
-  if(r.ok){ toast('已修改 '+code); refresh(); loadLogs(); }
+  var r = await post('/api/trade/position/edit', {code: code, qty: +nq, avg_cost: +na});
+  if(r.ok){ toast('已修改 '+code); refresh(); loadGlobalLogs(); }
   else { toast('失败：' + (r.error || '未知错误')); }
 }
 
 async function delPos(code){
   if(!confirm('确认删除 '+code+' 的持仓？（历史仍保留在交易日志中）')) return;
   try{
-    const resp = await fetch('/api/trade/position/'+encodeURIComponent(code), {method:'DELETE'});
-    const r = await resp.json();
-    if(r.ok){ toast('已删除 '+code); refresh(); loadLogs(); }
+    var resp = await fetch('/api/trade/position/'+encodeURIComponent(code), {method:'DELETE'});
+    var r = await resp.json();
+    if(r.ok){ toast('已删除 '+code); refresh(); loadGlobalLogs(); }
     else { toast('失败：' + (r.error || '未知错误')); }
   }catch(e){ toast('失败：'+e.message); }
 }
 
+/* ---------------- 日志表格 + 分页 ---------------- */
+function renderLogTable(elId, data, showCode){
+  var el = document.getElementById(elId);
+  if(!data.logs || !data.logs.length){ el.innerHTML='<div class="muted" style="padding:10px">暂无记录。</div>'; return; }
+  var h='<div class="table-wrap" style="max-height:420px"><table><thead><tr><th>时间</th>'
+    + (showCode?'<th>代码</th>':'') + '<th>方向</th><th class="num">数量</th><th class="num">价格</th><th class="num">金额</th><th class="num">已实现</th><th>备注</th><th>操作</th></tr></thead><tbody>';
+  data.logs.forEach(function(x){
+    var rp = (x.realized_pnl!=null && x.realized_pnl!==0) ? ((x.realized_pnl>0?'+':'')+fmt(x.realized_pnl)) : '-';
+    h += '<tr><td>'+x.time+'</td>'
+      + (showCode?'<td>'+esc(x.code)+'</td>':'')
+      + '<td class="'+sideCls(x.side)+'">'+sideLabel(x.side)+'</td>'
+      + '<td class="num">'+x.qty+'</td><td class="num">'+fmt(x.price)+'</td><td class="num">'+fmt(x.amount)+'</td>'
+      + '<td class="num">'+rp+'</td><td class="muted tiny">'+esc(x.note||'')+'</td>'
+      + '<td><button class="btn" style="padding:3px 8px" onclick="deleteLog('+x.id+')">删除</button></td></tr>';
+  });
+  h += '</tbody></table></div>';
+  el.innerHTML = h;
+}
+
+function pagerHTML(data, prefix){
+  return '<div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">'
+    + '<span class="muted tiny">共 '+data.total+' 条 · 第 '+data.page+'/'+(data.pages||1)+' 页</span>'
+    + '<button class="btn" style="padding:4px 10px" '+(data.page<=1?'disabled':'')+' onclick="'+prefix+'Go(-1)">上一页</button>'
+    + '<button class="btn" style="padding:4px 10px" '+(data.page>=(data.pages||1)?'disabled':'')+' onclick="'+prefix+'Go(1)">下一页</button>'
+    + '<button class="btn" style="padding:4px 10px" onclick="'+prefix+'Clear()">清空'+(prefix==='s'?'该股':'全部')+'</button>'
+    + '</div>';
+}
+
+async function loadGlobalLogs(){
+  try{
+    var r = await api('/api/trade/logs?page='+GL.page+'&page_size='+GL.pageSize);
+    if(GL.page > (r.pages||1) && r.pages>0){ GL.page = r.pages; return loadGlobalLogs(); }
+    renderLogTable('logsBody', r, true);
+    document.getElementById('logsPager').innerHTML = pagerHTML(r, 'g');
+  }catch(e){ document.getElementById('logsBody').innerHTML='<div class="err">'+esc(e.message)+'</div>'; }
+}
+function gGo(d){ GL.page = Math.max(1, GL.page + d); loadGlobalLogs(); }
+async function gClear(){
+  if(!confirm('确认清空【全部】交易日志？')) return;
+  await post('/api/trade/logs/clear', {});
+  GL.page = 1; loadGlobalLogs();
+}
+
+/* ---------------- 单只股票日志弹窗 ---------------- */
+async function openStockLogs(code){
+  SL.code = code; SL.page = 1;
+  document.getElementById('slTitle').textContent = '交易日志 · ' + code;
+  document.getElementById('slModal').style.display = 'flex';
+  await renderStockLogs();
+}
+function closeStockLogs(){ document.getElementById('slModal').style.display = 'none'; }
+async function renderStockLogs(){
+  try{
+    var r = await api('/api/trade/logs?code='+encodeURIComponent(SL.code)+'&page='+SL.page+'&page_size='+SL.pageSize);
+    if(SL.page > (r.pages||1) && r.pages>0){ SL.page = r.pages; return renderStockLogs(); }
+    document.getElementById('slBody').innerHTML = '';
+    renderLogTable('slBody', r, false);
+    document.getElementById('slPager').innerHTML = pagerHTML(r, 's');
+  }catch(e){ document.getElementById('slBody').innerHTML='<div class="err">'+esc(e.message)+'</div>'; }
+}
+function sGo(d){ SL.page = Math.max(1, SL.page + d); renderStockLogs(); }
+async function sClear(){
+  if(!confirm('确认清空 '+SL.code+' 的全部日志？')) return;
+  await post('/api/trade/logs/clear', {code: SL.code});
+  SL.page = 1; renderStockLogs(); loadGlobalLogs();
+}
+
+async function deleteLog(id){
+  if(!confirm('删除这条记录？')) return;
+  try{
+    var resp = await fetch('/api/trade/log/'+id, {method:'DELETE'});
+    var r = await resp.json();
+    if(r.ok){
+      loadGlobalLogs();
+      if(document.getElementById('slModal').style.display==='flex') renderStockLogs();
+    } else { toast('失败'); }
+  }catch(e){ toast('失败：'+e.message); }
+}
+
 async function saveCap(){
-  const v = +document.getElementById('t-cap').value;
-  const r = await post('/api/trade/settings', {initial_capital: v});
+  var v = +document.getElementById('t-cap').value;
+  var r = await post('/api/trade/settings', {initial_capital: v});
   if(r.ok){ toast('初始资金已保存'); refresh(); }
   else { toast('失败：' + (r.error || '未知错误')); }
 }
-
 async function clearAll(){
   if(!confirm('确认清空全部模拟持仓？')) return;
-  const r = await post('/api/trade/clear', {});
-  if(r.ok){ toast('已清空持仓'); refresh(); loadLogs(); }
+  var r = await post('/api/trade/clear', {});
+  if(r.ok){ toast('已清空持仓'); refresh(); loadGlobalLogs(); }
   else { toast('失败'); }
 }
-
 async function ipoReminder(){
   try{
-    const r = await api('/api/trade/ipo_reminder');
+    var r = await api('/api/trade/ipo_reminder');
     document.getElementById('ipoBox').innerHTML = '<b>'+esc(r.task)+'</b> · '+esc(r.trigger)+'<br>'+esc(r.message);
   }catch(e){ toast(e.message); }
 }
 
-async function loadLogs(){
-  try{
-    const r = await api('/api/trade/logs?limit=200');
-    if(!r.logs.length){ document.getElementById('logs').innerHTML='<div class="muted" style="padding:10px">暂无交易记录。</div>'; return; }
-    const sideTxt = {buy:'买入', sell:'卖出', edit:'编辑', delete:'删除', clear:'清空'};
-    let h='<div class="table-wrap" style="max-height:420px"><table><thead><tr><th>时间</th><th>代码</th><th>方向</th><th class="num">数量</th><th class="num">价格</th><th class="num">金额</th><th class="num">已实现盈亏</th><th>备注</th></tr></thead><tbody>';
-    r.logs.forEach(function(x){
-      const st = sideTxt[x.side] || x.side;
-      const sc = (x.side==='buy') ? 'up' : (x.side==='sell' ? 'down' : 'muted');
-      const rp = (x.realized_pnl!=null && x.realized_pnl!==0) ? ((x.realized_pnl>0?'+':'')+fmt(x.realized_pnl)) : '-';
-      h += '<tr><td>'+x.time+'</td><td>'+esc(x.code)+'</td><td class="'+sc+'">'+st+'</td>'
-        + '<td class="num">'+x.qty+'</td><td class="num">'+fmt(x.price)+'</td><td class="num">'+fmt(x.amount)+'</td>'
-        + '<td class="num">'+rp+'</td><td class="muted tiny">'+esc(x.note||'')+'</td></tr>';
-    });
-    h += '</tbody></table></div>';
-    document.getElementById('logs').innerHTML = h;
-  }catch(e){ document.getElementById('logs').innerHTML='<div class="err">'+esc(e.message)+'</div>'; }
-}
-
-refresh(); loadLogs();
+setDefaultDt();
+refresh();
+loadGlobalLogs();
 </script>
 {% endblock %}

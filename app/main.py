@@ -195,8 +195,24 @@ def api_trade_status():
 
 
 @app.get("/api/trade/logs")
-def api_trade_logs(strategy: str | None = None, limit: int = 200):
-    return {"logs": trading.get_logs(strategy=strategy, limit=limit)}
+def api_trade_logs(code: str | None = None, page: int = 1, page_size: int = 20):
+    return trading.log_query(code=code, page=page, page_size=page_size)
+
+
+@app.delete("/api/trade/log/{log_id}")
+def api_trade_log_delete(log_id: int):
+    return trading.delete_log(log_id)
+
+
+@app.post("/api/trade/logs/clear")
+async def api_trade_logs_clear(request: Request):
+    body = await _trade_body(request)
+    return trading.clear_logs((body or {}).get("code"))
+
+
+@app.get("/api/trade/lookup")
+def api_trade_lookup(code: str, date: str | None = None):
+    return trading.lookup(code, date)
 
 
 @app.get("/api/trade/configs")
@@ -231,10 +247,10 @@ async def api_trade_order(request: Request):
     side = str(body.get("side") or "buy").lower()
     if side == "sell":
         r = trading.sell(body.get("code", ""), body.get("qty", 0), body.get("price", 0),
-                         note=body.get("note", ""))
+                         note=body.get("note", ""), ts=body.get("ts"))
     else:
         r = trading.buy(body.get("code", ""), body.get("qty", 0), body.get("price", 0),
-                        name=body.get("name", ""), note=body.get("note", ""))
+                        name=body.get("name", ""), note=body.get("note", ""), ts=body.get("ts"))
     if not r.get("ok"):
         return JSONResponse(status_code=400, content=r)
     return r

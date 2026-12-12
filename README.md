@@ -184,6 +184,7 @@ LOG_LEVEL=INFO
 
 ## 七、更新日志
 
+- **2026-12-12**：模拟交易增强——买入/卖出支持「成交时间」（默认当前时间、精确到秒；改动时间自动带出当日收盘价作参考、仍可手动改价）；「名称」留空自动按代码带出；持股列表代码可点击跳转 K 线；交易日志支持按股票查看/分页/单条删除/按股票或全部清空，避免日志无限累积。
 - **2026-12-12**：重构「模拟交易」为**模拟持仓/记账本**——买入即进入持股列表，实时按现价估算每票与总体盈亏、市值、仓位、可用资金；支持买入/卖出/编辑/删除/清空与初始资金设置（新增 `positions` 表、`trade_log.realized_pnl`，新增 `/api/trade/positions`、`/summary`、`/position/edit`、`/position/{code}`(DELETE)、`/settings`、`/clear` 接口）。
 - **2026-12-12**：修复「每日数据」feed 接口在数据含 `NaN`/`Infinity` 时返回 500 的重大问题（新增 `SafeJSONResponse` 全站兜底 + `fetchers` 记录序列化修正）；`/api/trade/order` 非法 JSON 改为返回 400。
 - **2026-12-12**：新增错误日志追踪模块（`app/logging_setup.py` + `app/logs/`），记录请求失败与后端异常，支持按 `MAX_LOG_TIME` 定时清理；新增根目录 `.env` / `.env.example` 配置。

@@ -1,27 +1,17 @@
 """模拟交易（Paper Trading）— 模拟持仓 / 记账本。
 
-本模块是**纯模拟盘**：
-  * 不对接任何真实券商接口，不会产生真实委托或资金变动；
-  * 买入 → 计入「模拟持股列表」并按金额摊薄持仓成本；
-  * 卖出 → 按现价实现盈亏、扣减持股；
+纯模拟盘：不对接真实券商、不产生真实委托或资金变动。
+  * 买入 → 计入「模拟持股列表」并按金额摊薄持仓成本；可指定成交时间（精确到秒），
+    并按所选日期自动带出当日收盘价作参考（可手动改价）。
+  * 卖出 → 按现价实现盈亏、扣减持股。
   * 实时按现价估算每只股票与总体的盈亏、市值、仓位。
+  * 交易流水可按股票代码查询/分页/单条删除/清空。
 
 账户口径（自洽）：
-  持仓成本 C = Σ(qty × avg_cost)
-  持仓市值 M = Σ(qty × 现价)     （现价缺失时按成本计）
-  已实现盈亏 R（卖出累计，存于 _kv）
-  浮动盈亏 = M − C
-  总盈亏   = 浮动盈亏 + R
-  可用资金 = 初始资金 I − C + R
-  总资产   = 可用资金 + M = I + 总盈亏
-  盈亏率   = 总盈亏 / I
-  仓位     = M / 总资产
-
-表：
-  positions   —— 当前模拟持仓（code 主键, name, qty, avg_cost, ts_created, ts_updated, note）
-  trade_log   —— 交易流水审计（buy/sell/edit/delete/clear，含 realized_pnl）
-  trade_config—— 策略开关（保留）
-  _kv         —— trade_initial_capital / trade_realized_pnl
+  持仓成本 C = Σ(qty × avg_cost)；持仓市值 M = Σ(qty × 现价)
+  已实现盈亏 R；浮动盈亏 = M − C；总盈亏 = 浮动盈亏 + R
+  可用资金 = 初始资金 I − C + R；总资产 = 可用资金 + M = I + 总盈亏
+  盈亏率 = 总盈亏 / I；仓位 = M / 总资产
 """
 import sqlite3
 import time
@@ -74,6 +64,24 @@ def _num(x):
         return None
 
 
+def _parse_ts(ts):
+    """接受 None/Unix 时间戳/'YYYY-MM-DD HH:MM:SS' 等，返回 Unix 秒。"""
+    if ts is None or ts == "":
+        return time.time()
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    s = str(ts).strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(s, fmt))
+        except Exception:
+            pass
+    try:
+        return float(ts)
+    except Exception:
+        return time.time()
+
+
 def initial_capital():
     with _lock:
         with _conn() as c:
@@ -118,7 +126,7 @@ def _log(c, ts, strategy, code, name, side, qty, price, amount, realized_pnl, no
 
 
 # --------------------------------------------------------------------------- #
-# 行情：现价（spot 优先，缺失回退最近 K 线收盘）
+# 行情：现价 / 指定日期收盘价 / 名称查询
 # --------------------------------------------------------------------------- #
 def _quote(codes):
     codes = [str(c) for c in codes]
@@ -153,10 +161,69 @@ def _quote(codes):
     return out
 
 
+def price_at_date(code, date_str):
+    """返回某只股票在指定日期（或之前最近交易日）的收盘价（与 K 线同口径，前复权）。"""
+    code = str(code or "").strip()
+    d = str(date_str or "")[:10]
+    if not code or not d:
+        return {"ok": False, "error": "参数不足"}
+    try:
+        from . import services
+        df = services.get_kline(code, days=100000)
+    except Exception:
+        df = None
+    if df is None or len(df) == 0:
+        return {"ok": False, "error": "无K线数据"}
+    dd = df.copy()
+    dd["date"] = dd["date"].astype(str)
+    sub = dd[dd["date"] == d]
+    if len(sub) == 0:
+        le = dd[dd["date"] <= d]
+        sub = le.tail(1) if len(le) else dd.head(1)
+    row = sub.iloc[-1]
+    nm = str(row.get("name") or "") or None
+    if not nm:
+        try:
+            from . import services
+            nm = services.stock_name(code)
+        except Exception:
+            nm = None
+    return {"ok": True, "code": code, "name": nm or code, "date": str(row["date"]),
+            "price": _num(row["close"]), "pct_chg": _num(row.get("pct_chg"))}
+
+
+def lookup(code, date=None):
+    """根据代码（可选日期）返回名称与参考价：有日期→当日收盘价；无日期→当前价。"""
+    code = str(code or "").strip()
+    if not code:
+        return {"ok": False, "error": "代码不能为空"}
+    name = None
+    try:
+        from . import services
+        name = services.stock_name(code)
+    except Exception:
+        name = None
+    if date:
+        r = price_at_date(code, date)
+        if r.get("ok"):
+            return {"ok": True, "code": code, "name": r.get("name") or name or code,
+                    "date": r.get("date"), "price": r.get("price"), "pct_chg": r.get("pct_chg")}
+    q = _quote([code]).get(code) or {}
+    if not name or name == code:
+        try:
+            from . import services
+            df = services.get_kline(code, days=5)
+            if df is not None and len(df):
+                name = str(df.iloc[-1].get("name") or name)
+        except Exception:
+            pass
+    return {"ok": True, "code": code, "name": name or code, "price": q.get("price"), "pct_chg": q.get("pct_chg")}
+
+
 # --------------------------------------------------------------------------- #
 # 买卖 / 编辑 / 删除
 # --------------------------------------------------------------------------- #
-def buy(code, qty, price, name="", note="", strategy="manual"):
+def buy(code, qty, price, name="", note="", strategy="manual", ts=None):
     code = str(code or "").strip()
     try:
         qty = int(qty)
@@ -169,6 +236,7 @@ def buy(code, qty, price, name="", note="", strategy="manual"):
         return {"ok": False, "error": "数量必须 > 0"}
     if price is None or price <= 0:
         return {"ok": False, "error": "价格必须 > 0"}
+    log_ts = _parse_ts(ts)
     now = time.time()
     with _lock:
         with _conn() as c:
@@ -184,11 +252,11 @@ def buy(code, qty, price, name="", note="", strategy="manual"):
                 c.execute("INSERT INTO positions(code,name,qty,avg_cost,ts_created,ts_updated,note) "
                           "VALUES (?,?,?,?,?,?,?)",
                           (code, name or code, qty, price, now, now, note))
-            _log(c, now, strategy, code, name, "buy", qty, price, round(qty * price, 2), 0.0, note)
+            _log(c, log_ts, strategy, code, name, "buy", qty, price, round(qty * price, 2), 0.0, note)
     return {"ok": True, "code": code, "action": "buy", "qty": qty, "price": price}
 
 
-def sell(code, qty, price, note="", strategy="manual"):
+def sell(code, qty, price, note="", strategy="manual", ts=None):
     code = str(code or "").strip()
     try:
         qty = int(qty)
@@ -201,6 +269,7 @@ def sell(code, qty, price, note="", strategy="manual"):
         return {"ok": False, "error": "数量必须 > 0"}
     if price is None or price <= 0:
         return {"ok": False, "error": "价格必须 > 0"}
+    log_ts = _parse_ts(ts)
     now = time.time()
     realized = 0.0
     with _lock:
@@ -218,7 +287,7 @@ def sell(code, qty, price, note="", strategy="manual"):
                 c.execute("DELETE FROM positions WHERE code=?", (code,))
             else:
                 c.execute("UPDATE positions SET qty=?, ts_updated=? WHERE code=?", (new_qty, now, code))
-            _log(c, now, strategy, code, cur["name"], "sell", qty, price, round(qty * price, 2), realized, note)
+            _log(c, log_ts, strategy, code, cur["name"], "sell", qty, price, round(qty * price, 2), realized, note)
     return {"ok": True, "code": code, "action": "sell", "qty": qty, "price": price, "realized_pnl": realized}
 
 
@@ -330,31 +399,84 @@ def summary():
 
 
 # --------------------------------------------------------------------------- #
-# 交易流水 / 兼容旧接口
+# 交易流水：查询 / 分页 / 删除 / 清空
 # --------------------------------------------------------------------------- #
-def get_logs(strategy=None, limit=200):
-    with _lock:
-        with _conn() as c:
-            if strategy:
-                cur = c.execute("SELECT * FROM trade_log WHERE strategy=? ORDER BY id DESC LIMIT ?",
-                                (strategy, limit))
-            else:
-                cur = c.execute("SELECT * FROM trade_log ORDER BY id DESC LIMIT ?", (limit,))
-            names = [d[0] for d in cur.description]
-            rows = cur.fetchall()
+def _rows_to_logs(rows):
     out = []
     for r in rows:
-        d = dict(zip(names, r))
+        d = dict(r)
         d["time"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d["ts"]))
         out.append(d)
     return out
 
 
-def place_order(code, side, qty, price, strategy="manual", name="", note="", mode="paper"):
-    """兼容旧调用：buy/sell 分发到新逻辑，返回流水 id 或错误。"""
+def get_logs(code=None, strategy=None, limit=200):
+    with _lock:
+        with _conn() as c:
+            conds, params = [], []
+            if code:
+                conds.append("code=?"); params.append(str(code))
+            if strategy:
+                conds.append("strategy=?"); params.append(strategy)
+            where = ("WHERE " + " AND ".join(conds)) if conds else ""
+            cur = c.execute(f"SELECT * FROM trade_log {where} ORDER BY id DESC LIMIT ?", params + [limit])
+            rows = cur.fetchall()
+    return _rows_to_logs(rows)
+
+
+def log_query(code=None, page=1, page_size=20):
+    try:
+        page = max(1, int(page or 1))
+        page_size = max(1, min(200, int(page_size or 20)))
+    except Exception:
+        page, page_size = 1, 20
+    with _lock:
+        with _conn() as c:
+            if code:
+                total = c.execute("SELECT COUNT(*) FROM trade_log WHERE code=?", (str(code),)).fetchone()[0]
+                cur = c.execute("SELECT * FROM trade_log WHERE code=? ORDER BY id DESC LIMIT ? OFFSET ?",
+                                (str(code), page_size, (page - 1) * page_size))
+            else:
+                total = c.execute("SELECT COUNT(*) FROM trade_log").fetchone()[0]
+                cur = c.execute("SELECT * FROM trade_log ORDER BY id DESC LIMIT ? OFFSET ?",
+                                (page_size, (page - 1) * page_size))
+            rows = cur.fetchall()
+    pages = ((total + page_size - 1) // page_size) if total else 0
+    return {"logs": _rows_to_logs(rows), "total": total, "page": page, "page_size": page_size, "pages": pages}
+
+
+def count_logs(code=None):
+    with _lock:
+        with _conn() as c:
+            if code:
+                return c.execute("SELECT COUNT(*) FROM trade_log WHERE code=?", (str(code),)).fetchone()[0]
+            return c.execute("SELECT COUNT(*) FROM trade_log").fetchone()[0]
+
+
+def delete_log(log_id):
+    with _lock:
+        with _conn() as c:
+            cur = c.execute("DELETE FROM trade_log WHERE id=?", (int(log_id),))
+            return {"ok": True, "deleted": cur.rowcount}
+
+
+def clear_logs(code=None):
+    with _lock:
+        with _conn() as c:
+            if code:
+                cur = c.execute("DELETE FROM trade_log WHERE code=?", (str(code),))
+            else:
+                cur = c.execute("DELETE FROM trade_log")
+            return {"ok": True, "deleted": cur.rowcount}
+
+
+# --------------------------------------------------------------------------- #
+# 兼容 / 其它
+# --------------------------------------------------------------------------- #
+def place_order(code, side, qty, price, strategy="manual", name="", note="", mode="paper", ts=None):
     if str(side).lower() == "sell":
-        return sell(code, qty, price, note=note, strategy=strategy)
-    return buy(code, qty, price, name=name, note=note, strategy=strategy)
+        return sell(code, qty, price, note=note, strategy=strategy, ts=ts)
+    return buy(code, qty, price, name=name, note=note, strategy=strategy, ts=ts)
 
 
 def set_config(strategy, enabled=True, log_enabled=True, note=""):
@@ -382,5 +504,5 @@ def status():
     s = summary()
     return {"paper_trading": ENABLED["paper_trading"], "live_trading": ENABLED["live_trading"],
             "note": "仅模拟盘；真实交易需本机券商客户端，请自行评估风险。",
-            "trade_count": len(get_logs(limit=100000)),
+            "trade_count": count_logs(),
             "holdings": s["holdings"], "total_pnl": s["total_pnl"]}
