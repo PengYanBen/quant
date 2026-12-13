@@ -60,6 +60,8 @@ MODEL_FAST = _s("AGENT_MODEL_FAST", MODEL_STRONG)
 # --------------------------- 预算 / 上限 ---------------------------
 MAX_CANDIDATES = _i("AGENT_MAX_CANDIDATES", 30)
 MAX_TOOL_CALLS = _i("AGENT_MAX_TOOL_CALLS", 200)
+# 逐票深度分析上限（不超过候选池；Phase 5 可配）
+ANALYZE_TOP_N = _i("AGENT_ANALYZE_TOP_N", 5)
 
 # ---- 功能灰度开关（Phase 4）----
 FEATURE_SELECT = _b("AGENT_FEATURE_SELECT", True)
@@ -93,3 +95,17 @@ def summary() -> dict:
         "agent_db": AGENT_DB_PATH,
         "langsmith_tracing": LANGSMITH_TRACING,
     }
+
+
+# --------------------------- LangSmith 追踪接线（Phase 5）---------------------------
+def _enable_langsmith_if_configured() -> None:
+    """当 LANGSMITH_TRACING=true 且配置了 key 时，导出 langsmith/langchain SDK 识别的环境变量，
+    使追踪真正生效（此前仅有开关但未接线）。"""
+    if LANGSMITH_TRACING and LANGSMITH_API_KEY:
+        os.environ.setdefault("LANGCHAIN_TRACING_V2", "true")
+        os.environ.setdefault("LANGSMITH_TRACING", "true")
+        os.environ.setdefault("LANGCHAIN_API_KEY", LANGSMITH_API_KEY)
+        os.environ.setdefault("LANGCHAIN_PROJECT", os.getenv("LANGSMITH_PROJECT", "instock-agent"))
+
+
+_enable_langsmith_if_configured()

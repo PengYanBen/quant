@@ -148,25 +148,86 @@ def node_build_pool(state: AgentState) -> dict:
 
 
 def node_narrow(state: AgentState) -> dict:
-    # Phase 1：直通（多策略/因子交叉留待后续更充分使用）。Phase 2 可在此叠加 run_strategy/scan_signals 缩池。
+    """Phase 5：多策略交叉缩池（真实缩池，非直通）。
+
+    - 检测诉求中的风格/策略关键词 -> 在候选内跑对应内置策略（run_strategy）；
+    - 多策略命中取**交集**，交集不足 3 只则回退**并集**，仍不足回退原池；
+    - 无策略关键词但候选过多（>8）时，用买卖信号扫描（scan_signals）保留有明确信号的票；
+    - 任何情况下保证 >=3 只或回退原池，不影响主链。
+    """
     q = _last_user_text(state)
+    cands = list(state.get("candidates") or [])
     notes = list(state.get("notes") or [])
-    for key, label in (("突破", "break_platform"), ("均线", "ma_bull"), ("放量", "vol_up"), ("海龟", "turtle")):
-        if key in q:
-            notes.append(f"识别到风格关键词“{key}”（策略 {label} 可作交叉验证，Phase 2 启用）")
-            break
-    return {"candidates": state.get("candidates") or [], "notes": notes}
+    if len(cands) <= 3:
+        return {"candidates": cands, "notes": notes}
+
+    kw_map = [("突破", "break_platform"), ("平台", "break_platform"),
+              ("均线", "ma_bull"), ("多头", "ma_bull"),
+              ("放量", "vol_up"), ("海龟", "turtle"),
+              ("回踩", "pullback_ma250"), ("年线", "pullback_ma250"),
+              ("停机坪", "tarmac"), ("旗形", "high_narrow_flag"),
+              ("低波", "low_atr_growth"), ("低ATR", "low_atr_growth")]
+    detected = []
+    for kw, key in kw_map:
+        if kw in q and key not in detected:
+            detected.append(key)
+
+    codes = [str(c.get("code")) for c in cands]
+    scan_codes = codes[:12]  # 限流：最多扫描 12 只，控制上游请求量
+    narrowed = None
+
+    if detected:
+        hit_sets, applied = [], []
+        for key in detected:
+            r = T.run_strategy_impl(key, codes=scan_codes, limit=len(scan_codes))
+            matched = {str(m.get("code")) for m in ((r.get("data") or {}).get("matched") or [])}
+            hit_sets.append(matched)
+            applied.append("%s:%d" % (key, len(matched)))
+        if hit_sets:
+            inter = set.intersection(*hit_sets) if len(hit_sets) > 1 else set(hit_sets[0])
+            union = set().union(*hit_sets)
+            pick = inter if len(inter) >= 3 else (union if len(union) >= 3 else None)
+            if pick:
+                narrowed = pick
+                notes.append("多策略交叉[%s] -> 选 %d 只（交集 %d / 并集 %d）" % (
+                    ", ".join(applied), len(pick), len(inter), len(union)))
+
+    if narrowed is None and len(cands) > 8:
+        r = T.scan_signals_impl(codes=scan_codes, limit=len(scan_codes))
+        sig_codes = {str(x.get("code")) for x in ((r.get("data") or {}).get("rows") or [])}
+        pick = sig_codes & set(scan_codes)
+        if len(pick) >= 3:
+            narrowed = pick
+            notes.append("信号扫描缩池：%d 只有明确买卖信号" % len(narrowed))
+
+    if not narrowed:
+        notes.append("候选池无需进一步交叉缩池（%d 只，保持原样）" % len(cands))
+        return {"candidates": cands, "notes": notes}
+
+    kept = [c for c in cands if str(c.get("code")) in narrowed]
+    if len(kept) < 3:
+        notes.append("交叉后不足 3 只，回退原候选池")
+        return {"candidates": cands, "notes": notes}
+    return {"candidates": kept, "notes": notes}
 
 
 def node_analyze_each(state: AgentState) -> dict:
-    cands = (state.get("candidates") or [])[:5]  # 限流：最多深度分析 5 只
+    """逐票深度分析。深度上限由 AGENT_ANALYZE_TOP_N 控制；并遵守 AGENT_MAX_TOOL_CALLS 工具预算。"""
+    all_cands = state.get("candidates") or []
+    top_n = max(1, min(len(all_cands), int(getattr(config, "ANALYZE_TOP_N", 5))))
+    budget = max(2, int(getattr(config, "MAX_TOOL_CALLS", 200)))
+    notes = list(state.get("notes") or [])
     analyses = []
-    for c in cands:
-        r = T.analyze_stock_impl(c["code"])
-        q = T.get_quote_impl(c["code"])
+    used = 0
+    for c in all_cands[:top_n]:
+        if used + 2 > budget:  # 每次 analyze_stock + get_quote 计 2 次工具调用
+            notes.append("触及工具调用预算 AGENT_MAX_TOOL_CALLS=%d，提前停止（已分析 %d 只）" % (budget, len(analyses)))
+            break
+        r = T.analyze_stock_impl(c["code"]); used += 1
+        q = T.get_quote_impl(c["code"]); used += 1
         analyses.append({"code": c["code"], "name": c.get("name"),
                          "source": c.get("source"), "result": r, "quote": q})
-    return {"analyses": analyses}
+    return {"analyses": analyses, "notes": notes}
 
 
 def _score_one(a: dict):

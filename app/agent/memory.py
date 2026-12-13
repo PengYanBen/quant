@@ -1,6 +1,6 @@
 """记忆存取（骨架）：会话/偏好/复盘。
 
-- 会话短期记忆：LangGraph checkpointer（Phase 1 接 AsyncSqliteSaver）。
+- 会话短期记忆：LangGraph checkpointer（sync SqliteSaver，见 graph._make_checkpointer）。
 - 用户偏好 / 选股复盘：落到独立的 ``data/agent.db``（不污染行情库 stock.db）。
 
 Phase 0 仅提供最小 KV + run 记录骨架，接口稳定、可扩展。所有操作带异常保护，

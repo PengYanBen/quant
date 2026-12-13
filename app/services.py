@@ -5,6 +5,7 @@ modules (indicators, signals, patterns, chip, strategies). The web/API layer onl
 into here. Everything is cache-first so the UI stays responsive under upstream throttling.
 """
 import math
+import os
 import time
 import threading
 import pandas as pd
@@ -56,8 +57,16 @@ def _bg_refresh_kline(code, period, adjust, table):
             _inflight.discard(table)
 
 
+_spot_fail_until = [0.0]
+SPOT_FAIL_COOLDOWN = float(os.getenv("SPOT_FAIL_COOLDOWN", "45"))
+
+
 def get_spot(force=False) -> pd.DataFrame:
-    """Stale-while-revalidate: serve cache instantly, refresh stale cache in background."""
+    """Stale-while-revalidate: serve cache instantly, refresh stale cache in background.
+
+    断路器（Phase 5）：上游 spot 快照失败后，冷却 SPOT_FAIL_COOLDOWN 秒内不再重试，
+    直接返回最近缓存或空，避免每次调用都阻塞数秒~数十秒（push2 clist 在部分环境不可达）。
+    """
     df, fresh = cache.get_df("spot", TTL_SPOT)
     if df is not None and len(df) and not force:
         if not fresh:
@@ -66,13 +75,17 @@ def get_spot(force=False) -> pd.DataFrame:
                     _inflight.add("spot")
                     threading.Thread(target=_bg_refresh_spot, daemon=True).start()
         return df
+    if not force and time.time() < _spot_fail_until[0]:
+        return df if df is not None else pd.DataFrame()
     try:
         fresh_df = em_client.spot()
         if fresh_df is not None and len(fresh_df):
             cache.save_df("spot", fresh_df)
+            _spot_fail_until[0] = 0.0
             return fresh_df
+        _spot_fail_until[0] = time.time() + SPOT_FAIL_COOLDOWN
     except Exception:
-        pass
+        _spot_fail_until[0] = time.time() + SPOT_FAIL_COOLDOWN
     return df if df is not None else pd.DataFrame()
 
 

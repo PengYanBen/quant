@@ -170,7 +170,15 @@ def spot() -> pd.DataFrame:
         "pn": 1, "pz": 6000, "po": 1, "np": 1, "fltt": 2, "invt": 2, "fid": "f3",
         "fs": _SPOT_FS, "fields": ",".join(_SPOT_FIELDS.keys()),
     }
-    js = _get_json(url, params)
+    # push2 clist 在部分网络环境不可达/限流：单次请求 + 快速失败，避免 _get_json 的多次重试退避阻塞数十秒；
+    # 交由上层（services.get_spot 断路器 + 缓存/UNIVERSE）优雅降级。
+    try:
+        _throttle()
+        r = _session.get(url, params=params, timeout=8)
+        r.raise_for_status()
+        js = r.json()
+    except Exception:
+        return pd.DataFrame(columns=list(_SPOT_FIELDS.values()))
     data = js.get("data") or {}
     diff = data.get("diff") or []
     if isinstance(diff, dict):                       # sometimes keyed by index

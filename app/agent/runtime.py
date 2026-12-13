@@ -5,6 +5,7 @@
   - 速率限制：滑动窗口 ``AGENT_RATE_MAX`` / ``AGENT_RATE_WINDOW``（默认 30 次 / 60s，单进程内存）。
   - 预算：``config.MAX_CANDIDATES`` / ``config.MAX_TOOL_CALLS``（由 graph/tools 使用，此处汇总展示）。
   - 审计：JSONL 追加到 ``AGENT_AUDIT_LOG``（默认 app/logs/agent_audit.jsonl）+ 主日志（run/写操作/错误/降级）。
+    Phase 5：按大小轮转（``AGENT_AUDIT_MAX_BYTES`` / ``AGENT_AUDIT_BACKUPS``），避免长期运行无限增长。
   - 健康：``report()`` 汇总并发使用、预算、限额、审计路径。
 """
 import json
@@ -79,9 +80,32 @@ def allow_rate(key: str = "global") -> bool:
 # ----------------------------- 审计日志 -----------------------------
 AUDIT_LOG = Path(os.getenv("AGENT_AUDIT_LOG", str(Path(config.AGENT_DB_PATH).parent.parent / "app" / "logs" / "agent_audit.jsonl")))
 
+# 审计日志按大小轮转（Phase 5）：超过 AUDIT_MAX_BYTES 则滚动为 .1/.2…，保留 AUDIT_BACKUPS 份
+try:
+    AUDIT_MAX_BYTES = max(64 * 1024, int(os.getenv("AGENT_AUDIT_MAX_BYTES", str(5 * 1024 * 1024))))
+    AUDIT_BACKUPS = max(1, int(os.getenv("AGENT_AUDIT_BACKUPS", "3")))
+except (TypeError, ValueError):
+    AUDIT_MAX_BYTES, AUDIT_BACKUPS = 5 * 1024 * 1024, 3
+
+
+def _rotate_audit_if_needed() -> None:
+    """审计文件超过阈值则滚动（.1 最新、.N 最旧），保留 AUDIT_BACKUPS 份。失败静默。"""
+    try:
+        if not AUDIT_LOG.exists() or AUDIT_LOG.stat().st_size < AUDIT_MAX_BYTES:
+            return
+        for i in range(AUDIT_BACKUPS - 1, 0, -1):
+            src = AUDIT_LOG.parent / (AUDIT_LOG.name + ".%d" % i)
+            dst = AUDIT_LOG.parent / (AUDIT_LOG.name + ".%d" % (i + 1))
+            if src.exists():
+                os.replace(src, dst)
+        os.replace(AUDIT_LOG, AUDIT_LOG.parent / (AUDIT_LOG.name + ".1"))
+    except Exception:
+        pass
+
 
 def audit(event: str, **fields) -> None:
     """写审计记录（JSONL + 主日志）。任何异常都不影响主流程。"""
+    _rotate_audit_if_needed()
     rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event}
     rec.update(fields or {})
     try:
@@ -112,4 +136,6 @@ def report() -> dict:
         "feature_select": getattr(config, "FEATURE_SELECT", True),
         "feature_research": getattr(config, "FEATURE_RESEARCH", True),
         "audit_log": str(AUDIT_LOG),
+        "audit_max_bytes": AUDIT_MAX_BYTES,
+        "audit_backups": AUDIT_BACKUPS,
     }
