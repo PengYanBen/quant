@@ -19,11 +19,13 @@ from __future__ import annotations
 
 def board_of(code: str) -> str:
     c = str(code).strip()
+    if c.startswith("920"):       # 优先识别北交所 920，防止被主板 9 错误分类
+        return "bse"
     if c.startswith(("300", "301")):
         return "chinext"          # 创业板
     if c.startswith(("688", "689")):
         return "star"             # 科创板
-    if c.startswith(("8", "4", "920")):
+    if c.startswith(("8", "4")):
         return "bse"              # 北交所
     return "main"                 # 主板（沪深）
 
