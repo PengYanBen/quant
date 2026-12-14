@@ -3,7 +3,7 @@
 - 日期：2026-12-12
 - 阶段：Phase 0（调研与 PoC）
 - 结论：**✅ 通过验收（PASS）**
-- 关联方案：`docs/agent-stock-selection-architecture.md`（§12 Phase 0）
+- 关联方案：`docs/stage1/architecture.md`（§12 Phase 0）
 
 ---
 

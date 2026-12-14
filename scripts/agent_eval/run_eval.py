@@ -4,7 +4,7 @@
 用法（项目根目录）：
     .venv/bin/python scripts/agent_eval/run_eval.py                       # 默认池/参数
     .venv/bin/python scripts/agent_eval/run_eval.py --json                # 只输出结构化 JSON
-    .venv/bin/python scripts/agent_eval/run_eval.py --out docs/progress/phase3-eval-report.md
+    .venv/bin/python scripts/agent_eval/run_eval.py --out docs/stage1/progress/phase3-eval-report.md
     .venv/bin/python scripts/agent_eval/run_eval.py --cost-bps 20         # 指定往返交易成本(基点)
 
 无需 LLM；使用缓存 kline（不足时会尝试联网抓取，可能受限流影响）。

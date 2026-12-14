@@ -3,7 +3,7 @@
 - 日期：2026-12-12
 - 阶段：Phase 4（产品化与稳定性）
 - 结论：**✅ 通过验收（PASS）**
-- 关联方案：`docs/agent-stock-selection-architecture.md`（§12 Phase 4）
+- 关联方案：`docs/stage1/architecture.md`（§12 Phase 4）
 
 ---
 
@@ -20,7 +20,7 @@
 | `app/agent/api.py`（加固） | 所有端点接入**限流 + 审计**；`/select`、`/research` 接入**并发槽**（满→429）；错误 → 结构化 500；特征灰度开关校验；`/health` 输出 runtime |
 | `app/agent/config.py` | 新增灰度开关 `AGENT_FEATURE_SELECT` / `AGENT_FEATURE_RESEARCH`（默认开，随 `AGENT_ENABLED` 生效） |
 | `app/agent/deep_agent.py` | 写操作 `propose_watchlist` 记审计（写操作留痕） |
-| `docs/agent-usage.md` | **使用手册 / 运维手册**（安装、配置、启用、运行、运维、排障） |
+| `docs/stage1/usage.md` | **使用手册 / 运维手册**（安装、配置、启用、运行、运维、排障） |
 
 ## 三、验收标准与结果
 | 验收项 | 结果 |
@@ -30,7 +30,7 @@
 | 审计日志 | ✅ `app/logs/agent_audit.jsonl`：run 起止、写操作(propose_watchlist)、错误、降级，均留痕 |
 | 权限 / 灰度 | ✅ `AGENT_ENABLED` 总开关（默认关）+ 功能级灰度 `AGENT_FEATURE_*` |
 | 连续运行稳定 | ✅ 纯进程内轻量，无外部依赖；单元/接线测试通过 |
-| 文档齐全 | ✅ 本记录 + `docs/agent-usage.md`（使用+运维手册） |
+| 文档齐全 | ✅ 本记录 + `docs/stage1/usage.md`（使用+运维手册） |
 | 不影响主系统 | ✅ `AGENT_ENABLED=0` 时 `/agent` 不注册、`GET /` 200 |
 
 ## 四、测试证据

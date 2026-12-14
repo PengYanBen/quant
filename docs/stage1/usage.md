@@ -58,7 +58,7 @@ LANGSMITH_API_KEY=
 .venv/bin/python scripts/agent_poc/run_research_demo.py --query "对 600519 贵州茅台 和 000858 五粮液 做深度研究对比：技术面/基本面/风险" [--json]
 
 # 离线评估（walk-forward，无需 LLM）
-.venv/bin/python scripts/agent_eval/run_eval.py --out docs/progress/phase3-eval-report.md [--json]
+.venv/bin/python scripts/agent_eval/run_eval.py --out docs/stage1/progress/phase3-eval-report.md [--json]
 ```
 
 ## 6. HTTP 接口

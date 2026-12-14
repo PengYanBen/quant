@@ -3,8 +3,8 @@
 - 日期：2026-12-12
 - 阶段：Phase 3（评估与优化）
 - 结论：**✅ 通过验收（PASS）**
-- 关联方案：`docs/agent-stock-selection-architecture.md`（§9 可观测与评估 / §12 Phase 3）
-- 评估报告：`docs/progress/phase3-eval-report.md`
+- 关联方案：`docs/stage1/architecture.md`（§9 可观测与评估 / §12 Phase 3）
+- 评估报告：`docs/stage1/progress/phase3-eval-report.md`
 
 ---
 
@@ -19,7 +19,7 @@
 |---|---|
 | `app/agent/evaluation.py` | 离线评估模块：walk-forward 回测；方法含 `composite`（Phase1 score_rank 同款）、`composite_signal`（**优化版**：信号门控）、`equal_weight`（等权基准）、`strategy:*`（内置策略命中组合）；输出指标 + Markdown 报告 |
 | `scripts/agent_eval/run_eval.py` | 评估运行器（`--codes/--asof-step/--hold/--top-n/--json/--out`） |
-| `docs/progress/phase3-eval-report.md` | 本次评估报告（指标对比表） |
+| `docs/stage1/progress/phase3-eval-report.md` | 本次评估报告（指标对比表） |
 | `app/agent/memory.py`（追加） | 用户偏好 `set/get_preferences`、成本/延迟 `record_run_metrics` |
 | LangSmith | `config.py` 已含 `LANGSMITH_TRACING/LANGSMITH_API_KEY`，置 `.env` 即自动追踪（无需改代码） |
 

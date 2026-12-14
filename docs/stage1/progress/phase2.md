@@ -3,7 +3,7 @@
 - 日期：2026-12-12
 - 阶段：Phase 2（Deep Agents 深度研究）
 - 结论：**✅ 通过验收（PASS）**
-- 关联方案：`docs/agent-stock-selection-architecture.md`（§5.3 / §12 Phase 2）
+- 关联方案：`docs/stage1/architecture.md`（§5.3 / §12 Phase 2）
 
 ---
 

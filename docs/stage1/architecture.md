@@ -422,7 +422,7 @@ app/agent/
 
 ## 十一、目录结构与配置约定
 见 10.1；额外：
-- 文档：本文件 `docs/agent-stock-selection-architecture.md` + `docs/agent-stock-selection-plan.md`（拆分版，见下）。
+- 文档：本文件 `docs/stage1/architecture.md` + `docs/agent-stock-selection-plan.md`（拆分版，见下）。
 - 数据：`data/agent.db`（会话/run/复盘，独立库）；不提交（`.gitignore` 已忽略 `data/`）。
 - 评估脚本：`scripts/agent_eval/`（离线回测，后续阶段落地）。
 

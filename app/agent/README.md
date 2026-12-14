@@ -1,6 +1,6 @@
 # app/agent · 智能选股 Agent（Phase 0–5）
 
-> 对应设计文档：`docs/agent-stock-selection-architecture.md`　进度：`docs/progress/phase0~5.md`
+> 对应设计文档：`docs/stage1/architecture.md`　进度：`docs/stage1/progress/phase0~5.md`
 > 状态：**Phase 0–5 已完成**。自然语言选股主链、Deep Agents 深度研究、离线评估（含交易成本）、
 > 运行时加固、无 LLM 自检均已落地；默认不挂载、不影响主系统。
 

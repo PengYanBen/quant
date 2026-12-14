@@ -7,7 +7,7 @@
 - 所有选股工具只读、返回真实数据；写操作（加自选/模拟建仓）经人工确认（interrupt）。
 - **无 LLM 也可优雅降级**：选股/研究产出“数据版”报告，离线评估纯本地可跑。
 
-目录（对应 docs/agent-stock-selection-architecture.md §10.1）：
+目录（对应 docs/stage1/architecture.md §10.1）：
     config.py     环境/开关/预算/LLM 配置（provider 无关）
     llm.py        ChatOpenAI 强/快双模工厂（延迟构建；未配置返回 None -> 降级）
     tools.py      @tool 封装 services/strategies/fetchers（只读，统一信封）

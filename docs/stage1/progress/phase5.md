@@ -3,7 +3,7 @@
 - 日期：2026-12-13
 - 阶段：Phase 5（交易成本建模 / 多策略交叉 / 审计轮转 / 无 LLM 可测性 / 模块间优化）
 - 结论：**✅ 通过验收（PASS）**
-- 关联方案：`docs/agent-stock-selection-architecture.md`（§9 评估 / §12 后续优化）
+- 关联方案：`docs/stage1/architecture.md`（§9 评估 / §12 后续优化）
 
 ---
 
