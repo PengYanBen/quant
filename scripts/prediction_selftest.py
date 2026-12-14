@@ -125,6 +125,39 @@ def main():
     from app.prediction import api as pred_api
     check("prediction router 前缀", pred_api.router.prefix == "/api/prediction")
 
+    # 9) 迭代2：多模型 + 融合（合成数据）
+    from app.prediction.models.runner import run_all_models
+    mout = run_all_models(df, "600519", mc_sims=800)
+    check("多模型 statistical_mc 可用", mout.get("statistical_mc", {}).get("available") is True)
+    check("多模型 arima 可用", mout.get("arima", {}).get("available") is True, str(mout.get("arima", {}).get("error", "")))
+    check("多模型 garch 可用", mout.get("garch", {}).get("available") is True)
+    check("多模型 hmm 可用", mout.get("hmm", {}).get("available") is True)
+    check("多模型 lightgbm 可用", mout.get("lightgbm", {}).get("available") is True, str(mout.get("lightgbm", {}).get("error", "")))
+    check("多模型 xgboost 可用", mout.get("xgboost", {}).get("available") is True, str(mout.get("xgboost", {}).get("error", "")))
+    ens = mout.get("ensemble", {})
+    check("融合可用", ens.get("available") is True)
+    for mk in ("statistical_mc", "lightgbm", "xgboost", "ensemble"):
+        tgt = (mout.get(mk, {}) or {}).get("targets")
+        if tgt:
+            ok = all(tgt["low"][l] <= tgt["close"][l] <= tgt["high"][l] for l in ("p10", "p25", "p50", "p75", "p90"))
+            check("一致性 %s" % mk, ok)
+
+    # 10) 回测扩展指标(pinball/coverage/nmae)
+    services_mod.get_kline = lambda *a, **k: synth(n=320, seed=5)
+    try:
+        from app.prediction.backtest.walk_forward import run_backtest as _rb2
+        bt2 = _rb2("000002", days=10, mc_sims=400)
+        mc2 = bt2["metrics"].get("statistical_mc", {})
+        check("回测含 pinball", mc2.get("close", {}).get("pinball") is not None)
+        check("回测含 coverage80", mc2.get("close", {}).get("coverage80") is not None)
+        check("回测含 nmae", mc2.get("close", {}).get("nmae") is not None)
+    finally:
+        services_mod.get_kline = orig
+
+    # 11) actuals 回填支持
+    from app.prediction import repository as _repo
+    check("repository.list_predictions_full 存在", hasattr(_repo, "list_predictions_full"))
+
     print("\n==== 结果: PASS=%d FAIL=%d ====" % (_PASS, _FAIL))
     if _FAILS:
         print("失败项:", ", ".join(_FAILS))

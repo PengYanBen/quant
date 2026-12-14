@@ -145,3 +145,18 @@ def list_backtests(limit: int = 50) -> list:
             m = None
         out.append({"id": r[0], "code": r[1], "created": r[2], "status": r[3], "metrics": m})
     return out
+
+
+def list_predictions_full(limit: int = 20) -> list:
+    """返回完整预测 payload（供 /actuals 回填真实值使用）。"""
+    _ensure()
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT payload FROM predictions ORDER BY created DESC LIMIT ?",
+                         (limit,)).fetchall()
+    out = []
+    for r in rows:
+        try:
+            out.append(json.loads(r[0]))
+        except Exception:
+            pass
+    return out

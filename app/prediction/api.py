@@ -79,9 +79,39 @@ def result(pid: str):
 
 
 @router.get("/actuals")
-def actuals():
-    return {"ok": True, "actuals": [],
-            "note": "次日真实值回填将在后续阶段接入（当前预测只读分析，不虚构实际值）"}
+def actuals(limit: int = 20):
+    """次日真实值回填：对已存预测，用缓存行情取 asof 之后一个交易日真实 OHLC 与预测对比。"""
+    from .. import services
+    import pandas as pd
+    preds = repository.list_predictions_full(limit)
+    out = []
+    for p in preds:
+        code = p.get("code"); asof = p.get("asof"); tgt = p.get("targets") or {}
+        if not code or not asof or not tgt:
+            continue
+        try:
+            df = services.get_kline(code, days=60)
+            if df is None or len(df) == 0:
+                continue
+            dates = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d").tolist()
+            if asof not in dates:
+                continue
+            i = dates.index(asof)
+            if i + 1 >= len(df):
+                continue
+            nxt = df.iloc[i + 1]
+            actual = {"high": float(nxt["high"]), "low": float(nxt["low"]), "close": float(nxt["close"])}
+            cc = tgt.get("close") or {}
+            pred_close = cc.get("p50")
+            lo80 = cc.get("interval_80") or [None, None]
+            out.append({"code": code, "asof": asof, "actual_date": dates[i + 1],
+                        "actual": actual, "pred_close_p50": pred_close,
+                        "close_abs_err": round(abs(pred_close - actual["close"]), 3) if pred_close is not None else None,
+                        "close_in_80_range": (lo80[0] is not None and lo80[0] <= actual["close"] <= lo80[1])})
+        except Exception:
+            continue
+    return {"ok": True, "count": len(out), "actuals": out,
+            "note": "仅对次日行情已可得的预测回填；命中率随预测累积统计"}
 
 
 @router.post("/backtest/run")

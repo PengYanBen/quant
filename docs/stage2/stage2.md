@@ -517,3 +517,35 @@ Phase 8：完整测试与模拟运行。
 - 训练池/每日预测池分离、涨跌停/停牌更精细处理、交易日历识别：待细化。
 
 **下一迭代建议**：装 `requirements-prediction.txt` → 实现 ARIMA/GARCH/HMM + LightGBM/XGBoost 分位 → 融合与滚动共形校准 → 完善回测全指标与 `/actuals` 回填 → 前端接入回测对比图。
+
+### 迭代 2（2026-12-14）：Phase 4–7 进阶 —— 多模型竞技场 + 融合 + 扩展回测 + actuals 回填
+
+**已完成**
+- 安装可选依赖 `requirements-prediction.txt`（statsmodels / arch / hmmlearn / lightgbm / xgboost / scikit-learn / scipy），arm64 全部有 wheel。
+- **组A 进阶（统计）**：ARIMA(收益点预测)、GARCH / EGARCH(条件波动率)、HMM(3 态市场状态概率)；缺库/样本不足优雅降级。
+- **组B（机器学习）**：LightGBM + XGBoost 分位回归，对 high/low/close 各训练 P10/25/50/75/90（每目标 5 个分位模型），训练于该股历史、预测次日，严格无未来泄漏。
+- **融合**：静态加权（可用分位模型 statistical_mc/lightgbm/xgboost，默认等权，可外部传验证误差权重），含一致性修正。**诚实标注：是否优于独立模型须样本外证明，未证明前不标记为"更优"**。
+- **统一 runner**：一次运行全部模型，逐模型 try/except 隔离，失败只标 unavailable，不影响主结果。
+- **service.predict_one** 挂载 `models`（各模型）+ `ensemble_targets`；base `targets` 仍取 statistical_mc（向后兼容）。
+- **回测扩展指标**：点估计 MAE / RMSE / NMAE / 方向准确率；区间 Pinball Loss / P10-P90 覆盖率 / P25-P75 覆盖率 / 平均区间宽度。
+- **/actuals 回填**：对已存预测，用缓存行情取 asof 之后一交易日真实 OHLC 与预测对比（收盘误差、是否落入 80% 区间）。
+- selftest 扩展至 **37 项**。
+
+**关键文件**
+- 新增：`models/_common.py`、`models/statistical/advanced.py`、`models/machine_learning/{__init__,gbdt}.py`、`models/ensemble/{__init__,ensemble}.py`、`models/runner.py`
+- 修改：`service.py`（挂载多模型/融合）、`backtest/walk_forward.py`（扩展指标）、`repository.py`（list_predictions_full）、`api.py`（/actuals 回填）、`scripts/prediction_selftest.py`（扩展）
+
+**问题与解决**
+| # | 问题现象 | 原因 | 解决方案 | 状态 |
+|---|---|---|---|---|
+| 4 | hmmlearn 打印 "Model is not converging..." | 短样本/合成数据下 EM 收敛告警（warning，非异常） | 不影响结果产出；作为已知告警保留 | ✅ 已接受 |
+| 5 | 三目标分别建模/加权后可能 LOW>CLOSE 或 CLOSE>HIGH | 独立建模/加权的联合不一致 | 统一 `_common._fix_consistency` 做分位级一致性修正 | ✅ 已解决 |
+
+**自检结果**：`scripts/prediction_selftest.py` **PASS=37 FAIL=0**。含：多模型 statistical_mc/arima/garch/hmm/lightgbm/xgboost 全可用、融合可用且一致、各模型价格一致性、回测 pinball/coverage80/nmae、actuals 支持、关闭时主系统不受影响（/api/analyze,/api/kline 仍在）、api 路由前缀。
+
+**未完成 / 后续（诚实标注，绝不伪造"融合更优"）**
+- LightGBM/XGBoost/融合的 walk-forward **全量**对比（本版回测循环为控时只跑统计基准 mc/atr/naive；ML 逐日训练进回测列为后续）。
+- "融合是否优于独立基准"的**严格样本外证明**尚未完成 → 融合结果仅作并列候选，未标记更优。
+- Stacking 融合、按 HMM 市场状态动态权重、Brier/校准误差评价、滚动共形接入为默认区间。
+- 训练池/预测池分离、交易日历识别、更精细停牌/涨跌停处理。
+- 前端展示模型对比（融合/各模型结果已随预测返回，前端可视化待接入）。

@@ -1,47 +1,58 @@
 """独立 Walk-Forward 回测（统计基准）。不复用 strategies.py 的选股信号回测。
 
 每个历史预测日 t：仅用 df[:t+1]（当时可见数据）预测 t+1 的 high/low/close，
-与真实值比较，累计误差；严格时间隔离，无未来泄漏。
-评价：MAE / RMSE / 方向准确率 / 80%区间覆盖率。
+与真实值比较；严格时间隔离，无未来泄漏。
+
+指标：
+- 点估计(P50)：MAE / RMSE / NMAE / 方向准确率(收盘)。
+- 区间(statistical_mc 分位)：Pinball Loss / P10-P90 覆盖率 / P25-P75 覆盖率 / 平均区间宽度。
+（LightGBM/XGBoost/融合的 walk-forward 全量对比为后续增量，不在本版循环内以控时。）
 """
 from __future__ import annotations
 
 import numpy as np
 
-from .. import config
-from .. import repository, data_adapter
+from .. import config, repository, data_adapter
 from ..models.statistical.baseline import predict_statistical
 
-
-def _agg(errors, hits=None):
-    a = np.asarray(errors, dtype=float)
-    if a.size == 0:
-        return {"n": 0, "mae": None, "rmse": None,
-                "dir_acc": None, "coverage80": None}
-    out = {"n": int(a.size), "mae": round(float(np.mean(np.abs(a))), 5),
-           "rmse": round(float(np.sqrt(np.mean(a ** 2))), 5)}
-    return out
+_Q = (0.10, 0.25, 0.50, 0.75, 0.90)
+_QK = ("p10", "p25", "p50", "p75", "p90")
 
 
-def _finalize(records: dict) -> dict:
-    metrics = {}
-    for model, r in records.items():
-        m = {}
-        for tgt in ("high", "low", "close"):
-            m[tgt] = _agg(r[tgt])
-        if r.get("dir"):
-            dirs = r["dir"]
-            correct = sum(1 for p, a in dirs if p == a and p != 0)
-            total = sum(1 for p, a in dirs if p != 0)
-            m["dir_acc"] = round(correct / total, 4) if total else None
-        if r.get("cov80"):
-            m["coverage80_close"] = round(float(np.mean(r["cov80"])), 4)
-        metrics[model] = m
-    return metrics
+def _point_metrics(pairs):
+    """pairs: list of (pred_p50, actual)。"""
+    if not pairs:
+        return {"n": 0, "mae": None, "rmse": None, "nmae": None}
+    errs = np.array([p - a for p, a in pairs], dtype=float)
+    acts = np.array([a for _, a in pairs], dtype=float)
+    mae = float(np.mean(np.abs(errs)))
+    rmse = float(np.sqrt(np.mean(errs ** 2)))
+    denom = float(np.mean(np.abs(acts))) or 1.0
+    return {"n": len(pairs), "mae": round(mae, 5), "rmse": round(rmse, 5),
+            "nmae": round(mae / denom, 5)}
+
+
+def _quant_metrics(records):
+    """records: list of (actual, {p10..p90})。返回 pinball/覆盖率/宽度。"""
+    if not records:
+        return {}
+    pin = []
+    cov80, cov50, widths = [], [], []
+    for actual, qd in records:
+        for q, k in zip(_Q, _QK):
+            py = qd[k]
+            d = actual - py
+            pin.append(q * d if d >= 0 else (1 - q) * (-d))
+        cov80.append(1 if qd["p10"] <= actual <= qd["p90"] else 0)
+        cov50.append(1 if qd["p25"] <= actual <= qd["p75"] else 0)
+        widths.append(qd["p90"] - qd["p10"])
+    return {"pinball": round(float(np.mean(pin)), 5),
+            "coverage80": round(float(np.mean(cov80)), 4),
+            "coverage50": round(float(np.mean(cov50)), 4),
+            "avg_width80": round(float(np.mean(widths)), 4)}
 
 
 def run_backtest(code: str, days=None, mc_sims=2000):
-    """对单只股票执行 Walk-Forward 回测，写 backtests 表并返回 metrics。"""
     code = str(code).strip()
     days = int(days or config.PREDICTION_BACKTEST_DAYS)
     bid = repository.new_id("bt")
@@ -59,8 +70,9 @@ def run_backtest(code: str, days=None, mc_sims=2000):
         repository.save_backtest(bid, code, "error", {"days": days}, metrics, "样本不足")
         return {"id": bid, "code": code, "status": "error", "metrics": metrics}
 
-    records = {m: {"high": [], "low": [], "close": [], "dir": [], "cov80": []}
-               for m in ("statistical_mc", "atr_baseline", "naive")}
+    pt = {m: {"high": [], "low": [], "close": [], "dir": []}
+          for m in ("statistical_mc", "atr_baseline", "naive")}
+    qr = {"high": [], "low": [], "close": []}   # mc 分位记录
 
     for t in range(start, n - 1):
         sub = d.iloc[:t + 1]
@@ -72,25 +84,34 @@ def run_backtest(code: str, days=None, mc_sims=2000):
             r = predict_statistical(sub, code, mc_sims=mc_sims)
         except Exception:
             continue
-        # statistical_mc：用中位数(P50)点估计
         for tgt in ("high", "low", "close"):
-            records["statistical_mc"][tgt].append(r["targets"][tgt]["p50"] - act[tgt])
+            pt["statistical_mc"][tgt].append((r["targets"][tgt]["p50"], act[tgt]))
+            qr[tgt].append((act[tgt], r["targets"][tgt]))
         pc = r["targets"]["close"]["p50"]
-        records["statistical_mc"]["dir"].append(
+        pt["statistical_mc"]["dir"].append(
             (1 if pc > cur else (-1 if pc < cur else 0),
              1 if act["close"] > cur else (-1 if act["close"] < cur else 0)))
-        lo, hi = r["targets"]["close"]["interval_80"]
-        records["statistical_mc"]["cov80"].append(1 if lo <= act["close"] <= hi else 0)
-        # atr baseline
         ab = r["baselines"]["atr_baseline"]
-        for tgt in ("high", "low", "close"):
-            records["atr_baseline"][tgt].append(ab[tgt] - act[tgt])
-        # naive
         nv = r["baselines"]["naive"]
         for tgt in ("high", "low", "close"):
-            records["naive"][tgt].append(nv[tgt] - act[tgt])
+            pt["atr_baseline"][tgt].append((ab[tgt], act[tgt]))
+            pt["naive"][tgt].append((nv[tgt], act[tgt]))
 
-    metrics = _finalize(records)
+    metrics = {}
+    for m in pt:
+        mm = {}
+        for tgt in ("high", "low", "close"):
+            mm[tgt] = _point_metrics(pt[m][tgt])
+        if pt[m]["dir"]:
+            dirs = pt[m]["dir"]
+            corr = sum(1 for p, a in dirs if p == a and p != 0)
+            tot = sum(1 for p, a in dirs if p != 0)
+            mm["dir_acc"] = round(corr / tot, 4) if tot else None
+        metrics[m] = mm
+    # mc 分位指标
+    for tgt in ("high", "low", "close"):
+        metrics["statistical_mc"][tgt].update(_quant_metrics(qr[tgt]))
+
     metrics["_meta"] = {"test_days": int(n - 1 - start), "mc_sims": mc_sims}
     repository.save_backtest(bid, code, "done", {"days": days, "mc_sims": mc_sims}, metrics)
     return {"id": bid, "code": code, "status": "done", "metrics": metrics}
