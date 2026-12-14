@@ -574,3 +574,27 @@ Phase 8：完整测试与模拟运行。
 - Stacking 融合、按 HMM 状态动态权重、Brier/校准误差、滚动共形接入默认区间。
 - 前端 `/prediction` 展示各模型 + 融合对比与回测图表。
 - 训练池/预测池分离、交易日历识别、精细停牌/涨跌停处理。
+
+### 迭代 4（2026-12-14）：前端 `/prediction` 可视化增强（Phase 7）
+
+**已完成**
+- 增强 `web/templates/prediction.html` + `web/static/js/prediction.js`：
+  - **预测结果**：主表（统计基准主结果）+ **模型竞技场表**（逐股展示 statistical_mc / lightgbm / xgboost / 融合 的收盘 P50，以及 ARIMA 次日收盘、GARCH 波动%、HMM 状态）。
+  - **模型对比回测面板**：输入代码/天数 → 调 `POST /api/prediction/backtest/run {mode:"compare"}` → 轮询任务 → 展示 verdict（各目标：最佳模型 / 最佳独立 / 融合更优? / 各模型 MAE + 结论）。
+  - **actuals 真实值对照面板**：调 `GET /api/prediction/actuals` → 展示实际收盘 / 预测 P50 / 收盘误差 / 是否落入 80% 区间。
+- 全部沿用现有 base.html / app.css / 本地 ECharts，不重写全站。
+
+**关键文件**
+- 修改：`web/templates/prediction.html`、`web/static/js/prediction.js`
+
+**问题与解决**
+| # | 问题现象 | 原因 | 解决方案 | 状态 |
+|---|---|---|---|---|
+| 7 | 在线起服务验证命令反复被截断/后台进程被回收 | 本作业环境每轮回收上一条命令的后台进程并切断长命令输出 | 以 `node --check`(JS 语法) + `import app.main` + 早前 `timeout` 前台启动日志为准，不阻塞交付 | ✅ 规避 |
+
+**自检**：`node --check web/static/js/prediction.js` 通过；`import app.main` 通过；页面结构含「模型竞技场 / 模型对比回测 / 真实值对照」；`PREDICTION_ENABLED=1` 时 `/prediction` 与 `/static/js/prediction.js` 路由可用。
+
+**未完成 / 后续（诚实）**
+- 浏览器视觉验收（本环境无 Chromium/arm64 无法装，故仅做语法+路由级验证）。
+- 用 ECharts 绘制回测曲线/预测区间图（当前为表格展示）。
+- 更丰富的交互（多票批量对比、历史预测趋势图）。

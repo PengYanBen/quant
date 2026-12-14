@@ -1,4 +1,4 @@
-// Stage2 · T+1 次日价格预测前端（独立，不依赖重写全站）
+// Stage2 · T+1 次日价格预测前端（独立，不重写全站）
 (function () {
   const API = "/api/prediction";
   let selected = [];
@@ -7,6 +7,7 @@
   function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
   function pct(x) { return (x == null) ? "-" : (x * 100).toFixed(1) + "%"; }
   function num(x) { return (x == null) ? "-" : Number(x).toLocaleString("zh-CN"); }
+  function mclose(m) { return (m && m.targets && m.targets.close) ? m.targets.close.p50 : null; }
 
   window.predAddCodes = function () {
     const raw = ($("predCode").value || "").trim();
@@ -26,18 +27,19 @@
 
   window.predRemove = function (c) { selected = selected.filter(x => x !== c); renderSelected(); };
 
-  async function pollTask(tid) {
+  async function pollTask(tid, statusEl) {
     const t0 = Date.now();
-    while (Date.now() - t0 < 180000) {
+    while (Date.now() - t0 < 240000) {
       const r = await fetch(`${API}/task/${tid}`).then(x => x.json());
       if (r.status === "done") return r.result;
       if (r.status === "error") throw new Error(r.error || "任务失败");
-      $("predStatus").textContent = "运行中…(" + r.status + ")";
+      if (statusEl) statusEl.textContent = "运行中…(" + r.status + ")";
       await new Promise(res => setTimeout(res, 1200));
     }
     throw new Error("任务超时");
   }
 
+  // ---------------- 预测 ----------------
   window.predRun = async function () {
     if (!selected.length) { alert("请先添加股票代码"); return; }
     $("predStatus").textContent = "提交任务…";
@@ -48,7 +50,7 @@
         body: JSON.stringify({ codes: selected }),
       }).then(x => x.json());
       if (!r.ok) throw new Error(r.error || "提交失败");
-      const result = await pollTask(r.task_id);
+      const result = await pollTask(r.task_id, $("predStatus"));
       $("predStatus").textContent = "完成";
       renderResults(result);
     } catch (e) {
@@ -60,6 +62,7 @@
   function renderResults(result) {
     const rows = (result && result.results) || [];
     if (!rows.length) { $("predResults").innerHTML = '<div class="muted">无结果</div>'; return; }
+    // 主表：统计基准主结果
     let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th>数据截止</th><th>今收</th>' +
       '<th>收盘(P10/P50/P90)</th><th>最高(P50)</th><th>最低(P50)</th><th>涨/跌/横</th><th>状态</th></tr></thead><tbody>';
     rows.forEach(p => {
@@ -72,10 +75,87 @@
         `<td>${pct(pr.up)} / ${pct(pr.down)} / ${pct(pr.flat)}</td><td>${st}</td></tr>`;
     });
     h += "</tbody></table></div>";
-    h += '<div class="muted tiny" style="margin-top:8px">模型：统计基准(Monte Carlo 经验分布)。区间为分位数，已做 LOW≤CLOSE≤HIGH 与涨跌停修正。</div>';
+
+    // 模型竞技场表
+    h += '<h4 style="margin-top:12px">模型竞技场（收盘 P50 / ARIMA 次日收盘 / 波动 / HMM 状态）</h4>';
+    h += '<div class="table-wrap"><table><thead><tr><th>代码</th><th>统计基准</th><th>LightGBM</th><th>XGBoost</th><th>融合</th><th>ARIMA</th><th>GARCH波动%</th><th>HMM</th></tr></thead><tbody>';
+    rows.forEach(p => {
+      if (p.error) { return; }
+      const mo = p.models || {};
+      const ens = p.ensemble_targets && p.ensemble_targets.close ? p.ensemble_targets.close.p50 : mclose(mo.ensemble);
+      const arima = (mo.arima && mo.arima.available) ? mo.arima.next_close : null;
+      const garch = (mo.garch && mo.garch.available) ? mo.garch.cond_vol_pct : null;
+      const hmm = (mo.hmm && mo.hmm.available) ? ('S' + mo.hmm.latest_state) : null;
+      h += `<tr><td>${esc(p.code)}</td><td>${num(mclose(mo.statistical_mc))}</td>` +
+        `<td>${num(mclose(mo.lightgbm))}</td><td>${num(mclose(mo.xgboost))}</td>` +
+        `<td><b>${num(ens)}</b></td><td>${num(arima)}</td><td>${garch == null ? '-' : num(garch)}</td><td>${esc(hmm || '-')}</td></tr>`;
+    });
+    h += "</tbody></table></div>";
+    h += '<div class="muted tiny" style="margin-top:8px">统计基准 = Monte Carlo 经验分布；区间已做 LOW≤CLOSE≤HIGH 与涨跌停修正。融合是否更优见下方「对比回测」。</div>';
     $("predResults").innerHTML = h;
   }
 
-  // 初始化
+  // ---------------- 对比回测 ----------------
+  window.predCompare = async function () {
+    const code = ($("cmpCode").value || "").trim();
+    if (!code) { alert("请输入要对比回测的代码"); return; }
+    const days = parseInt($("cmpDays").value || "30", 10);
+    $("cmpStatus").textContent = "提交任务…(训练ML较慢，请耐心)";
+    $("cmpResults").innerHTML = '<div class="loading"><span class="spinner"></span>样本外多模型回测中…</div>';
+    try {
+      const r = await fetch(`${API}/backtest/run`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ codes: [code], mode: "compare", days: days }),
+      }).then(x => x.json());
+      if (!r.ok) throw new Error(r.error || "提交失败");
+      const result = await pollTask(r.task_id, $("cmpStatus"));
+      $("cmpStatus").textContent = "完成";
+      renderCompare(result.metrics || {});
+    } catch (e) {
+      $("cmpStatus").textContent = "失败：" + e.message;
+      $("cmpResults").innerHTML = '<div class="err">' + esc(e.message) + "</div>";
+    }
+  };
+
+  function renderCompare(metrics) {
+    if (metrics.error) { $("cmpResults").innerHTML = '<div class="err">' + esc(metrics.error) + "</div>"; return; }
+    const v = metrics._verdict || {};
+    let h = '<div class="table-wrap"><table><thead><tr><th>目标</th><th>最佳模型</th><th>最佳独立</th><th>融合更优?</th><th>各模型 MAE</th></tr></thead><tbody>';
+    ["high", "low", "close"].forEach(t => {
+      const vv = v[t]; if (!vv) return;
+      const fb = vv.fusion_better === true ? '<span class="up">是(有样本外证据)</span>'
+        : (vv.fusion_better === false ? '<span class="down">否</span>' : '<span class="muted">未定</span>');
+      const scores = Object.keys(vv.scores || {}).map(k => esc(k) + ':' + num(vv.scores[k])).join(' / ');
+      h += `<tr><td>${t}</td><td><b>${esc(vv.best_model)}</b></td><td>${esc(vv.best_independent)}</td><td>${fb}</td><td class="muted tiny">${scores}</td></tr>`;
+    });
+    h += "</tbody></table></div>";
+    ["high", "low", "close"].forEach(t => { if (v[t] && v[t].conclusion) h += `<div class="muted tiny" style="margin-top:4px">${t}: ${esc(v[t].conclusion)}</div>`; });
+    const meta = metrics._window || {};
+    h += `<div class="muted tiny" style="margin-top:6px">窗口交易日 ${num(meta.test_days)}，mc_sims ${num(meta.mc_sims)}。融合仅在样本外确实更优时才标记"是"。</div>`;
+    $("cmpResults").innerHTML = h;
+  }
+
+  // ---------------- actuals ----------------
+  window.predLoadActuals = async function () {
+    $("actStatus").textContent = "加载中…";
+    try {
+      const r = await fetch(`${API}/actuals?limit=20`).then(x => x.json());
+      const arr = r.actuals || [];
+      if (!arr.length) { $("actualsResults").innerHTML = '<div class="muted tiny">暂无可回填的预测（次日行情未出现或尚无预测记录）。</div>'; $("actStatus").textContent = ""; return; }
+      let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>预测asof</th><th>实际日</th><th>实际收盘</th><th>预测P50</th><th>收盘误差</th><th>落入80%区间</th></tr></thead><tbody>';
+      arr.forEach(a => {
+        const act = a.actual || {};
+        h += `<tr><td>${esc(a.code)}</td><td>${esc(a.asof)}</td><td>${esc(a.actual_date)}</td>` +
+          `<td>${num(act.close)}</td><td>${num(a.pred_close_p50)}</td><td>${num(a.close_abs_err)}</td>` +
+          `<td>${a.close_in_80_range ? '<span class="up">是</span>' : '<span class="down">否</span>'}</td></tr>`;
+      });
+      h += "</tbody></table></div>";
+      $("actualsResults").innerHTML = h;
+      $("actStatus").textContent = "共 " + arr.length + " 条";
+    } catch (e) {
+      $("actStatus").textContent = "失败：" + e.message;
+    }
+  };
+
   renderSelected();
 })();

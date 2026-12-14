@@ -11,11 +11,32 @@
     <span id="predStatus" class="muted tiny"></span>
   </div>
   <div id="predSelected" style="margin-top:10px"></div>
-  <div class="muted tiny" style="margin-top:8px">说明：统计基准（Monte Carlo 经验分布）预测次日最高/最低/收盘价区间与涨跌概率；仅供研究，不构成投资建议。</div>
+  <div class="muted tiny" style="margin-top:8px">预测各模型（统计基准 / ARIMA / GARCH / HMM / LightGBM / XGBoost / 融合）；仅供研究，不构成投资建议。</div>
 </div>
+
 <div class="card" style="margin-top:14px">
   <h3>预测结果</h3>
   <div id="predResults"><div class="muted">尚未运行。输入代码后点「开始预测」。</div></div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3>模型对比回测（样本外 walk-forward · 数据裁定融合是否更优）</h3>
+  <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+    <input id="cmpCode" placeholder="代码，如 600519"
+           style="padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);width:140px">
+    <input id="cmpDays" type="number" value="30" min="5" max="120"
+           style="padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);width:90px">
+    <button class="btn primary" onclick="predCompare()">运行对比回测</button>
+    <span id="cmpStatus" class="muted tiny"></span>
+  </div>
+  <div id="cmpResults"><div class="muted tiny">在相同窗口让各模型 head-to-head，用样本外 MAE 裁定融合是否优于最佳独立模型（不预设更优）。</div></div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3>真实值对照（actuals）</h3>
+  <button class="btn" onclick="predLoadActuals()">刷新 actuals</button>
+  <span id="actStatus" class="muted tiny"></span>
+  <div id="actualsResults" style="margin-top:8px"><div class="muted tiny">对次日行情已可得的预测回填真实 OHLC 与误差。</div></div>
 </div>
 {% endblock %}
 {% block scripts %}
