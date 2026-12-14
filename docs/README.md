@@ -30,7 +30,7 @@ docs/
 | 阶段 | 状态 | 主要任务 / 功能 | 文档入口 |
 |---|---|---|---|
 | **Stage 1** | ✅ 已完成 | A股智能分析系统（仪表盘 / K线技术分析 / 智能选股 / 策略回测 / 每日数据 / 模拟交易）+ 智能选股 Agent（Phase 0–5）+ 运行期 bug 修复 | [docs/stage1/](./stage1/README.md) |
-| **Stage 2** | ⏳ 未开始 | 待新增（见 stage2 约定） | [docs/stage2/](./stage2/README.md) |
+| **Stage 2** | 🚧 进行中（迭代1） | T+1 次日价格概率预测：架构 + 数据适配 + 特征 + 统计基准(Monte Carlo) + API/前端（详见 stage2.md 进度）；ML/融合/校准/完整回测待后续 | [docs/stage2/](./stage2/README.md) · [进度](./stage2/stage2.md) |
 
 ## 三、Stage 1 里程碑（时间线）
 

@@ -322,3 +322,22 @@ try:
 except Exception as _e:  # 任何情况下都不影响主系统
     import logging as _logging
     _logging.getLogger(__name__).warning("agent module not mounted: %s", _e)
+
+
+# ---------------------- T+1 次日价格预测（Stage2，默认关闭，不影响主系统）----------------------
+# 默认 PREDICTION_ENABLED=0：不挂载路由、不加导航、不加载预测模块，主系统行为完全不变。
+# 启用：.env 置 PREDICTION_ENABLED=1 后重启，即挂载 /api/prediction/* 与 /prediction 页面。
+try:
+    from .prediction import config as _pred_config
+    if _pred_config.PREDICTION_ENABLED:
+        from .prediction import api as _pred_api
+        app.include_router(_pred_api.router)
+        if not any(n.get("key") == "prediction" for n in NAV):
+            NAV.append({"href": "/prediction", "key": "prediction", "label": "次日预测", "icon": "🔮"})
+
+        @app.get("/prediction", response_class=HTMLResponse)
+        def prediction_page(request: Request):
+            return page(request, "prediction.html", "prediction")
+except Exception as _e:  # 任何情况下都不影响主系统
+    import logging as _logging_pred
+    _logging_pred.getLogger(__name__).warning("prediction module not mounted: %s", _e)

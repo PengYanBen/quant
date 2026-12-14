@@ -473,3 +473,47 @@ Phase 8：完整测试与模拟运行。
 8. 完整安装和使用文档。
 
 所有代码必须与当前仓库的实际实现兼容，不得假设项目中存在尚未实现的接口。
+---
+
+## 开发进度 · 问题与解决（持续更新）
+
+### 迭代 1（2026-12-14）：Phase 1–3 纵切片 —— 架构 + 数据/特征 + 统计基准 + API + 前端 + 自检
+
+**已完成**
+- **代码审计**：通读 `app/main.py / services.py / em_client.py / cache.py / indicators.py / strategies.py / config.py / web/templates/base.html / web/static/js/ / requirements.txt`，确认复用点（`services.get_kline`、`em_client.kline`、`indicators`），不重写行情/指标/策略/回测/交易。
+- **独立模块** `app/prediction/`：`config / schemas / data_adapter / feature_engineering / repository / service / api`，`models/statistical/baseline`，`backtest/walk_forward`，`calibration/conformal`。
+- **main.py 受 `PREDICTION_ENABLED` 守卫挂载**（默认 0：不加载、不挂载、不影响主系统）；新增 `/prediction` 页面 + `web/static/js/prediction.js`（沿用 base.html / app.css / 本地 ECharts）。
+- **第一版可运行模型（纯 numpy/pandas，自包含）**：
+  - `statistical_mc`：经验 OHLC 联合分布 bootstrap（Monte Carlo），产出 high/low/close 的 P10/25/50/75/90 分位与上涨/下跌/横盘概率；
+  - `atr_baseline`、`naive`：简单基准；
+  - 涨跌停截断（按代码板块 10%/20%/30%）+ `LOW<=CLOSE<=HIGH` 一致性修正，**同时保留 raw（修正前）与修正后结果**。
+- **独立存储**：`data/prediction.db`、`data/prediction_models/`（均在 `.gitignore` 的 `data/` 下，不入库）。
+- **独立 API** `/api/prediction/*`：`health / models / run / task/{id} / results / result/{id} / history / metrics / backtest/run / backtest/results / actuals`；`models/train` 暂返回 501 并诚实说明"后续实现"，不伪造。
+- **可选依赖** `requirements-prediction.txt`（statsmodels/arch/hmmlearn/lightgbm/xgboost/sklearn）——第一版无需安装即可运行统计基准。
+
+**关键文件**
+- 新增：`app/prediction/**`、`web/templates/prediction.html`、`web/static/js/prediction.js`、`requirements-prediction.txt`、`scripts/prediction_selftest.py`
+- 修改：`app/main.py`（末尾追加受守卫的预测模块挂载块）
+
+**问题与解决**
+| # | 问题现象 | 原因 | 解决方案 | 状态 |
+|---|---|---|---|---|
+| 1 | `data_adapter.load_history` 抛 `KeyError: 'turnover'` | 数值化时"有 amount 就假定有 turnover/pct_chg"，数据缺列即崩（新浪回退/合成数据常见） | 改为只处理 DataFrame 实际存在的列 | ✅ 已解决 |
+| 2 | 自检 `current_close` 断言失败 | 预测对 current_close 保留 3 位小数，断言用 1e-6 容差过严 | 放宽为 0.01（属测试问题，非代码缺陷） | ✅ 已解决 |
+| 3 | 后台起服务做在线冒烟，多轮返回空 | 本作业环境每轮会回收上一条命令的后台进程/切断长命令输出 | 以离线自检（含 API 路由、功能、回测）+ 前台 `timeout` 启动日志作为验证依据；在线冒烟结果不作强依赖 | 规避（环境限制） |
+
+**自检结果**
+- 离线自检 `scripts/prediction_selftest.py`：**PASS=22 FAIL=0**。覆盖：数据校验、特征（无未来泄漏/标签末行NaN）、Monte Carlo 分位单调、`LOW<=CLOSE<=HIGH`、概率和≈1、涨跌停带内、ATR/naive 基线、数据适配器、Walk-Forward 回测、共形分位、"关闭时未挂载 /api/prediction 且主系统 /api/analyze、/api/kline 仍在"、api 路由前缀。
+- 启用态（`PREDICTION_ENABLED=1`）：`import app.main` 正常、`/prediction` 路由注册、uvicorn 前台启动 `Application startup complete` 无异常；`app/logs/app.log` 无 ERROR/TRACEBACK。
+- 主系统不受影响：关闭预测时主系统路由存在且正常。
+
+**未完成 / 后续阶段（本迭代未做，绝不伪造结果）**
+- 组A 进阶：ARIMA、GARCH、EGARCH、HMM（`/models` 已检测依赖并标注 available=false，未实现具体训练）。
+- 组B：LightGBM / XGBoost 分位回归（未实现）。
+- 模型融合：静态加权、按 HMM 状态动态加权、Stacking（第一版 ensemble=统计基准，合并须独立模型就绪后经样本外证明）。
+- 概率/区间校准：仅有 split-conformal 脚手架，未接入为默认区间；Brier/校准误差评价待补。
+- 完整 Walk-Forward 多基准对比报告（NMAE、Pinball、CRPS、Brier 等全指标）：当前回测已实现 MAE/RMSE/方向准确率/80%区间覆盖率，其余待补。
+- `/actuals` 次日真实值回填与预测准确率历史追踪：待接入。
+- 训练池/每日预测池分离、涨跌停/停牌更精细处理、交易日历识别：待细化。
+
+**下一迭代建议**：装 `requirements-prediction.txt` → 实现 ARIMA/GARCH/HMM + LightGBM/XGBoost 分位 → 融合与滚动共形校准 → 完善回测全指标与 `/actuals` 回填 → 前端接入回测对比图。
