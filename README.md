@@ -37,6 +37,7 @@ bash run.sh            # 默认 http://0.0.0.0:8080，端口占用会自动换�
 | 策略回测 | 11 种选股策略一键回测（胜率/平均收益/最大盈亏/交易明细） | `/strategies` |
 | 每日数据 | 分红配送、龙虎榜、大宗交易、行业/概念资金流、涨停、ETF、人气、千股千评、板块等 | `/data` |
 | 模拟交易 | 模拟持仓记账本：买入/卖出、持股列表、每票与总体盈亏、仓位与可用资金（可编辑/删除，含交易日志；仅模拟，不对接真实券商） | `/trade` |
+| 次日价格预测 | T+1 次日最高/最低/收盘价概率预测：Monte Carlo / ARIMA / GARCH / HMM / LightGBM / XGBoost / 融合；分位区间 + 涨跌横概率 + 样本外对比回测（需 `PREDICTION_ENABLED=1`，默认关闭） | `/prediction` |
 
 ### 技术指标（32 类，纯 pandas/numpy 实现，公式对齐通达信/同花顺习惯）
 MACD、KDJ、BOLL、TRIX/TRMA、CR、SMA、RSI、VR/MAVR、ROC、DMI(+DI/-DI/DX/ADX/ADXR)、W&R、CCI、TR/ATR、DMA/AMA、OBV、SAR、PSY、BRAR、EMV、BIAS、TEMA、MFI、VWMA、PPO、WT、Supertrend、DPO、VHF、RVI、FI、ENE、STOCHRSI。
@@ -77,6 +78,7 @@ quant/
 │   ├── services.py        # 编排层：抓取/缓存/分析/选股
 │   ├── trading.py         # 模拟交易：持仓记账 + 买卖/编辑/删除 + 盈亏/仓位汇总
 │   ├── main.py            # FastAPI 应用：页面 + REST API（接入日志中间件 / 异常处理 / lifespan）
+│   ├── prediction/        # 【Stage2·可选】T+1 次日价格预测模块（独立、默认关闭；详见 docs/stage2/）
 │   └── logs/              # 错误日志目录（app.log 运行时生成；除 .gitkeep 外均被 .gitignore 忽略）
 ├── web/
 │   ├── templates/         # Jinja2 页面（base/index/kline/screen/strategies/data/trade）
@@ -86,6 +88,7 @@ quant/
 ├── .env                   # 本地配置（不入库，.gitignore 忽略）
 ├── .env.example           # 配置模板（入库）
 ├── requirements.txt
+├── requirements-prediction.txt   # 【Stage2·可选】预测模块依赖（默认不装）
 └── run.sh
 ```
 
@@ -102,6 +105,7 @@ quant/
 `/api/analyze`（K线+指标+信号+形态+筹码）、`/api/kline`、`/api/signal`、`/api/chip`、`/api/patterns`、
 `/api/market/overview`、`/api/screen/fundamental`、`/api/screen/technical`、`/api/signal_scan`、
 `/api/backtest`、`/api/feed/{key}`、`/api/search`、`/api/trade/*`、`/api/health`。
+`/api/prediction/*`（T+1 预测，需 `PREDICTION_ENABLED=1`）：`health`、`models`、`run`、`results`、`result/{id}`、`history`、`metrics`、`backtest/run`、`backtest/results`、`actuals`。
 
 ---
 
@@ -184,6 +188,8 @@ LOG_LEVEL=INFO
 
 ## 七、更新日志
 
+- **2026-12-14（Stage2）**：新增独立的「T+1 次日价格预测」模块（`app/prediction/`，默认关闭 `PREDICTION_ENABLED=0`）：Monte Carlo / ARIMA / GARCH / EGARCH / HMM + LightGBM / XGBoost 分位 + 静态融合；分位区间、涨跌横概率、样本外对比回测、actuals 回填、`/prediction` 页面（ECharts 图表化）；真实数据对比报告（8 票×15 日，融合尚未证明更优→保留独立模型）。设计/进度/使用/报告见 `docs/stage2/`。
+
 - **2026-12-12**：模拟交易再增强——「成交时间」改为可点选的日期时间选择控件（flatpickr，本地托管、支持手动输入），改动即自动带当日收盘价；单只股票 / 全部交易日志支持**按时间升降序排序**与**起止日期范围筛选**，并支持分页/逐条删除/清空。
 - **2026-12-12**：模拟交易增强——买入/卖出支持「成交时间」（默认当前时间、精确到秒；改动时间自动带出当日收盘价作参考、仍可手动改价）；「名称」留空自动按代码带出；持股列表代码可点击跳转 K 线；交易日志支持按股票查看/分页/单条删除/按股票或全部清空，避免日志无限累积。
 - **2026-12-12**：重构「模拟交易」为**模拟持仓/记账本**——买入即进入持股列表，实时按现价估算每票与总体盈亏、市值、仓位、可用资金；支持买入/卖出/编辑/删除/清空与初始资金设置（新增 `positions` 表、`trade_log.realized_pnl`，新增 `/api/trade/positions`、`/summary`、`/position/edit`、`/position/{code}`(DELETE)、`/settings`、`/clear` 接口）。
@@ -191,6 +197,34 @@ LOG_LEVEL=INFO
 - **2026-12-12**：新增错误日志追踪模块（`app/logging_setup.py` + `app/logs/`），记录请求失败与后端异常，支持按 `MAX_LOG_TIME` 定时清理；新增根目录 `.env` / `.env.example` 配置。
 - **2026-12-12**：K 线图表库 ECharts 改为本地托管（`web/static/js/echarts.min.js`），修复受限网络下 K 线页卡死；K 线页图表库加载失败时给出降级提示。
 
-## 八、免责声明
+## 八、T+1 次日价格预测模块（Stage2，可选，默认关闭）
+
+在现有行情/指标基础上，独立新增的「次日价格概率预测」模块（代码在 `app/prediction/`，**默认关闭、不影响主系统**）。预测每只股票下一交易日的**最高价 / 最低价 / 收盘价**，输出分位区间与上涨/下跌/横盘概率，并支持**样本外对比回测**。
+
+**模型竞技场**
+- 统计基准：`Monte Carlo`（经验 OHLC 联合分布）、`ATR`、`naive`（自包含，仅需主依赖）。
+- 统计进阶：`ARIMA`（收益）、`GARCH`/`EGARCH`（条件波动）、`HMM`（市场状态）。
+- 机器学习：`LightGBM`/`XGBoost` 分位回归（P10/25/50/75/90）。
+- 融合：静态加权。**融合是否更优由样本外回测数据裁定，不预设更优**（当前真实数据小样本对比显示融合尚未证明更优 → 保留独立模型）。
+
+**启用**
+```bash
+.venv/bin/pip install -r requirements-prediction.txt   # 统计基准无需；ARIMA/GARCH/HMM/LightGBM/XGBoost 需
+# .env 设 PREDICTION_ENABLED=1 后重启；访问 /prediction，接口 /api/prediction/*
+```
+
+**前端 `/prediction`**：模型竞技场表 + ECharts 预测区间图 + 对比回测 verdict + 各模型 MAE 图 + actuals 真实值对照。
+
+**独立库/目录**：`data/prediction.db`、`data/prediction_models/`（均 `.gitignore`）。
+
+**主要接口**：`/api/prediction/` `health`、`models`、`run`、`results`、`result/{id}`、`history`、`metrics`、`backtest/run`（`mode=compare` 多模型样本外对比）、`backtest/results`、`actuals`。
+
+**文档**：设计与迭代进度 [`docs/stage2/stage2.md`](./docs/stage2/stage2.md) · 使用说明 [`docs/stage2/usage.md`](./docs/stage2/usage.md) · 真实数据对比报告 [`docs/stage2/comparison-report.md`](./docs/stage2/comparison-report.md)。
+
+> 状态（诚实）：统计基准 + ML 分位 + 融合已可运行；样本外对比显示融合尚未证明优于最佳独立模型；更长窗口/更多样本、训练池/预测池分离、Brier/校准等为后续。默认关闭，不影响主系统。
+
+---
+
+## 九、免责声明
 
 本系统仅用于学习与研究，所有指标、信号、策略、回测结果仅供参考，**不构成任何投资建议**。模拟交易模块不对接真实券商、不产生真实委托与资金变动。据此操作风险自负。
