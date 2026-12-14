@@ -158,6 +158,19 @@ def main():
     from app.prediction import repository as _repo
     check("repository.list_predictions_full 存在", hasattr(_repo, "list_predictions_full"))
 
+    # 12) 迭代3：多模型样本外对比(compare) + 数据裁定融合
+    services_mod.get_kline = lambda *a, **k: synth(n=320, seed=9)
+    try:
+        from app.prediction.backtest.compare import run_compare
+        cmp = run_compare("000333", days=4, mc_sims=200)
+        check("compare 完成", cmp["status"] == "done", str(cmp.get("metrics", {}).get("error")))
+        vv = cmp["metrics"].get("_verdict", {})
+        check("compare 含 close verdict", isinstance(vv.get("close", {}).get("conclusion"), str), str(vv.get("close")))
+        check("compare 含 lightgbm 指标", cmp["metrics"].get("lightgbm", {}).get("close", {}).get("mae") is not None)
+        check("compare 含 ensemble 指标", cmp["metrics"].get("ensemble", {}).get("close", {}).get("mae") is not None)
+    finally:
+        services_mod.get_kline = orig
+
     print("\n==== 结果: PASS=%d FAIL=%d ====" % (_PASS, _FAIL))
     if _FAILS:
         print("失败项:", ", ".join(_FAILS))

@@ -87,3 +87,12 @@ def start_backtest_task(code, days=None, include_ml=False) -> str:
     threading.Thread(target=_run_task, args=(tid, run_backtest, code, days),
                      daemon=True).start()
     return tid
+
+
+def start_compare_task(code, days=None) -> str:
+    """迭代3：多模型样本外对比任务（含 verdict 数据裁定）。"""
+    from .backtest.compare import run_compare
+    tid = repository.create_task("compare")
+    threading.Thread(target=_run_task, args=(tid, run_compare, code, days),
+                     daemon=True).start()
+    return tid

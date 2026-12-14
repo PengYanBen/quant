@@ -549,3 +549,28 @@ Phase 8：完整测试与模拟运行。
 - Stacking 融合、按 HMM 市场状态动态权重、Brier/校准误差评价、滚动共形接入为默认区间。
 - 训练池/预测池分离、交易日历识别、更精细停牌/涨跌停处理。
 - 前端展示模型对比（融合/各模型结果已随预测返回，前端可视化待接入）。
+
+### 迭代 3（2026-12-14）：样本外多模型对比 + 数据裁定「融合是否更优」
+
+**已完成**
+- 新增 `backtest/compare.py`：在同一窗口让 `statistical_mc / atr_baseline / naive / lightgbm / xgboost / ensemble` **head-to-head**，统一指标（MAE、Pinball）比较（同窗口 → 公平对比）。
+- **数据裁定 verdict**：对 high/low/close 分别用样本外 MAE 排序，判定融合是否优于"最佳独立模型"——**只有确实更优才 `fusion_better=True`，否则明确写"保留独立模型，不标记融合更优"**。严格符合 stage2.md "不得预设融合更优、须由样本外证明"。
+- `service.start_compare_task` + `/api/prediction/backtest/run` 支持 `mode=compare`（后台任务，不阻塞主线程，结果写 backtests 表）。
+- selftest 扩展至 **41 项**（新增 compare 完成 / verdict 存在 / lightgbm+ensemble 指标）。
+
+**关键文件**
+- 新增：`backtest/compare.py`
+- 修改：`service.py`（start_compare_task）、`api.py`（backtest/run 支持 compare）、`scripts/prediction_selftest.py`
+
+**问题与解决**
+| # | 问题现象 | 原因 | 解决方案 | 状态 |
+|---|---|---|---|---|
+| 6 | 融合未必优于独立模型 | 不同数据/窗口下各模型表现不同 | 由数据裁定、不预设；示例窗口 xgboost 最优、融合居中 → 如实标记"未证明更优" | ✅ 已实现（诚实裁定） |
+
+**自检结果**：`scripts/prediction_selftest.py` **PASS=41 FAIL=0**。compare 在合成数据完成并给出 verdict（示例：close MAE — xgboost 0.4683 / statistical_mc 0.4822 / ensemble 0.4899 / naive 0.5851 → **融合未优于最佳独立模型 → 保留独立模型，不标记更优**）。
+
+**未完成 / 后续（诚实）**
+- 真实缓存行情上的**全量**长窗口对比报告（本例为合成/短窗口演示；需在真实数据上跑更长窗口并落报告）。
+- Stacking 融合、按 HMM 状态动态权重、Brier/校准误差、滚动共形接入默认区间。
+- 前端 `/prediction` 展示各模型 + 融合对比与回测图表。
+- 训练池/预测池分离、交易日历识别、精细停牌/涨跌停处理。

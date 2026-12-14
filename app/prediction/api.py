@@ -121,8 +121,12 @@ async def backtest_run(request: Request):
     if err:
         return JSONResponse(status_code=400, content={"ok": False, "error": err})
     code = codes[0]
-    tid = service.start_backtest_task(code, body.get("days"))
-    return {"ok": True, "task_id": tid, "code": code}
+    mode = str(body.get("mode") or "standard")
+    if mode == "compare":
+        tid = service.start_compare_task(code, body.get("days"))
+    else:
+        tid = service.start_backtest_task(code, body.get("days"))
+    return {"ok": True, "task_id": tid, "code": code, "mode": mode}
 
 
 @router.get("/backtest/results")
