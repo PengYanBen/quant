@@ -17,13 +17,19 @@ MATH_FEATURE_COLUMNS = ["mf_arima_mu", "mf_garch_vol", "mf_egarch_vol",
 _NAN = {c: np.nan for c in MATH_FEATURE_COLUMNS}
 
 
-def _fit_point(logret: np.ndarray) -> dict:
-    """在截至当前的 log 收益序列上拟合各统计模型，返回该点的数学特征（失败项为 NaN）。"""
+def _fit_point(logret: np.ndarray, window: int = 250) -> dict:
+    """在截至当前的 log 收益序列上拟合各统计模型，返回该点的数学特征（失败项为 NaN）。
+
+    P2-03：window 由 build_math_features 显式传入（不再固定 250）；win 取其最近 window 个样本。
+    """
     out = dict(_NAN)
     r = logret[np.isfinite(logret)]
+    window = max(30, int(window))
     if r.size < 120:
         return out
-    win = r[-250:]
+    win = r[-window:]
+    if win.size < 60:
+        return out
     try:
         from statsmodels.tsa.arima.model import ARIMA
         m = ARIMA(win, order=(1, 0, 1)).fit()
@@ -51,8 +57,23 @@ def _fit_point(logret: np.ndarray) -> dict:
         X = np.column_stack([win, np.abs(win)])
         hm = GaussianHMM(n_components=3, covariance_type="diag", n_iter=50, random_state=42)
         hm.fit(X)
-        p = hm.predict_proba(X)[-1]
-        out["mf_hmm_p0"], out["mf_hmm_p1"], out["mf_hmm_p2"] = float(p[0]), float(p[1]), float(p[2])
+        states = hm.predict(X)
+        # P2-03：按「状态条件波动率」对隐状态稳定排序（p0=低波动,p1=中,p2=高），
+        # 避免每次重拟合 state 编号置换导致同名特征语义漂移。
+        vol_by_state = {}
+        for _s in range(3):
+            _mask = states == _s
+            if int(_mask.sum()) < 5:
+                vol_by_state = None
+                break
+            vol_by_state[_s] = float(np.std(win[_mask]))
+        if vol_by_state is not None and len(set(round(v, 12) for v in vol_by_state.values())) == 3:
+            order = sorted(vol_by_state, key=lambda s: vol_by_state[s])   # 低->高波动
+            p = hm.predict_proba(X)[-1]
+            out["mf_hmm_p0"] = float(p[order[0]])
+            out["mf_hmm_p1"] = float(p[order[1]])
+            out["mf_hmm_p2"] = float(p[order[2]])
+        # 无法可靠匹配（样本过少/波动率并列）-> 保持 NaN，不静默错配
     except Exception:
         pass
     return out
@@ -66,11 +87,12 @@ def build_math_features(df: pd.DataFrame, step: int = 20, window: int = 250) -> 
     n = len(d)
     cols = {c: np.full(n, np.nan) for c in MATH_FEATURE_COLUMNS}
     step = max(1, int(step))
+    window = max(30, int(window))
     last = None
     for t in range(n):
         need = (t % step == 0) or (last is None)
         if need and np.isfinite(lr[:t + 1]).sum() >= 120:
-            last = _fit_point(lr[:t + 1])
+            last = _fit_point(lr[:t + 1], window)
         if last is not None:
             for c in MATH_FEATURE_COLUMNS:
                 cols[c][t] = last[c]

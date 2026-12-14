@@ -83,7 +83,7 @@ def _predict_targets(models, xpred, cur_close):
                                cross_tol=getattr(pconfig, "PREDICTION_QUANTILE_CROSS_TOL", 0.05))
 
 
-def _run(df, kind, code=None, use_cache=False):
+def _run(df, kind, code=None, use_cache=False, precomputed=None):
     try:
         if kind == "lightgbm":
             import lightgbm  # noqa: F401
@@ -92,19 +92,29 @@ def _run(df, kind, code=None, use_cache=False):
     except Exception as e:
         return {"available": False, "error": "%s 未安装: %s" % (kind, e)}
     try:
-        fv = persistence.feature_version()
+        # P2-06：rolling_refit —— 复用调用方按训练截止日缓存的模型，避免每个预测日重训
+        if precomputed is not None:
+            _, _, xpred, cur_close = _xy(df)
+            targets, qmeta = _predict_targets(precomputed, xpred, cur_close)
+            return {"available": True, "targets": targets, "source": "rolling_refit",
+                    "quantile_check": qmeta}
         dasof = str(df["date"].iloc[-1]) if "date" in df.columns and len(df) else None
+        _attrs = dict(getattr(df, "attrs", {}) or {})
+        fp, _comp = persistence.build_fingerprint(
+            kind, data_asof=dasof, n_rows=int(len(df)),
+            source=_attrs.get("source"), adjust=_attrs.get("adjust"))
         models = None
         source = "train"
         n_train = None
         if use_cache and code:
-            models = persistence.load_bundle(code, kind, fv, dasof)
+            models = persistence.load_bundle(code, kind, fp, dasof)
             if models is not None:
                 source = "cache"
         if models is None:
             models, cur_close, xpred, n_train = _fit(df, kind)
             if code and persistence.model_cache_enabled():
-                persistence.save_bundle(code, kind, fv, dasof, models)
+                persistence.save_bundle(code, kind, fp, dasof, models,
+                                        fingerprint_components=_comp)
         else:
             _, _, xpred, cur_close = _xy(df)
         targets, qmeta = _predict_targets(models, xpred, cur_close)
@@ -116,12 +126,28 @@ def _run(df, kind, code=None, use_cache=False):
         return {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
 
 
-def run_lightgbm(df, code=None, use_cache=False):
-    return _run(df, "lightgbm", code, use_cache)
+def run_lightgbm(df, code=None, use_cache=False, precomputed=None):
+    return _run(df, "lightgbm", code, use_cache, precomputed)
 
 
-def run_xgboost(df, code=None, use_cache=False):
-    return _run(df, "xgboost", code, use_cache)
+def run_xgboost(df, code=None, use_cache=False, precomputed=None):
+    return _run(df, "xgboost", code, use_cache, precomputed)
+
+
+def fit_models(df, kind):
+    """P2-06：为回测 rolling_refit 训练并返回分位模型集合；缺库/样本不足返回 None。"""
+    try:
+        if kind == "lightgbm":
+            import lightgbm  # noqa: F401
+        else:
+            import xgboost  # noqa: F401
+    except Exception:
+        return None
+    try:
+        models, _cc, _xp, _n = _fit(df, kind)
+        return models
+    except Exception:
+        return None
 
 
 def train_and_persist(df, code):
@@ -137,12 +163,16 @@ def train_and_persist(df, code):
             res[kind] = {"available": False, "error": "%s 未安装" % kind}
             continue
         try:
-            fv = persistence.feature_version()
             dasof = str(df["date"].iloc[-1]) if "date" in df.columns and len(df) else None
+            _attrs = dict(getattr(df, "attrs", {}) or {})
+            fp, _comp = persistence.build_fingerprint(
+                kind, data_asof=dasof, n_rows=int(len(df)),
+                source=_attrs.get("source"), adjust=_attrs.get("adjust"))
             models, cur_close, xpred, n_train = _fit(df, kind)
-            meta = persistence.save_bundle(code, kind, fv, dasof, models)
+            meta = persistence.save_bundle(code, kind, fp, dasof, models,
+                                           fingerprint_components=_comp)
             res[kind] = {"available": True, "trained": True, "saved": bool(meta),
-                         "data_asof": dasof, "feature_version": fv, "n_train": n_train}
+                         "data_asof": dasof, "artifact_fingerprint": fp, "n_train": n_train}
         except Exception as e:
             res[kind] = {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
     return res
