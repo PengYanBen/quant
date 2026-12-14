@@ -12,6 +12,7 @@ from __future__ import annotations
 import numpy as np
 
 from .. import config, repository, data_adapter, trading_rules, security_status
+from ..calibration import conformal
 from ..models.statistical.baseline import predict_statistical
 
 _Q = (0.10, 0.25, 0.50, 0.75, 0.90)
@@ -120,6 +121,33 @@ def run_backtest(code: str, days=None, mc_sims=2000):
         metrics[m] = mm
     for tgt in ("high", "low", "close"):
         metrics["statistical_mc"][tgt].update(_quant_metrics(qr[tgt]))
+
+    # P2-09：共形区间校准（按时间拆分校准/评估窗口），报告名义 vs 校准后覆盖率/区间宽度/校准样本数
+    _cal = {}
+    for tgt in ("high", "low", "close"):
+        recs = qr[tgt]
+        if len(recs) < config.PREDICTION_CALIBRATION_MIN_SAMPLES * 2:
+            _cal[tgt] = {"status": "insufficient", "n": len(recs)}
+            continue
+        ncal = max(config.PREDICTION_CALIBRATION_MIN_SAMPLES, int(len(recs) * 0.4))
+        calib = [(a, qd["p10"], qd["p90"]) for a, qd in recs[:ncal]]
+        evalset = [(a, qd["p10"], qd["p90"]) for a, qd in recs[ncal:]]
+        qhat = conformal.conformal_qhat(calib, alpha=config.PREDICTION_CALIBRATION_ALPHA)
+        if qhat is None:
+            _cal[tgt] = {"status": "no_qhat", "n": len(recs)}
+            continue
+        rep_c = conformal.calibrate_coverage(evalset, qhat)
+        if rep_c:
+            block = {"level": "80", "qhat": round(qhat, 4), "n_calib": ncal,
+                     "n_eval": rep_c["n"],
+                     "nominal_coverage": rep_c["nominal_coverage"],
+                     "calibrated_coverage": rep_c["calibrated_coverage"],
+                     "nominal_width": rep_c["nominal_width"],
+                     "calibrated_width": rep_c["calibrated_width"]}
+            metrics["statistical_mc"][tgt]["calibration"] = block
+            repository.upsert_calibration(code, tgt, "80", float(qhat), int(ncal))
+            _cal[tgt] = block
+    metrics["_calibration"] = _cal
 
     coverage = round(succeeded / planned, 4) if planned else 0.0
     incomplete = succeeded < config.PREDICTION_MIN_BACKTEST_VALID

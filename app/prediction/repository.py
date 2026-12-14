@@ -39,6 +39,9 @@ def init_db():
             interval_type TEXT, created REAL, updated REAL,
             PRIMARY KEY(code, asof))""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_pred_code_asof ON predictions(code, asof)")
+        c.execute("""CREATE TABLE IF NOT EXISTS calibration(
+            code TEXT, target TEXT, level TEXT, qhat REAL, n_calib INTEGER, updated REAL,
+            PRIMARY KEY(code, target, level))""")
     _inited[0] = True
 
 
@@ -229,4 +232,28 @@ def list_actuals(limit: int = 50) -> list:
         out.append({"code": r[0], "asof": r[1], "prediction_id": r[2], "actual_date": r[3],
                     "actual": actual, "pred_close_p50": r[5], "close_abs_err": r[6],
                     "close_in_80": bool(r[7]), "interval_type": r[8], "updated": r[9]})
+    return out
+
+
+
+# ---------------- calibration (P2-09 共形区间校准状态) ----------------
+def upsert_calibration(code, target, level, qhat, n_calib):
+    _ensure()
+    with _lock, _conn() as c:
+        c.execute("""INSERT INTO calibration(code,target,level,qhat,n_calib,updated)
+                     VALUES(?,?,?,?,?,?)
+                     ON CONFLICT(code,target,level) DO UPDATE SET
+                     qhat=excluded.qhat, n_calib=excluded.n_calib, updated=excluded.updated""",
+                  (str(code), str(target), str(level), float(qhat), int(n_calib), time.time()))
+
+
+def get_calibration(code):
+    _ensure()
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT target, level, qhat, n_calib FROM calibration WHERE code=?",
+                         (str(code),)).fetchall()
+    out = {}
+    for target, level, qhat, n in rows:
+        out.setdefault(target, {})[level] = qhat
+        out[target]["n_calib"] = n
     return out

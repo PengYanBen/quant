@@ -4,10 +4,10 @@
 训练样本 = 该股历史特征(t) -> t+1 对数收益标签；预测最后一行(当前日)特征的次日。
 严格无未来泄漏（特征因果、标签仅训练用、训练集排除最后一行）。
 
-P1-05：分位数分别训练可能交叉，统一经 _common.build_price_targets 做单调重排；
-       交叉幅度超过阈值(PREDICTION_QUANTILE_CROSS_TOL)则抛 QuantileCrossError -> 标记不可用。
+P1-05：分位数分别训练可能交叉，统一经 _common.build_price_targets 做单调重排；交叉超阈值抛错。
 P1-03：价格最终由 runner 统一施加涨跌停约束（此处不做，避免重复）。
-缺库/样本不足时 available=False，绝不伪造。
+P2-08：训练/推理分离——当 use_cache 且有版本化产物(特征版本+data_asof+参数匹配)时直接加载推理，
+       避免每次点击重新训练大量 estimator；否则训练并按需持久化。缺库/样本不足 available=False。
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import numpy as np
 from ... import feature_engineering as fe
 from .._common import build_price_targets, QuantileCrossError
 from ... import config as pconfig
+from .. import persistence
 
 _QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
 _TARGET_MAP = {"high": "y_high", "low": "y_low", "close": "y_close"}
@@ -38,66 +39,110 @@ def _xy(df):
     return Xtr, ytr, xpred, cur_close
 
 
-def run_lightgbm(df):
-    try:
+def _make_model(kind, q):
+    if kind == "lightgbm":
         import lightgbm as lgb
-    except Exception as e:
-        return {"available": False, "error": "lightgbm 未安装: %s" % e}
+        return lgb.LGBMRegressor(objective="quantile", alpha=q,
+                                 n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120),
+                                 num_leaves=15, learning_rate=0.05, subsample=0.8,
+                                 colsample_bytree=0.8, min_child_samples=20,
+                                 random_state=42, verbosity=-1)
+    import xgboost as xgb
     try:
-        Xtr, ytr, xpred, cur_close = _xy(df)
-        if len(Xtr) < 120:
-            return {"available": False, "error": "训练样本不足(<120)"}
-        preds = {}
-        for tgt, col in _TARGET_MAP.items():
-            yv = ytr[col].values
-            qmap = {}
-            for q in _QUANTILES:
-                m = lgb.LGBMRegressor(objective="quantile", alpha=q, n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120),
-                                      num_leaves=15, learning_rate=0.05, subsample=0.8,
-                                      colsample_bytree=0.8, min_child_samples=20,
-                                      random_state=42, verbosity=-1)
-                m.fit(Xtr.values, yv)
-                qmap[q] = float(m.predict(xpred.values)[0])
-            preds[tgt] = qmap
-        targets, qmeta = build_price_targets(preds, cur_close,
-                                             cross_tol=getattr(pconfig, "PREDICTION_QUANTILE_CROSS_TOL", 0.05))
-        return {"available": True, "targets": targets, "n_train": int(len(Xtr)), "quantile_check": qmeta}
+        return xgb.XGBRegressor(objective="reg:quantileerror", quantile_alpha=q,
+                                n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120), max_depth=3,
+                                learning_rate=0.05, subsample=0.8, colsample_bytree=0.8,
+                                random_state=42, verbosity=0)
+    except TypeError:
+        return xgb.XGBRegressor(objective="reg:squarederror",
+                                n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120),
+                                max_depth=3, learning_rate=0.05, random_state=42, verbosity=0)
+
+
+def _fit(df, kind):
+    """训练三目标×五分位模型，返回 (models, cur_close, xpred, n_train)。"""
+    Xtr, ytr, xpred, cur_close = _xy(df)
+    if len(Xtr) < 120:
+        raise ValueError("训练样本不足(<120)")
+    models = {}
+    for tgt, col in _TARGET_MAP.items():
+        yv = ytr[col].values
+        models[tgt] = {}
+        for q in _QUANTILES:
+            m = _make_model(kind, q)
+            m.fit(Xtr.values, yv)
+            models[tgt][q] = m
+    return models, cur_close, xpred, int(len(Xtr))
+
+
+def _predict_targets(models, xpred, cur_close):
+    preds = {}
+    for tgt in _TARGET_MAP:
+        preds[tgt] = {q: float(models[tgt][q].predict(xpred.values)[0]) for q in _QUANTILES}
+    return build_price_targets(preds, cur_close,
+                               cross_tol=getattr(pconfig, "PREDICTION_QUANTILE_CROSS_TOL", 0.05))
+
+
+def _run(df, kind, code=None, use_cache=False):
+    try:
+        if kind == "lightgbm":
+            import lightgbm  # noqa: F401
+        else:
+            import xgboost  # noqa: F401
+    except Exception as e:
+        return {"available": False, "error": "%s 未安装: %s" % (kind, e)}
+    try:
+        fv = persistence.feature_version()
+        dasof = str(df["date"].iloc[-1]) if "date" in df.columns and len(df) else None
+        models = None
+        source = "train"
+        n_train = None
+        if use_cache and code:
+            models = persistence.load_bundle(code, kind, fv, dasof)
+            if models is not None:
+                source = "cache"
+        if models is None:
+            models, cur_close, xpred, n_train = _fit(df, kind)
+            if code and persistence.model_cache_enabled():
+                persistence.save_bundle(code, kind, fv, dasof, models)
+        else:
+            _, _, xpred, cur_close = _xy(df)
+        targets, qmeta = _predict_targets(models, xpred, cur_close)
+        return {"available": True, "targets": targets, "n_train": n_train,
+                "quantile_check": qmeta, "source": source}
     except QuantileCrossError as e:
         return {"available": False, "error": str(e), "low_confidence": True}
     except Exception as e:
         return {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
 
 
-def run_xgboost(df):
-    try:
-        import xgboost as xgb
-    except Exception as e:
-        return {"available": False, "error": "xgboost 未安装: %s" % e}
-    try:
-        Xtr, ytr, xpred, cur_close = _xy(df)
-        if len(Xtr) < 120:
-            return {"available": False, "error": "训练样本不足(<120)"}
-        preds = {}
-        for tgt, col in _TARGET_MAP.items():
-            yv = ytr[col].values
-            qmap = {}
-            for q in _QUANTILES:
-                try:
-                    m = xgb.XGBRegressor(objective="reg:quantileerror", quantile_alpha=q,
-                                         n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120), max_depth=3,
-                                         learning_rate=0.05, subsample=0.8, colsample_bytree=0.8,
-                                         random_state=42, verbosity=0)
-                except TypeError:
-                    # 老版本回退
-                    m = xgb.XGBRegressor(objective="reg:squarederror", n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120),
-                                         max_depth=3, learning_rate=0.05, random_state=42, verbosity=0)
-                m.fit(Xtr.values, yv)
-                qmap[q] = float(m.predict(xpred.values)[0])
-            preds[tgt] = qmap
-        targets, qmeta = build_price_targets(preds, cur_close,
-                                             cross_tol=getattr(pconfig, "PREDICTION_QUANTILE_CROSS_TOL", 0.05))
-        return {"available": True, "targets": targets, "n_train": int(len(Xtr)), "quantile_check": qmeta}
-    except QuantileCrossError as e:
-        return {"available": False, "error": str(e), "low_confidence": True}
-    except Exception as e:
-        return {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
+def run_lightgbm(df, code=None, use_cache=False):
+    return _run(df, "lightgbm", code, use_cache)
+
+
+def run_xgboost(df, code=None, use_cache=False):
+    return _run(df, "xgboost", code, use_cache)
+
+
+def train_and_persist(df, code):
+    """训练任务入口（P2-08）：训练 LightGBM/XGBoost 并持久化版本化产物，不预测。"""
+    res = {}
+    for kind in ("lightgbm", "xgboost"):
+        try:
+            if kind == "lightgbm":
+                import lightgbm  # noqa: F401
+            else:
+                import xgboost  # noqa: F401
+        except Exception:
+            res[kind] = {"available": False, "error": "%s 未安装" % kind}
+            continue
+        try:
+            fv = persistence.feature_version()
+            dasof = str(df["date"].iloc[-1]) if "date" in df.columns and len(df) else None
+            models, cur_close, xpred, n_train = _fit(df, kind)
+            meta = persistence.save_bundle(code, kind, fv, dasof, models)
+            res[kind] = {"available": True, "trained": True, "saved": bool(meta),
+                         "data_asof": dasof, "feature_version": fv, "n_train": n_train}
+        except Exception as e:
+            res[kind] = {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
+    return res

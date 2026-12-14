@@ -35,7 +35,7 @@ def _atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
     return tr.rolling(n).mean()
 
 
-def build_features(df: pd.DataFrame) -> pd.DataFrame:
+def build_features(df: pd.DataFrame, include_math=None) -> pd.DataFrame:
     """构造特征矩阵，index 与 df 对齐（升序）。全部因果，无未来泄漏。"""
     d = df.copy().reset_index(drop=True)
     o, h, l, c, v = (d["open"], d["high"], d["low"], d["close"], d["volume"])
@@ -80,6 +80,27 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     f["gap"] = (o - prev_close) / prev_close.replace(0, np.nan)
     f["pct_chg"] = pd.to_numeric(d.get("pct_chg", pd.Series(np.nan, index=d.index)),
                                  errors="coerce")
+    # P2-01：可选注入「因果滚动数学特征」(ARIMA/GARCH/EGARCH/HMM)，默认关闭
+    if include_math is None:
+        try:
+            from . import config as _pcfg
+            include_math = bool(getattr(_pcfg, "PREDICTION_USE_MATH_FEATURES", False))
+        except Exception:
+            include_math = False
+    if include_math:
+        try:
+            from .models import math_features as _mf
+            _step, _win = 20, 250
+            try:
+                from . import config as _pcfg2
+                _step = int(getattr(_pcfg2, "PREDICTION_MATH_STEP", 20))
+                _win = int(getattr(_pcfg2, "PREDICTION_MATH_WINDOW", 250))
+            except Exception:
+                pass
+            _mathdf = _mf.build_math_features(df, step=_step, window=_win)
+            return pd.concat([f[FEATURE_COLUMNS], _mathdf], axis=1)
+        except Exception:
+            pass
     return f[FEATURE_COLUMNS]
 
 
@@ -96,3 +117,22 @@ def build_labels(df: pd.DataFrame) -> pd.DataFrame:
     y["y_low"] = np.log(d["low"].shift(-1) / c)
     y["y_close"] = np.log(d["close"].shift(-1) / c)
     return y
+
+
+
+def feature_columns(include_math=None):
+    """返回当前特征列（开启数学特征时追加 MATH_FEATURE_COLUMNS）。"""
+    cols = list(FEATURE_COLUMNS)
+    if include_math is None:
+        try:
+            from . import config as _pcfg
+            include_math = bool(getattr(_pcfg, "PREDICTION_USE_MATH_FEATURES", False))
+        except Exception:
+            include_math = False
+    if include_math:
+        try:
+            from .models import math_features as _mf
+            cols += list(_mf.MATH_FEATURE_COLUMNS)
+        except Exception:
+            pass
+    return cols

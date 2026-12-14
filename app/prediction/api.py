@@ -238,7 +238,26 @@ def metrics():
 
 @router.post("/models/train")
 async def models_train(request: Request):
-    return JSONResponse(status_code=501, content={
-        "ok": False,
-        "error": "模型训练接口尚未启用：第一版仅提供实时预测；独立训练/模型产物持久化流水线为后续阶段（不伪造结果）。",
-    })
+    """P2-08：提交训练任务，按(特征版本/data_asof/参数)版本化落盘模型产物，供后续预测复用。"""
+    body = await _body(request)
+    codes, err = _validate_codes(body.get("codes"))
+    if err:
+        return JSONResponse(status_code=400, content={"ok": False, "error": err})
+    try:
+        tid = service.start_train_task(codes)
+    except service.QueueFull as e:
+        return JSONResponse(status_code=429, content={"ok": False, "error": str(e), "code": "queue_full"})
+    return {"ok": True, "task_id": tid, "codes": codes,
+            "note": "训练任务已提交：产物按(特征版本/data_asof/参数)版本化落盘，供后续预测复用（P2-08）"}
+
+
+@router.get("/models/artifacts")
+def models_artifacts(code: str = ""):
+    """列出已持久化的模型产物清单（P2-08 可观测）。"""
+    try:
+        from .models import persistence
+        items = persistence.list_models(code or None)
+    except Exception as e:
+        items = []
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e), "artifacts": items}
+    return {"ok": True, "count": len(items), "artifacts": items}

@@ -107,6 +107,18 @@ def predict_one(code: str, history_days=None, mc_sims=None) -> dict:
         "ensemble_targets": ens.get("targets"),
         "ensemble_available": bool(ens.get("available")),
     })
+    # P2-09：若该股已有历史共形校准，附加「校准后区间」；否则保持名义区间并标注
+    try:
+        _cal = repository.get_calibration(code)
+    except Exception:
+        _cal = {}
+    if _cal:
+        from .calibration import conformal as _conf
+        base["calibrated_targets"] = _conf.widen_targets(base.get("targets"), _cal)
+        base["interval_type"] = "conformal_calibrated"
+        base["calibration_applied"] = _cal
+    else:
+        base["interval_type"] = "nominal_p10_p90"
     repository.save_prediction(base)
     return base
 
@@ -131,6 +143,27 @@ def start_prediction_task(codes, history_days=None) -> str:
     codes = [str(c).strip() for c in (codes or []) if str(c).strip()]
     return _enqueue("predict", (",".join(sorted(codes)), history_days or ""),
                     run_prediction, codes, history_days)
+
+
+def train_models(codes):
+    """P2-08：训练并持久化版本化模型产物（不预测）。"""
+    from .models import gbdt
+    out = {}
+    for code in codes:
+        try:
+            df, q = data_adapter.load_history(code)
+            if not q.ok:
+                out[code] = {"ok": False, "error": q.reason}
+                continue
+            out[code] = {"ok": True, "models": gbdt.train_and_persist(df, code)}
+        except Exception as e:  # noqa
+            out[code] = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+    return {"codes": list(codes), "trained": out}
+
+
+def start_train_task(codes) -> str:
+    codes = [str(c).strip() for c in (codes or []) if str(c).strip()]
+    return _enqueue("train", (",".join(sorted(codes)),), train_models, codes)
 
 
 def start_backtest_task(code, days=None, include_ml=False) -> str:

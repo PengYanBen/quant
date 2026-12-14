@@ -15,6 +15,7 @@ from .machine_learning import gbdt
 from .ensemble.ensemble import build_ensemble
 from ._common import finalize_targets
 from .. import trading_rules, security_status
+from .. import config as pconfig
 
 
 def _finalize_model(v: dict, cur_close: float, rule) -> dict:
@@ -35,7 +36,7 @@ def build_rule(code, cur_close, trade_date=None, status=None, name=None):
     return rule, status
 
 
-def predict_equity_bundle(df, code, rule, mc_sims=None):
+def predict_equity_bundle(df, code, rule, mc_sims=None, use_model_cache=False):
     """P1-03 统一后处理核心：statistical_mc / lightgbm / xgboost / ensemble 全部经
     finalize_targets 施加同一涨跌停约束。线上预测、Walk-Forward、Compare 必须复用本函数。
 
@@ -50,8 +51,8 @@ def predict_equity_bundle(df, code, rule, mc_sims=None):
     except Exception as e:  # noqa
         out["statistical_mc"] = {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
 
-    out["lightgbm"] = gbdt.run_lightgbm(df)
-    out["xgboost"] = gbdt.run_xgboost(df)
+    out["lightgbm"] = gbdt.run_lightgbm(df, code=code, use_cache=use_model_cache)
+    out["xgboost"] = gbdt.run_xgboost(df, code=code, use_cache=use_model_cache)
 
     # 先对基础模型统一施加约束，再据以构建融合
     for k in ("statistical_mc", "lightgbm", "xgboost"):
@@ -63,6 +64,11 @@ def predict_equity_bundle(df, code, rule, mc_sims=None):
         _finalize_model(out["ensemble"], cur_close, rule)
     except Exception as e:  # noqa
         out["ensemble"] = {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+    # P2-02：samples 仅用于样本级融合，剔除后再返回，避免大数组落库/序列化膨胀
+    for _m in out.values():
+        if isinstance(_m, dict):
+            _m.pop("samples", None)
     return out, cur_close
 
 
@@ -70,7 +76,8 @@ def run_all_models(df, code, mc_sims=None, trade_date=None, status=None, name=No
     code = str(code).strip()
     cur_close = float(df["close"].iloc[-1])
     rule, status = build_rule(code, cur_close, trade_date=trade_date, status=status, name=name)
-    out, cur_close = predict_equity_bundle(df, code, rule, mc_sims)
+    out, cur_close = predict_equity_bundle(df, code, rule, mc_sims,
+                                           use_model_cache=getattr(pconfig, "PREDICTION_MODEL_CACHE", True))
 
     # 进阶统计模型（不进融合，仅并列展示）
     out["arima"] = advanced.run_arima(df)

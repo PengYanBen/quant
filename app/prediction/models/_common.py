@@ -111,3 +111,27 @@ def blend_targets(model_targets: dict, weights: dict) -> dict:
             d[k] = round(s / total, 3)
         out[tgt] = d
     return _fix_consistency(out)
+
+
+
+def quantiles_to_samples(qmap: dict, n: int = 2000, cur_close=None):
+    """由分位点 {p10..p90} 反推价格样本（单调分段线性逆CDF + 尾部外推）。
+
+    用于把「只给分位点」的模型（LightGBM/XGBoost 分位回归）转成可用于「样本级分布混合」
+    的样本集。样本缺失返回 None。尾部按 (p90-p10)*0.5 外推到 0/1 分位，避免边界截断。
+    """
+    ks = ("p10", "p25", "p50", "p75", "p90")
+    vals = []
+    for k in ks:
+        v = qmap.get(k)
+        if v is None:
+            return None
+        vals.append(float(v))
+    for i in range(1, len(vals)):
+        if vals[i] < vals[i - 1]:
+            vals[i] = vals[i - 1]
+    spread = max(vals[-1] - vals[0], 1e-6)
+    xs = [0.0, 0.10, 0.25, 0.50, 0.75, 0.90, 1.0]
+    ys = [vals[0] - 0.5 * spread] + vals + [vals[-1] + 0.5 * spread]
+    u = np.random.default_rng(12345).random(int(n))
+    return np.interp(u, xs, ys)

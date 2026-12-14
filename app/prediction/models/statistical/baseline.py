@@ -154,6 +154,15 @@ def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
         "current_close": round(current_close, 3),
         "rule_id": rule.rule_id,
     }
+    # P2-02：暴露受约束 Monte Carlo 样本（≤2000 条），供融合做样本级分布混合
+    _samp_cap = 2000
+    _rng = np.random.default_rng(7101)
+    samples = {}
+    for _t in ("high", "low", "close"):
+        _arr = np.asarray(sims[_t], dtype=float)
+        if _arr.size > _samp_cap:
+            _arr = _arr[_rng.integers(0, _arr.size, _samp_cap)]
+        samples[_t] = [round(float(x), 3) for x in _arr]
     return {
         "current_close": round(current_close, 3),
         "targets": targets,
@@ -161,4 +170,5 @@ def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
         "baselines": baselines,
         "consistency": consistency,
         "meta": meta,
+        "samples": samples,
     }

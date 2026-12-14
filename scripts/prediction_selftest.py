@@ -315,6 +315,46 @@ def run():
     check("P1-03 越界分位经 finalize 裁剪到涨跌停带内",
           all(_fake["targets"][t]["p50"] <= _cu * 1.1 + 1e-6 for t in ("high", "low", "close")))
 
+    # ================= P2 回归（第三批 P2-01/02/08/09）=================
+    from app.prediction.calibration import conformal as _conf
+    _q = _conf.conformal_qhat([(100 + (i % 5) * 2, 98, 102) for i in range(40)], alpha=0.2)
+    check("P2-09 conformal_qhat 返回非负数", _q is not None and _q >= 0)
+    _wig = _conf.widen_targets({"close": {"p10": 98, "p90": 102, "interval_80": [98, 102]}},
+                               {"close": {"80": 2.0}})
+    check("P2-09 widen_targets 外扩区间",
+          _wig["close"]["p10"] == 96 and _wig["close"]["p90"] == 104 and _wig["close"]["interval_80"] == [96, 104])
+
+    from app.prediction.models.ensemble.ensemble import build_ensemble as _be
+    _s = {"available": True,
+          "targets": {t: {"p10": 98, "p25": 99, "p50": 100, "p75": 101, "p90": 102} for t in ("high", "low", "close")},
+          "samples": {t: list(np.random.default_rng(1).normal(100, 2, 500)) for t in ("high", "low", "close")}}
+    _ml = {"available": True,
+           "targets": {t: {"p10": 99, "p25": 99.5, "p50": 100.5, "p75": 101, "p90": 102} for t in ("high", "low", "close")}}
+    _ens = _be({"statistical_mc": _s, "lightgbm": _ml})
+    check("P2-02 样本级分布混合", _ens.get("method") == "distribution_mixture_samples")
+
+    from app.prediction.models import persistence as _pers
+    _fv = _pers.feature_version()
+    check("P2-08 feature_version 稳定", _fv == _pers.feature_version() and len(_fv) > 0)
+    _saved = _pers.save_bundle("TEST08", "lightgbm", _fv, "2026-01-01", {"dummy": [1, 2, 3]})
+    _loaded = _pers.load_bundle("TEST08", "lightgbm", _fv, "2026-01-01")
+    check("P2-08 产物 save/load round-trip", _saved is not None and _loaded == {"dummy": [1, 2, 3]})
+    try:
+        import shutil as _sh, os as _os3
+        _sh.rmtree(_os3.path.join(_pers.config.PREDICTION_MODEL_DIR, "TEST08"), ignore_errors=True)
+    except Exception:
+        pass
+
+    from app.prediction import feature_engineering as _fe2
+    check("P2-01 feature_columns 含数学列",
+          len(_fe2.feature_columns(include_math=True)) > len(_fe2.feature_columns()))
+    if _has("statsmodels") and _has("arch") and _has("hmmlearn"):
+        from app.prediction.models import math_features as _mfx
+        _mfdf = _mfx.build_math_features(synth(n=170, seed=4), step=60, window=120)
+        check("P2-01 数学特征末行非全 NaN", bool(_mfdf.iloc[-1].notna().any()))
+    else:
+        skip("P2-01 数学特征计算", "统计依赖缺失")
+
     print("\n==== 结果: PASS=%d FAIL=%d SKIP=%d ====" % (_PASS, _FAIL, _SKIP))
     if _FAILS:
         print("失败项:", ", ".join(_FAILS))

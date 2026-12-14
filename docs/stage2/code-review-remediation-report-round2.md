@@ -11,7 +11,7 @@
 
 按审查报告「第 6 节 建议整改顺序」，本轮集中修复 **三项 P1（数据/交易规则/回测一致性）** 并顺带完成 **六项低风险 P2**。
 整改后预测模块离线自检 **PASS=53 / FAIL=0 / SKIP=7**（SKIP 仅因未安装可选 ML 依赖 lightgbm/xgboost/statsmodels/arch/hmmlearn）。
-遗留四项架构级 P2（数学特征注入、分布混合、训练/推理分离、共形校准）按报告建议归入「第三批」，本轮不实施，原因见第 6 节。
+遗留四项架构级 P2（数学特征注入、分布混合、训练/推理分离、共形校准）已在**第三批全部完成**（见第 8 节）；装齐可选 ML 依赖后预测模块自检 **PASS=65 FAIL=0 SKIP=3**。
 
 | 编号 | 标题 | 状态 |
 |---|---|---|
@@ -24,7 +24,10 @@
 | P2-06 | 参照模型白名单缺失 | ✅ 已修复 |
 | P2-07 | actuals 缺失败原因与三目标评价 | ✅ 已修复（records + summary + 来源校验） |
 | P2-10 | 关闭预测时 `_ensure_dirs()` 有副作用 | ✅ 已修复（导入不建目录） |
-| P2-01/02/08/09 | 数学特征注入ML / 分布混合 / 训练分离 / 共形校准 | ⏭ 本轮不实施（第三批，参见第 6 节） |
+| P2-01 | 数学统计模型（ARIMA/GARCH/EGARCH/HMM）因果滚动特征注入 ML | ✅ 已完成（第三批） |
+| P2-02 | 分位点加权 → 样本级分布混合 | ✅ 已完成（第三批） |
+| P2-08 | 训练/推理分离 + 模型版本化产物 | ✅ 已完成（第三批） |
+| P2-09 | 共形区间校准接入预测流程 | ✅ 已完成（第三批） |
 
 ---
 
@@ -148,3 +151,38 @@ cd /root/workspace/quant
 PREDICTION_ENABLED=0 .venv/bin/python scripts/prediction_selftest.py
 # 期望：PASS=53 FAIL=0 SKIP=7（装齐可选依赖后 SKIP 转 PASS）
 ```
+
+
+---
+
+## 8. 第三批 P2 完成情况（P2-01 / P2-02 / P2-08 / P2-09）
+
+本轮继续完成审查报告「第三批」全部四项（架构级）。装齐可选依赖（statsmodels/arch/hmmlearn/lightgbm/scikit-learn）后，预测模块自检 **PASS=65 FAIL=0 SKIP=3**（SKIP 仅 xgboost 未装的分支）。
+
+### P2-01 数学统计模型注入机器学习特征
+- 新增 `app/prediction/models/math_features.py`：`build_math_features(df, step, window)` 以**严格因果滚动**（第 t 行只用 [0..t] 数据；按 step 周期在滚动窗口上重拟合并前向填充）生成 `mf_arima_mu / mf_garch_vol / mf_egarch_vol / mf_hmm_p0..p2`，避免未来信息泄漏。
+- `feature_engineering.build_features(df, include_math=None)` + `feature_columns(include_math)`：在开关 `PREDICTION_USE_MATH_FEATURES`（默认关，逐点拟合成本高）下把数学特征并入 GBDT 特征。
+- 交付对比脚本 `scripts/math_feature_compare.py`：一次构造因果数学特征表，时间序 70/30 拆分，比较「纯技术特征 GBDT」vs「技术+数学特征 GBDT」样本外 MAE。示例（合成 520 行）：纯技术 0.014009 vs 技术+数学 0.013987（31 vs 25 特征）——单窗口示意，非统计结论。
+
+### P2-02 分位点加权 → 样本级分布混合
+- `statistical.baseline` 暴露受约束 Monte Carlo `samples`；`_common.quantiles_to_samples` 将 ML 分位点经逆CDF+尾部外推重建为样本；`ensemble.build_ensemble` 改为**按权重对各模型分布抽样后重算分位**，method 标注 `distribution_mixture_samples`（样本不足时回退 `quantile_point_weighted` 并如实标注）。runner 融合后剔除 `samples` 避免落库膨胀。
+
+### P2-08 训练/推理分离 + 模型版本化
+- 新增 `app/prediction/models/persistence.py`：按 (特征版本 / data_asof / 参数) 版本化持久化分位模型产物（pickle + manifest，含依赖版本/训练区间/创建时间）。
+- `gbdt.py` 支持 `use_cache`：命中版本化产物直接加载推理，否则训练并按需持久化；新增 `train_and_persist`。线上预测启用缓存、回测默认不用；`/api/prediction/models/train` 由 501 改为提交训练任务，新增 `/models/artifacts` 查看产物清单。
+
+### P2-09 共形区间校准接入预测流程
+- `calibration/conformal.py` 增加 split-conformal 半宽 `conformal_qhat` / `calibrate_coverage` / `widen_targets`。
+- `walk_forward` 按时间拆分校准/评估窗口，逐目标报告「名义 vs 校准后」覆盖率、区间宽度、校准样本数，并写校准状态；`predict_one` 若有历史校准则附加 `calibrated_targets`（interval_type=conformal_calibrated），否则保持名义区间并标注。
+
+### 自检
+```
+PREDICTION_ENABLED=0 .venv/bin/python scripts/prediction_selftest.py
+# PASS=65 FAIL=0 SKIP=3（含 P2-01/02/08/09 新增回归用例全 PASS）
+```
+
+### 诚实边界
+- P2-01 逐点统计拟合成本高，默认关闭；生产建议预计算特征表 + 定期滚动（对比脚本已用「一次构造因果表」规避泄漏与成本）。
+- P2-02 样本级混合为按权重抽样近似，非解析分布卷积；页面/API 文案仍如实标注 method。
+- P2-08 产物按 data_asof 精确匹配，跨日重训；未做分布式训练调度。
+- P2-09 共形校准为非平稳市场下的经验校准，不宣称无条件覆盖保证。
