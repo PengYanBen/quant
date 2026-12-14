@@ -35,24 +35,38 @@
 {% block scripts %}
 <script>
 async function load(){
+  const setText = (id, val) => { const el = document.getElementById(id); if(el) el.textContent = val; };
   try{
     const mo = await api("/api/market/overview");
-    if(mo.error){ document.getElementById("statCards").innerHTML = '<div class="err" style="grid-column:1/-1">'+mo.error+'</div>'; }
-    document.getElementById("s-up").textContent = mo.up ?? "–";
-    document.getElementById("s-down").textContent = mo.down ?? "–";
-    document.getElementById("s-lu").textContent = mo.limit_up ?? "–";
-    document.getElementById("s-ld").textContent = mo.limit_down ?? "–";
-    document.getElementById("s-count").textContent = mo.count ?? "–";
-    if(mo.count){ document.getElementById("s-up-sub").textContent = (mo.up/mo.count*100).toFixed(1)+"%"; document.getElementById("s-down-sub").textContent=(mo.down/mo.count*100).toFixed(1)+"%"; }
+    const sc = document.getElementById("statCards");
+    // 行情快照异常时只提示，绝不替换 #statCards 结构（否则后续 getElementById 取空后 .textContent 报 null 错）
+    if(mo && mo.error){
+      let banner = document.getElementById("statCardsError");
+      if(!banner && sc){ banner = document.createElement("div"); banner.id = "statCardsError";
+        banner.className = "err"; banner.style.gridColumn = "1/-1"; sc.prepend(banner); }
+      if(banner){ banner.textContent = "⚠️ " + mo.error + "（实时行情源暂不可用，稍后自动重试；K线等功能不受影响）"; }
+    }else{
+      const be = document.getElementById("statCardsError"); if(be) be.remove();
+    }
+    setText("s-up", mo.up ?? "–");
+    setText("s-down", mo.down ?? "–");
+    setText("s-lu", mo.limit_up ?? "–");
+    setText("s-ld", mo.limit_down ?? "–");
+    setText("s-count", mo.count ?? "–");
+    if(mo && mo.count){
+      setText("s-up-sub", (mo.up/mo.count*100).toFixed(1)+"%");
+      setText("s-down-sub", (mo.down/mo.count*100).toFixed(1)+"%");
+    }
     const g = document.getElementById("gainers");
-    g.innerHTML = (mo.top_gainers||[]).map(r=>`<tr style="cursor:pointer" onclick="location.href='/kline?code=${r.code}'">
+    if(g) g.innerHTML = (mo.top_gainers||[]).map(r=>`<tr style="cursor:pointer" onclick="location.href='/kline?code=${r.code}'">
       <td>${r.code}</td><td>${esc(r.name)}</td><td class="num">${fmt(r.price)}</td>
       <td class="num ${cls(r.pct_chg)}">${pct(r.pct_chg)}</td><td class="num">${yi(r.amount)}</td></tr>`).join("")
       || '<tr><td colspan="5" class="loading">暂无数据</td></tr>';
   }catch(e){ toast("加载失败: "+e.message); }
   try{
     const u = await api("/api/universe");
-    document.getElementById("universe").innerHTML = (u.rows||[]).map(r=>`<tr style="cursor:pointer" onclick="location.href='/kline?code=${r.code}'">
+    const uni = document.getElementById("universe");
+    if(uni) uni.innerHTML = (u.rows||[]).map(r=>`<tr style="cursor:pointer" onclick="location.href='/kline?code=${r.code}'">
       <td>${r.code}</td><td>${esc(r.name)}</td><td class="num">${fmt(r.price)}</td>
       <td class="num ${cls(r.pct_chg)}">${pct(r.pct_chg)}</td><td class="num">${fmt(r.pe)}</td></tr>`).join("")
       || '<tr><td colspan="5" class="loading">暂无数据</td></tr>';

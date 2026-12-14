@@ -175,6 +175,95 @@ _SPOT_NUM = ["price", "pct_chg", "change", "volume", "amount", "amplitude", "tur
 _SPOT_FS = "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23,m:0 t:81 s:2048"   # SH + SZ + BJ A shares
 
 
+
+# ---------------------------------------------------------------------------
+# Sina market-center spot fallback.
+# push2.eastmoney.com/clist is unreachable in some sandbox/network environments;
+# Sina exposes the same full A-share snapshot paginated (100 rows/page). We fetch
+# pages concurrently and map them onto the _SPOT_FIELDS schema so every caller of
+# spot()/get_spot() keeps working unchanged. Never raises; empty frame on failure.
+# ---------------------------------------------------------------------------
+def _sina_to_num(v):
+    try:
+        if v is None:
+            return None
+        if isinstance(v, (int, float)):
+            return float(v)
+        s = str(v).strip().replace(",", "")
+        if s in ("", "-", "--", "None"):
+            return None
+        return float(s)
+    except Exception:
+        return None
+
+
+def _sina_spot() -> pd.DataFrame:
+    import json as _json
+    import urllib.request as _urlreq
+    from concurrent.futures import ThreadPoolExecutor
+
+    base = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/"
+            "json_v2.php/Market_Center.getHQNodeData")
+    hdr = {"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0"}
+    cols = list(_SPOT_FIELDS.values())
+
+    def fetch_page(p):
+        url = (base + "?page=%d&num=100&sort=changepercent&asc=0"
+               "&node=hs_a&symbol=&_s_r_a=page") % p
+        try:
+            req = _urlreq.Request(url, headers=hdr)
+            with _urlreq.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode("utf-8", "ignore")
+            return _json.loads(raw) or []
+        except Exception:
+            return []
+
+    try:
+        first = fetch_page(1)
+        if not first:
+            return pd.DataFrame(columns=cols)
+        rows = list(first)
+        # ~56 pages cover all A shares (~5581). Cap at 70 pages for safety.
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            for chunk in ex.map(fetch_page, range(2, 71)):
+                if chunk:
+                    rows += chunk
+    except Exception:
+        return pd.DataFrame(columns=cols)
+
+    seen, recs = set(), []
+    for r in rows:
+        code = str(r.get("code") or "").strip()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        recs.append({
+            "code": code, "name": r.get("name"),
+            "price": _sina_to_num(r.get("trade")),
+            "pct_chg": _sina_to_num(r.get("changepercent")),
+            "change": _sina_to_num(r.get("pricechange")),
+            "volume": _sina_to_num(r.get("volume")),
+            "amount": _sina_to_num(r.get("amount")),
+            "amplitude": None,
+            "turnover": _sina_to_num(r.get("turnoverratio")),
+            "pe": _sina_to_num(r.get("per")),
+            "vol_ratio": None,
+            "high": _sina_to_num(r.get("high")),
+            "low": _sina_to_num(r.get("low")),
+            "open": _sina_to_num(r.get("open")),
+            "pre_close": _sina_to_num(r.get("settlement")),
+            "total_mv": _sina_to_num(r.get("mktcap")),
+            "circ_mv": _sina_to_num(r.get("nmc")),
+            "pb": _sina_to_num(r.get("pb")),
+            "main_net_inflow": None, "industry": None, "market": None,
+        })
+    if not recs:
+        return pd.DataFrame(columns=cols)
+    df = pd.DataFrame(recs)
+    df = df[[c for c in cols if c in df.columns]]
+    return df.reset_index(drop=True)
+
+
 def spot() -> pd.DataFrame:
     """Full A-share snapshot in a single request."""
     url = "https://push2.eastmoney.com/api/qt/clist/get"
@@ -190,14 +279,14 @@ def spot() -> pd.DataFrame:
         r.raise_for_status()
         js = r.json()
     except Exception:
-        return pd.DataFrame(columns=list(_SPOT_FIELDS.values()))
+        return _sina_spot()
     data = js.get("data") or {}
     diff = data.get("diff") or []
     if isinstance(diff, dict):                       # sometimes keyed by index
         diff = list(diff.values())
     df = pd.DataFrame(diff)
     if df.empty:
-        return pd.DataFrame(columns=list(_SPOT_FIELDS.values()))
+        return _sina_spot()
     df = df.rename(columns=_SPOT_FIELDS)
     df = df[[c for c in _SPOT_FIELDS.values() if c in df.columns]]
     for col in _SPOT_NUM:
