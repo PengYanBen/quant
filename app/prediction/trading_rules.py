@@ -28,6 +28,8 @@ class TradeRule:
     reference_price: Optional[float] = None
     note: str = ""
     board: str = ""
+    status_uncertain: bool = False
+    status_unknown_fields: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -114,13 +116,24 @@ def get_rule(code, trade_date=None, *, is_st: bool = False, is_ipo: bool = False
         rule_id = "status_delisting_10"
         note = "退市整理期 10%"
 
-    # 状态未知显式标注（不静默套用普通规则）
-    if status and not status.get("is_st_known", True) and not is_st:
-        note = (note + "；" if note else "") + "ST状态未知(名称不可用/历史不可考)"
+    # P1-02：状态未知显式标注（不静默套用普通规则）；检查 ST / IPO / 退市 三类 known 标志
+    status_uncertain = False
+    unknown_fields = []
+    if status:
+        for fld, known_key in (("is_st", "is_st_known"),
+                               ("is_ipo", "is_ipo_known"),
+                               ("is_delisting", "is_delisting_known")):
+            if not status.get(known_key, True):
+                unknown_fields.append(fld)
+        status_uncertain = bool(unknown_fields)
+    if unknown_fields:
+        note = (note + "；" if note else "") + "状态未知: " + ",".join(unknown_fields)
 
     return TradeRule(code=code, trade_date=str(trade_date)[:10] if trade_date else None,
                      applies_limit=applies, limit_up_pct=limit, limit_down_pct=limit,
-                     rule_id=rule_id, reference_price=reference_price, note=note, board=board)
+                     rule_id=rule_id, reference_price=reference_price, note=note, board=board,
+                     status_uncertain=status_uncertain,
+                     status_unknown_fields=",".join(unknown_fields))
 
 
 def price_band(cur_close, rule: Optional[TradeRule]):

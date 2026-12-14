@@ -35,11 +35,21 @@ def finalize_targets(d_by_target: dict, cur_close: float, rule=None) -> dict:
     """对 {tgt:{p10..p90}} 统一施加涨跌停约束(clip) + LOW<=CLOSE<=HIGH 一致性修正。
 
     这是 P1-03 的统一后处理器：统计、ML、融合结果都走这里，避免"统计截断、ML/融合不截断"。
+    P1-03：价格边界优先用 rule.reference_price（存在且有效时），否则回退 cur_close；
+           一致性修正后再裁一次边界，确保修正过程不越界。
     """
+    ref = cur_close
+    if rule is not None:
+        rp = getattr(rule, "reference_price", None)
+        if rp:
+            try:
+                ref = float(rp)
+            except Exception:
+                ref = cur_close
     lo = hi = None
-    if rule is not None and getattr(rule, "applies_limit", False) and cur_close:
-        lo = cur_close * (1.0 - rule.limit_down_pct)
-        hi = cur_close * (1.0 + rule.limit_up_pct)
+    if rule is not None and getattr(rule, "applies_limit", False) and ref:
+        lo = ref * (1.0 - rule.limit_down_pct)
+        hi = ref * (1.0 + rule.limit_up_pct)
     out = {}
     for tgt in ("high", "low", "close"):
         if tgt not in d_by_target:
@@ -56,7 +66,16 @@ def finalize_targets(d_by_target: dict, cur_close: float, rule=None) -> dict:
                 v = min(max(v, lo), hi)
             nd[k] = round(v, 3)
         out[tgt] = nd
-    return _fix_consistency(out)
+    out = _fix_consistency(out)
+    if lo is not None and hi is not None:
+        for tgt in out:
+            for k in QKEYS:
+                v = out[tgt].get(k)
+                if v is not None:
+                    out[tgt][k] = round(min(max(float(v), lo), hi), 3)
+            out[tgt]["interval_80"] = [out[tgt].get("p10"), out[tgt].get("p90")]
+            out[tgt]["interval_50"] = [out[tgt].get("p25"), out[tgt].get("p75")]
+    return out
 
 
 def build_price_targets(preds_logret: dict, cur_close: float, rule=None, cross_tol=None):

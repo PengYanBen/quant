@@ -120,7 +120,7 @@ def _tencent_kline_qfq(code: str, datalen: int = 1550) -> pd.DataFrame:
     r.raise_for_status()
     js = r.json()
     node = (js.get("data") or {}).get(sym) or {}
-    rows = node.get("qfqday") or node.get("day") or []
+    rows = node.get("qfqday") or []   # P1-01：只接受 qfqday(真实前复权)；缺 qfqday 时不用 day 冒充 qfq
     if not rows:
         return pd.DataFrame()
     recs = []
@@ -143,7 +143,9 @@ def _tencent_kline_qfq(code: str, datalen: int = 1550) -> pd.DataFrame:
     df["code"] = str(code); df["name"] = ""
     try:
         df.attrs.update({"source": "tencent", "adjust": "qfq", "is_fallback": True,
-                         "trusted_qfq": True, "fetched_at": time.time()})
+                         "trusted_qfq": True, "qfq_field": "qfqday",
+                         "amount_is_estimated": True, "volume_unit": "lot",
+                         "fetched_at": time.time()})
         df.attrs["data_asof"] = str(df["date"].iloc[-1])
     except Exception:
         pass
@@ -193,7 +195,7 @@ def kline(code: str, period: str = "daily", adjust: str = "qfq", beg: str = "0",
         return df
     # 东财不可达/限流时的日线兜底：优先腾讯「前复权(qfq)」，其次新浪「未复权」(最后兜底)
     if period == "daily":
-        if adjust in ("qfq", ""):
+        if adjust == "qfq":   # P1-01：仅前复权请求才用腾讯 qfq 兜底，其他复权口径保持原语义
             try:
                 td = _tencent_kline_qfq(code)
                 if td is not None and len(td):

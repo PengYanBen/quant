@@ -61,3 +61,12 @@ def get_status_with_name(code: str, trade_date=None) -> dict:
     except Exception:
         nm = None
     return get_status(code, trade_date=trade_date, name=nm)
+
+
+def status_is_uncertain(status: dict) -> bool:
+    """P1-02：任一 (ST/IPO/退市) 状态未知即视为不确定。"""
+    if not status:
+        return True
+    return not (status.get("is_st_known", False)
+                and status.get("is_ipo_known", False)
+                and status.get("is_delisting_known", False))

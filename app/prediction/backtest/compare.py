@@ -64,8 +64,8 @@ def run_compare(code: str, days=30, mc_sims=1000):
     point = {mk: {t: {} for t in _TARGETS} for mk in _MODELS}
     quant = {mk: {t: {} for t in _TARGETS} for mk in _QMODELS}
 
-    # P1-02：状态快照取一次（历史回测不查网络；状态未知如实标注，规则按历史制度版本给出）
-    sec_status = security_status.get_status(code)
+    # P1-02：逐预测日读取状态（历史无权威逐日源->未知，如实标注，不充当"确定"）
+    status_uncertain_days = 0
 
     for t in range(start, n - 1):
         sub = d.iloc[:t + 1]
@@ -75,7 +75,10 @@ def run_compare(code: str, days=30, mc_sims=1000):
                "low": float(d["low"].iloc[t + 1]),
                "close": float(d["close"].iloc[t + 1])}
         # P1-02/P1-03：按预测日取当时制度规则，再走统一后处理（统计+ML+融合同一约束）
-        rule = trading_rules.get_rule(code, trade_date=dstr, reference_price=cur_t, status=sec_status)
+        _status = security_status.get_status(code, trade_date=dstr)
+        rule = trading_rules.get_rule(code, trade_date=dstr, reference_price=cur_t, status=_status)
+        if getattr(rule, "status_uncertain", False):
+            status_uncertain_days += 1
         try:
             bundle, _ = predict_equity_bundle(sub, code, rule, mc_sims=mc_sims)
         except Exception:
@@ -177,6 +180,9 @@ def run_compare(code: str, days=30, mc_sims=1000):
         "common_dates": common_counts, "reference_model": ref, "mc_sims": mc_sims,
         "per_target_status": per_target_status, "rule_id_last": rule.rule_id if 'rule' in dir() else None,
         "status_rule": "对 high/low/close 分别判定，整体取 min（P2-05）",
+        "rule_status_uncertain_days": int(status_uncertain_days),
+        "rule_status_incomplete": bool(status_uncertain_days > 0),
+        "rule_status_note": "历史ST/IPO/退市状态无权威逐日源，规则为板块近似(qfq)口径，含未知状态日 %d；结果仅供参考，非完整交易规则校验" % status_uncertain_days,
     }
     metrics["_verdict"] = verdict
     repository.save_backtest(bid, code, overall,

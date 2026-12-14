@@ -298,7 +298,7 @@ def run():
         finally:
             services_mod.get_kline = orig
     _base = synth(n=300, seed=22)
-    _reject2("P1-01 fallback(is_fallback=True) 拒绝", attach(_base, source="eastmoney", adjust="qfq", is_fallback=True))
+    _reject2("P1-01 非白名单回退源(sina)拒绝", attach(_base, source="sina", adjust="qfq", is_fallback=True))
     _reject2("P1-01 未知来源(source=unknown) 拒绝", attach(_base, source="unknown", adjust="unknown"))
 
     # P1-02：get_rule 按交易日选择历史制度版本 + 状态标志
@@ -360,6 +360,56 @@ def run():
     try:
         _dt, _qt = data_adapter.load_history("600000", check_fresh=False)
         check("P1-01 可信前复权回退源(tencent qfq) 放行", bool(_qt.ok), _qt.reason or "")
+    finally:
+        services_mod.get_kline = orig
+
+    # ================= P1 回归（第三轮 P1-01/02/03）=================
+    import app.em_client as _emc
+
+    class _Resp:
+        def __init__(self, js): self._js = js
+        def raise_for_status(self): pass
+        def json(self): return self._js
+    _orig_get = _emc._session.get
+    try:
+        _emc._session.get = lambda *a, **k: _Resp({"data": {"sh600000": {"qfqday": [["2026-12-01", "10.0", "10.2", "10.3", "9.9", "1000"]]}}})
+        _d = _emc._tencent_kline_qfq("600000")
+        check("P1-01(round3) tencent qfqday 解析为 qfq",
+              len(_d) == 1 and _d.attrs.get("adjust") == "qfq" and _d.attrs.get("source") == "tencent")
+        _emc._session.get = lambda *a, **k: _Resp({"data": {"sh600000": {"day": [["2026-12-01", "10.0", "10.2", "10.3", "9.9", "1000"]]}}})
+        _d2 = _emc._tencent_kline_qfq("600000")
+        check("P1-01(round3) 仅 day 无 qfqday 不冒充qfq(空)", len(_d2) == 0)
+    finally:
+        _emc._session.get = _orig_get
+
+    from app.prediction.models import runner as _rn
+    from app.prediction import trading_rules as _tr3
+    _cu = 10.0
+    _rule = _tr3.get_rule("600519", reference_price=_cu)
+    _bad = {"available": True, "targets": {"close": {"p10": float("nan"), "p25": 1, "p50": 2, "p75": 3, "p90": 4},
+                                          "high": {"p10": 1, "p25": 2, "p50": 3, "p75": 4, "p90": 5},
+                                          "low": {"p10": 1, "p25": 1, "p50": 1, "p75": 2, "p90": 2}}}
+    _rb = _rn._finalize_model(dict(_bad), _cu, _rule)
+    check("P1-03(round3) finalizer异常 fail-closed", _rb.get("available") is False and "targets" not in _rb)
+    _good = {"available": True, "targets": {"close": {"p10": 9.5, "p25": 9.8, "p50": 10.0, "p75": 10.2, "p90": 10.4},
+                                           "high": {"p10": 9.6, "p25": 9.9, "p50": 10.1, "p75": 10.3, "p90": 10.5},
+                                           "low": {"p10": 9.4, "p25": 9.7, "p50": 9.9, "p75": 10.1, "p90": 10.3}}}
+    _rg = _rn._finalize_model(dict(_good), _cu, _rule)
+    check("P1-03(round3) 合法targets保持可用", _rg.get("available") is True and "targets" in _rg)
+
+    from app.prediction import security_status as _ss3
+    _ru = _tr3.get_rule("600519", trade_date="2024-06-03", status=_ss3.get_status("600519"))
+    check("P1-02(round3) 历史状态未知->规则不确定", getattr(_ru, "status_uncertain", False) is True)
+    check("P1-02(round3) 显式状态(无status)->不确定=False",
+          getattr(_tr3.get_rule("600519", is_st=True), "status_uncertain", False) is False)
+
+    services_mod.get_kline = lambda *a, **k: attach(synth(n=320, seed=5))
+    try:
+        from app.prediction.backtest.walk_forward import run_backtest as _rbt
+        _bt = _rbt("000001", days=8, mc_sims=300)
+        _mt = _bt["metrics"].get("_meta", {})
+        check("P1-02(round3) 回测_meta含rule_status",
+              ("rule_status_uncertain_days" in _mt) and (_mt.get("rule_status_incomplete") is True))
     finally:
         services_mod.get_kline = orig
 

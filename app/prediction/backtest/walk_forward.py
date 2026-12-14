@@ -77,8 +77,7 @@ def run_backtest(code: str, days=None, mc_sims=2000):
     planned = n - 1 - start
     succeeded = 0
     skipped = []
-    # P1-02：状态快照取一次（历史回测不查网络），每个预测日按历史制度版本取规则
-    sec_status = security_status.get_status(code)
+    status_uncertain_days = 0
 
     for t in range(start, n - 1):
         sub = d.iloc[:t + 1]
@@ -87,7 +86,11 @@ def run_backtest(code: str, days=None, mc_sims=2000):
                "low": float(d["low"].iloc[t + 1]),
                "close": float(d["close"].iloc[t + 1])}
         _dstr = str(d["date"].iloc[t + 1])
-        _rule = trading_rules.get_rule(code, trade_date=_dstr, reference_price=cur, status=sec_status)
+        # P1-02：按每个预测日 trade_date 读取状态（历史无权威逐日源->未知，如实标注，不充当"确定"）
+        _status = security_status.get_status(code, trade_date=_dstr)
+        _rule = trading_rules.get_rule(code, trade_date=_dstr, reference_price=cur, status=_status)
+        if getattr(_rule, "status_uncertain", False):
+            status_uncertain_days += 1
         try:
             r = predict_statistical(sub, code, mc_sims=mc_sims, rule=_rule)
         except Exception as e:  # noqa  (P1-06：不再静默 continue，记录失败)
@@ -156,6 +159,9 @@ def run_backtest(code: str, days=None, mc_sims=2000):
         "coverage": coverage, "mc_sims": mc_sims,
         "skipped_count": len(skipped), "skipped": skipped[:50],
         "incomplete": bool(incomplete),
+        "rule_status_uncertain_days": int(status_uncertain_days),
+        "rule_status_incomplete": bool(status_uncertain_days > 0),
+        "rule_status_note": "历史ST/IPO/退市状态无权威逐日源，规则为板块近似(qfq)口径，含未知状态日 %d/%d；结果仅供参考，非完整交易规则校验" % (status_uncertain_days, succeeded),
     }
     status = "incomplete" if incomplete else "done"
     repository.save_backtest(bid, code, status, {"days": days, "mc_sims": mc_sims}, metrics)

@@ -18,12 +18,40 @@ from .. import trading_rules, security_status
 from .. import config as pconfig
 
 
+def _validate_finalized(targets: dict):
+    """P1-03 硬校验：可用模型的全部分位必须有限、单调(LOW<=CLOSE<=HIGH)，否则视为不可信。"""
+    import math as _math
+    for tgt in ("high", "low", "close"):
+        d = targets.get(tgt) or {}
+        prev = None
+        for k in ("p10", "p25", "p50", "p75", "p90"):
+            v = d.get(k)
+            if v is None or not _math.isfinite(float(v)):
+                raise ValueError("分位 %s.%s 缺失/非有限值" % (tgt, k))
+            if prev is not None and float(v) < float(prev) - 1e-9:
+                raise ValueError("分位 %s 非单调(%s)" % (tgt, k))
+            prev = v
+    for k in ("p10", "p25", "p50", "p75", "p90"):
+        lo = (targets.get("low") or {}).get(k)
+        cl = (targets.get("close") or {}).get(k)
+        hi = (targets.get("high") or {}).get(k)
+        if lo is not None and cl is not None and hi is not None:
+            if not (float(lo) - 1e-6 <= float(cl) <= float(hi) + 1e-6):
+                raise ValueError("一致性失败 %s: low<=close<=high" % k)
+
+
 def _finalize_model(v: dict, cur_close: float, rule) -> dict:
-    if isinstance(v, dict) and v.get("available") and v.get("targets"):
-        try:
-            v["targets"] = finalize_targets(v["targets"], cur_close, rule)
-        except Exception as e:  # noqa
-            v["targets_finalize_error"] = "%s: %s" % (type(e).__name__, e)
+    """P1-03：后处理/校验失败必须 fail-closed —— 禁用该模型、移除 targets，禁止其进入融合/输出。"""
+    if not (isinstance(v, dict) and v.get("available") and v.get("targets")):
+        return v
+    try:
+        v["targets"] = finalize_targets(v["targets"], cur_close, rule)
+        _validate_finalized(v["targets"])
+    except Exception as e:  # noqa
+        v["available"] = False
+        v["error"] = "finalize_failed: %s: %s" % (type(e).__name__, e)
+        v["targets_finalize_error"] = v["error"]
+        v.pop("targets", None)
     return v
 
 
