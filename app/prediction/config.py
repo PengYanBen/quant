@@ -77,9 +77,16 @@ PREDICTION_QUANTILE_CROSS_TOL = _f("PREDICTION_QUANTILE_CROSS_TOL", 0.05)
 
 # ---- 融合优劣裁定的「预指定」独立参照（P1-08：避免在测试集上挑最佳造成选择偏差）----
 PREDICTION_REFERENCE_MODEL = _s("PREDICTION_REFERENCE_MODEL", "statistical_mc")
+# P2-06：参照模型必须为「独立基准」，不能是 ensemble 等组合模型（否则融合与自身对比失真）。
+_ALLOWED_REFERENCE_MODELS = ("statistical_mc", "atr_baseline", "naive")
+PREDICTION_REFERENCE_MODEL_FALLBACK = False
+if PREDICTION_REFERENCE_MODEL not in _ALLOWED_REFERENCE_MODELS:
+    PREDICTION_REFERENCE_MODEL_FALLBACK = True
+    PREDICTION_REFERENCE_MODEL = "statistical_mc"
 
 # ---- 后台任务并发上限（P2-04：受限执行池，避免无上限线程）----
 PREDICTION_TASK_MAX_WORKERS = _i("PREDICTION_TASK_MAX_WORKERS", 4)
+PREDICTION_TASK_MAX_QUEUE = _i("PREDICTION_TASK_MAX_QUEUE", 16)   # P2-03：排队任务上限
 
 
 def _ensure_dirs():
@@ -90,7 +97,8 @@ def _ensure_dirs():
         pass
 
 
-_ensure_dirs()
+# P2-10：不再在模块导入时创建目录（避免 PREDICTION_ENABLED=0 时的启动副作用）。
+# 目录在 repository.init_db()（仅预测启用并挂载 API 时调用）按需创建。
 
 
 def summary() -> dict:
@@ -106,5 +114,7 @@ def summary() -> dict:
         "require_qfq": PREDICTION_REQUIRE_QFQ,
         "max_stale_days": PREDICTION_MAX_STALE_DAYS,
         "reference_model": PREDICTION_REFERENCE_MODEL,
+        "reference_model_fallback": PREDICTION_REFERENCE_MODEL_FALLBACK,
         "task_max_workers": PREDICTION_TASK_MAX_WORKERS,
+        "task_max_queue": PREDICTION_TASK_MAX_QUEUE,
     }

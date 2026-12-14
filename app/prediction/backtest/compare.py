@@ -1,27 +1,27 @@
-"""多模型样本外 walk-forward 对比（P1-06 / P1-08）。
+"""多模型样本外 walk-forward 对比（P1-03 / P1-06 / P1-08 / P2-05）。
 
-在同一窗口让 statistical_mc / atr_baseline / naive / lightgbm / xgboost / ensemble
-head-to-head，用统一指标（MAE、Pinball）比较。
+让 statistical_mc / atr_baseline / naive / lightgbm / xgboost / ensemble head-to-head，统一指标比较。
 
-P1-06：记录各模型逐日成功/失败与覆盖率；主对比使用「各模型共同成功日期集合」，避免不同
-       模型有效样本不同导致的不公平比较。
-P1-08：融合优劣的判定改为与「预指定独立基准(PREDICTION_REFERENCE_MODEL，默认 statistical_mc)」
-       对比（不在测试集上挑最佳独立模型 → 规避选择偏差）；best_model/best_independent 仅作描述性
-       排名并在结论中标注选择偏差，不作统计证据。
+P1-03：不再直接调用 gbdt/ensemble 绕过约束；每个历史预测日统经 runner.predict_equity_bundle：
+       statistical、LightGBM、XGBoost、ensemble 全部走 finalize_targets 施加同一涨跌停约束，
+       使 Compare 反映线上 runner 的真实输出质量，各模型在相同交易制度下公平比较。
+P1-02：每个预测日按 trade_date 取历史制度版本规则（security_status 快照取一次，历史不查网络）。
+P1-06：记录各模型逐日成功/失败与覆盖率；主对比用「共同成功日期集合」。
+P1-08：融合优劣以「预指定独立基准(PREDICTION_REFERENCE_MODEL)」为对照，规避在测试集挑最佳。
+P2-05：incomplete 判定对 high/low/close 三目标分别判定，整体取 min（任一目标样本不足即 incomplete）。
 """
 from __future__ import annotations
 
 import numpy as np
 
-from .. import config, data_adapter, repository
-from ..models.statistical.baseline import predict_statistical
-from ..models.machine_learning import gbdt
-from ..models.ensemble.ensemble import build_ensemble
+from .. import config, data_adapter, repository, trading_rules, security_status
+from ..models.runner import predict_equity_bundle
 
 _Q = (0.10, 0.25, 0.50, 0.75, 0.90)
 _QK = ("p10", "p25", "p50", "p75", "p90")
 _MODELS = ["statistical_mc", "atr_baseline", "naive", "lightgbm", "xgboost", "ensemble"]
 _QMODELS = ("statistical_mc", "lightgbm", "xgboost", "ensemble")
+_TARGETS = ("high", "low", "close")
 
 
 def _mae(pairs):
@@ -61,43 +61,41 @@ def run_compare(code: str, days=30, mc_sims=1000):
         return {"id": bid, "code": code, "status": "error", "metrics": m}
 
     planned = n - 1 - start
-    # 每个模型/目标: {日期: (pred, actual)}；分位模型另存 {日期: (actual, qdict)}
-    point = {mk: {t: {} for t in ("high", "low", "close")} for mk in _MODELS}
-    quant = {mk: {t: {} for t in ("high", "low", "close")} for mk in _QMODELS}
+    point = {mk: {t: {} for t in _TARGETS} for mk in _MODELS}
+    quant = {mk: {t: {} for t in _TARGETS} for mk in _QMODELS}
+
+    # P1-02：状态快照取一次（历史回测不查网络；状态未知如实标注，规则按历史制度版本给出）
+    sec_status = security_status.get_status(code)
 
     for t in range(start, n - 1):
         sub = d.iloc[:t + 1]
         dstr = str(d["date"].iloc[t + 1])
+        cur_t = float(d["close"].iloc[t])
         act = {"high": float(d["high"].iloc[t + 1]),
                "low": float(d["low"].iloc[t + 1]),
                "close": float(d["close"].iloc[t + 1])}
-        r = None
+        # P1-02/P1-03：按预测日取当时制度规则，再走统一后处理（统计+ML+融合同一约束）
+        rule = trading_rules.get_rule(code, trade_date=dstr, reference_price=cur_t, status=sec_status)
         try:
-            r = predict_statistical(sub, code, mc_sims=mc_sims)
+            bundle, _ = predict_equity_bundle(sub, code, rule, mc_sims=mc_sims)
         except Exception:
-            r = None
+            bundle = {}
+
+        r = bundle.get("statistical_mc") if (bundle.get("statistical_mc") or {}).get("available") else None
         if r is not None:
-            for tgt in ("high", "low", "close"):
+            for tgt in _TARGETS:
                 point["statistical_mc"][tgt][dstr] = (r["targets"][tgt]["p50"], act[tgt])
                 quant["statistical_mc"][tgt][dstr] = (act[tgt], r["targets"][tgt])
             ab = r["baselines"]["atr_baseline"]
             nv = r["baselines"]["naive"]
-            for tgt in ("high", "low", "close"):
+            for tgt in _TARGETS:
                 point["atr_baseline"][tgt][dstr] = (ab[tgt], act[tgt])
                 point["naive"][tgt][dstr] = (nv[tgt], act[tgt])
 
-        try:
-            lg = gbdt.run_lightgbm(sub)
-            xgb = gbdt.run_xgboost(sub)
-        except Exception:
-            lg, xgb = {"available": False}, {"available": False}
-        ens = build_ensemble({
-            "statistical_mc": ({"available": True, "targets": r["targets"]} if r else {"available": False}),
-            "lightgbm": lg, "xgboost": xgb,
-        })
-        for mk, res in (("lightgbm", lg), ("xgboost", xgb), ("ensemble", ens)):
-            if isinstance(res, dict) and res.get("available") and res.get("targets"):
-                for tgt in ("high", "low", "close"):
+        for mk in ("lightgbm", "xgboost", "ensemble"):
+            res = bundle.get(mk) or {"available": False}
+            if res.get("available") and res.get("targets"):
+                for tgt in _TARGETS:
                     point[mk][tgt][dstr] = (res["targets"][tgt]["p50"], act[tgt])
                     if mk in _QMODELS:
                         quant[mk][tgt][dstr] = (act[tgt], res["targets"][tgt])
@@ -115,7 +113,7 @@ def run_compare(code: str, days=30, mc_sims=1000):
     metrics = {}
     for mk in _MODELS:
         mm = {}
-        for tgt in ("high", "low", "close"):
+        for tgt in _TARGETS:
             pairs = list(point[mk][tgt].values())
             mae = _mae(pairs)
             acts = [a for _, a in pairs]
@@ -130,7 +128,7 @@ def run_compare(code: str, days=30, mc_sims=1000):
     # 主对比：共同日期集合上的 MAE
     ref = config.PREDICTION_REFERENCE_MODEL
     verdict = {}
-    for tgt in ("high", "low", "close"):
+    for tgt in _TARGETS:
         cd = common_dates(tgt)
         if len(cd) == 0:
             verdict[tgt] = {"metric": "mae", "n_common": 0,
@@ -163,20 +161,24 @@ def run_compare(code: str, days=30, mc_sims=1000):
             else:
                 v["conclusion"] = ("相对预指定独立基准 %s(MAE %.4f)，融合未更优(%.4f) → "
                                    "保留独立模型，不标记融合更优。" %
-                                   (ref, scores[ref], scores["ensemble"]))
+                                   (ref, scores[ref], len(cd), scores["ensemble"]))
         else:
             v["fusion_better"] = None
             v["conclusion"] = "融合或预指定基准在共同日期上数据不足，未做更优判定"
         verdict[tgt] = v
 
-    common_counts = {tgt: len(common_dates(tgt)) for tgt in ("high", "low", "close")}
+    common_counts = {tgt: len(common_dates(tgt)) for tgt in _TARGETS}
+    # P2-05：逐目标判定，整体取 min（任一目标样本不足即整体 incomplete）
+    per_target_status = {tgt: ("done" if common_counts.get(tgt, 0) >= config.PREDICTION_MIN_BACKTEST_VALID
+                               else "incomplete") for tgt in _TARGETS}
+    overall = "done" if all(s == "done" for s in per_target_status.values()) else "incomplete"
     metrics["_window"] = {
         "planned_days": int(planned), "models": _MODELS, "active_models": active,
         "common_dates": common_counts, "reference_model": ref, "mc_sims": mc_sims,
+        "per_target_status": per_target_status, "rule_id_last": rule.rule_id if 'rule' in dir() else None,
+        "status_rule": "对 high/low/close 分别判定，整体取 min（P2-05）",
     }
     metrics["_verdict"] = verdict
-    max_common = max(common_counts.values()) if common_counts else 0
-    status = "incomplete" if max_common < config.PREDICTION_MIN_BACKTEST_VALID else "done"
-    repository.save_backtest(bid, code, status,
+    repository.save_backtest(bid, code, overall,
                              {"days": days, "mc_sims": mc_sims, "mode": "compare"}, metrics)
-    return {"id": bid, "code": code, "status": status, "metrics": metrics}
+    return {"id": bid, "code": code, "status": overall, "metrics": metrics}

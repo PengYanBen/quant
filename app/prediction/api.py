@@ -91,7 +91,10 @@ async def run(request: Request):
             return JSONResponse(status_code=400, content={
                 "ok": False, "error": "history_days 超出范围 [%d, %d]"
                 % (config.PREDICTION_MIN_HISTORY, config.PREDICTION_MAX_HISTORY_DAYS)})
-    tid = service.start_prediction_task(codes, history_days)
+    try:
+        tid = service.start_prediction_task(codes, history_days)
+    except service.QueueFull as e:
+        return JSONResponse(status_code=429, content={"ok": False, "error": str(e), "code": "queue_full"})
     return {"ok": True, "task_id": tid, "codes": codes}
 
 
@@ -123,28 +126,57 @@ def result(pid: str):
 
 @router.get("/actuals")
 def actuals(limit: int = 20):
-    """次日真实值回填（持久化）：用缓存行情取 asof 之后一交易日真实 OHLC，计算误差与
-    是否落入「名义 P10–P90 区间」，upsert 到 actuals 表（按 code,asof 幂等）并返回。"""
+    """次日真实值回填（P2-07）：逐条记录 status/skip_reason/actual 来源与复权，
+    对 high/low/close 三目标分别计算 MAE 与名义 P10–P90 覆盖率；兑现行情须可信（P1-01）。
+    持久化仍写 close 子集到 actuals 表（按 code,asof 幂等），并返回逐条 records + summary。"""
     from .. import services
     import pandas as pd
     limit = _clamp_limit(limit)
     preds = repository.list_predictions_full(limit)
+    records = []
+    persisted = 0
     for p in preds:
         code = p.get("code"); asof = p.get("asof"); tgt = p.get("targets") or {}
+        rec = {"code": code, "asof": asof, "status": "ok", "skip_reason": None,
+               "actual_date": None, "actual": None, "actual_data_source": None,
+               "actual_adjust": None, "actual_data_asof": None, "targets_eval": {}}
         if not code or not asof or not tgt:
-            continue
+            rec.update(status="skipped", skip_reason="缺少 code/asof/targets")
+            records.append(rec); continue
         try:
             df = services.get_kline(code, days=60)
             if df is None or len(df) == 0:
-                continue
+                rec.update(status="skipped", skip_reason="无行情缓存"); records.append(rec); continue
+            meta = dict(getattr(df, "attrs", {}) or {})
+            src = str(meta.get("source") or "unknown"); adj = str(meta.get("adjust") or "unknown")
+            fb = bool(meta.get("is_fallback", False))
+            rec["actual_data_source"] = src; rec["actual_adjust"] = adj
+            rec["actual_data_asof"] = meta.get("data_asof")
             dates = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d").tolist()
             if asof not in dates:
-                continue
+                rec.update(status="skipped", skip_reason="asof 不在行情日期内"); records.append(rec); continue
             i = dates.index(asof)
             if i + 1 >= len(df):
-                continue
+                rec.update(status="skipped", skip_reason="次日行情未出现"); records.append(rec); continue
+            # P1-01(5)：兑现行情也必须可信（东财前复权、非回退），否则拒绝写入
+            if config.PREDICTION_REQUIRE_QFQ and (src != "eastmoney" or adj != "qfq" or fb):
+                rec.update(status="skipped",
+                           skip_reason="实际行情来源不可信(%s/%s/fallback=%s)" % (src, adj, fb))
+                records.append(rec); continue
             nxt = df.iloc[i + 1]
             actual = {"high": float(nxt["high"]), "low": float(nxt["low"]), "close": float(nxt["close"])}
+            rec["actual"] = actual; rec["actual_date"] = dates[i + 1]
+            teval = {}
+            for t in ("high", "low", "close"):
+                td = tgt.get(t) or {}
+                p50 = td.get("p50")
+                if p50 is None:
+                    continue
+                iv = td.get("interval_80") or [None, None]
+                teval[t] = {"pred_p50": p50, "actual": actual[t],
+                            "abs_err": round(abs(p50 - actual[t]), 3),
+                            "in_80": bool(iv[0] is not None and iv[0] <= actual[t] <= iv[1])}
+            rec["targets_eval"] = teval
             cc = tgt.get("close") or {}
             pred_close = cc.get("p50")
             lo80 = cc.get("interval_80") or [None, None]
@@ -152,12 +184,21 @@ def actuals(limit: int = 20):
             in80 = bool(lo80[0] is not None and lo80[0] <= actual["close"] <= lo80[1])
             repository.upsert_actual(code, asof, p.get("id"), dates[i + 1], actual,
                                       pred_close, close_err, in80, interval_type="nominal_p10_p90")
-        except Exception:
-            continue
+            persisted += 1
+        except Exception as e:
+            rec.update(status="skipped", skip_reason="异常: %s" % type(e).__name__)
+        records.append(rec)
     rows = repository.list_actuals(limit)
-    return {"ok": True, "count": len(rows), "actuals": rows,
+    summary = {}
+    for t in ("high", "low", "close"):
+        errs = [r["targets_eval"][t]["abs_err"] for r in records if r.get("targets_eval", {}).get(t)]
+        hits = [1 if r["targets_eval"][t]["in_80"] else 0 for r in records if r.get("targets_eval", {}).get(t)]
+        summary[t] = {"n": len(errs), "mae": round(sum(errs) / len(errs), 3) if errs else None,
+                      "coverage80": round(sum(hits) / len(hits), 4) if hits else None}
+    return {"ok": True, "count": len(rows), "persisted": persisted,
+            "records": records, "summary": summary, "actuals": rows,
             "interval_type": "nominal_p10_p90",
-            "note": "区间为名义 P10–P90（尚未经共形校准为实证 80% 覆盖）；命中率为历史经验统计，非无条件保证"}
+            "note": "区间为名义 P10–P90（尚未经共形校准）；兑现行情须为东财前复权非回退源，否则跳过并记录原因"}
 
 
 @router.post("/backtest/run")
@@ -175,10 +216,13 @@ async def backtest_run(request: Request):
             return JSONResponse(status_code=400, content={"ok": False, "error": "days 必须为整数"})
         days = max(5, min(config.PREDICTION_MAX_BACKTEST_DAYS, days))
     mode = str(body.get("mode") or "standard")
-    if mode == "compare":
-        tid = service.start_compare_task(code, days)
-    else:
-        tid = service.start_backtest_task(code, days)
+    try:
+        if mode == "compare":
+            tid = service.start_compare_task(code, days)
+        else:
+            tid = service.start_backtest_task(code, days)
+    except service.QueueFull as e:
+        return JSONResponse(status_code=429, content={"ok": False, "error": str(e), "code": "queue_full"})
     return {"ok": True, "task_id": tid, "code": code, "mode": mode}
 
 

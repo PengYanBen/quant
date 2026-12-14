@@ -46,9 +46,13 @@ def _bg_refresh_spot():
 
 
 def _kline_meta(code, period, adjust, df):
-    meta = {"source": getattr(df, "attrs", {}).get("source"),
-            "adjust": adjust,
-            "is_fallback": getattr(df, "attrs", {}).get("is_fallback", False),
+    # P1-01：保存数据「真实」来源/复权方式，严禁用调用方请求参数覆盖实际行情属性
+    # （否则新浪未复权回退数据会被错误持久化为 adjust=qfq，误导下游数据门禁）。
+    _attrs = getattr(df, "attrs", {}) or {}
+    meta = {"source": _attrs.get("source"),
+            "adjust": _attrs.get("adjust"),          # 真实复权方式（新浪回退=none）
+            "is_fallback": bool(_attrs.get("is_fallback", False)),
+            "requested_adjust": adjust,              # 调用方请求值，仅审计用
             "fetched_at": time.time()}
     try:
         meta["data_asof"] = str(df["date"].iloc[-1]) if len(df) else None
@@ -117,7 +121,6 @@ def get_kline(code, days=DEFAULT_KLINE_DAYS, period="daily", adjust="qfq", force
                     threading.Thread(target=_bg_refresh_kline, args=(code, period, adjust, table), daemon=True).start()
         out = df.tail(days).reset_index(drop=True)
         meta = dict(cache.get_meta(table) or {})
-        meta.setdefault("adjust", adjust)
         meta["cache_age_seconds"] = cache.age(table)
         meta["from_cache"] = True
         out.attrs.update(meta)

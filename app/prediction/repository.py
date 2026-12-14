@@ -18,6 +18,11 @@ def _conn():
 
 
 def init_db():
+    import os as _os
+    try:
+        _os.makedirs(_os.path.dirname(config.PREDICTION_DB_PATH) or ".", exist_ok=True)
+    except Exception:
+        pass
     with _lock, _conn() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS predictions(
             id TEXT PRIMARY KEY, code TEXT, asof TEXT, model TEXT, created REAL, payload TEXT)""")

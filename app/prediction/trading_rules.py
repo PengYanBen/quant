@@ -1,13 +1,15 @@
-"""交易规则服务（P1-03）：按证券代码 + 交易日 + 证券状态返回当日有效涨跌幅规则。
+"""交易规则服务（P1-02 / P1-03）：按证券代码 + 交易日 + 证券状态返回当日有效涨跌幅规则。
 
-v1 为「代码板块 + 可选状态标志」实现：
-  - 生产环境应由独立的 security_status 服务提供当日真实的 ST / 上市初期 / 退市整理 / 除权
-    等状态，通过关键字参数（is_st / is_ipo / is_delisting / reference_price）传入；
-  - 规则按 rule_id 版本化，所有模型统一经 models/_common.finalize_targets 施加同一约束，
-    避免「统计模型截断、ML/融合不截断」的不一致；
-  - 无法确认状态时按板块基准规则处理并在 note 中标注（不臆造特殊状态）。
+v2 变化（P1-02）：
+  - get_rule() 现在真正使用 trade_date 选择「历史制度版本」的涨跌幅上限
+    （例如创业板 2020-08-24 前 10% / 之后 20%；北交所 2021-11-15 开市 30%），
+    回测每个预测日会得到当时适用的规则，而不是当前静态板块规则。
+  - 接受 security_status 快照（board / is_st / is_ipo / is_delisting / reference_price），
+    状态未知时在 note 中明确标注，避免静默按普通主板套用。
+  - 所有模型统一经 models/_common.finalize_targets 施加同一约束（见 runner.predict_equity_bundle）。
 
-已知限制（诚实）：静态前缀 + 状态标志不是权威的交易所逐日规则；真实 ST 判定需外部状态源。
+已知限制（诚实）：ST/IPO/退市整理/除权参考价无权威逐日数据源，历史交易日状态多为未知，
+按板块 + 历史制度版本给出，并在 note 标注；真实逐日状态需外部 security_status 数据源接入。
 """
 from __future__ import annotations
 
@@ -25,13 +27,22 @@ class TradeRule:
     rule_id: str
     reference_price: Optional[float] = None
     note: str = ""
+    board: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
+# 历史制度版本切换点（YYYY-MM-DD）
+_CHINEXT_20PCT_SINCE = "2020-08-24"   # 创业板注册制：20% 涨跌幅
+_BSE_SINCE = "2021-11-15"            # 北交所开市：30% 涨跌幅
+
+
 def board_limit(code: str):
-    """返回 (涨跌幅上限, rule_id)。仅按板块，不含 ST/IPO 等状态。"""
+    """返回 (涨跌幅上限, rule_id)。仅按板块（当前制度版本），不含 ST/IPO 等状态。
+
+    保留给旧调用方；get_rule 会按 trade_date 选择历史版本。
+    """
     c = str(code).strip()
     if c.startswith(("300", "301")):
         return 0.20, "board_chinext_20"      # 创业板
@@ -42,18 +53,54 @@ def board_limit(code: str):
     return 0.10, "board_main_10"             # 主板
 
 
+def _board_of(code: str) -> str:
+    c = str(code).strip()
+    if c.startswith(("300", "301")):
+        return "chinext"
+    if c.startswith(("688", "689")):
+        return "star"
+    if c.startswith(("8", "4", "920")):
+        return "bse"
+    return "main"
+
+
+def _era_limit(board: str, trade_date):
+    """按交易日选择历史制度版本的涨跌幅上限，返回 (limit, rule_id)。"""
+    ds = str(trade_date)[:10] if trade_date else None
+    if board == "chinext":
+        if ds and ds < _CHINEXT_20PCT_SINCE:
+            return 0.10, "board_chinext_10_pre_20200824"
+        return 0.20, "board_chinext_20"
+    if board == "star":
+        return 0.20, "board_star_20"
+    if board == "bse":
+        if ds and ds < _BSE_SINCE:
+            return 0.10, "board_bse_10_pre_20211115"
+        return 0.30, "board_bse_30"
+    return 0.10, "board_main_10"
+
+
 def get_rule(code, trade_date=None, *, is_st: bool = False, is_ipo: bool = False,
-             is_delisting: bool = False, reference_price=None) -> TradeRule:
-    """返回该证券在该交易日的涨跌幅规则（v1：板块 + 状态标志）。"""
+             is_delisting: bool = False, reference_price=None, status: dict | None = None) -> TradeRule:
+    """返回该证券在该交易日的涨跌幅规则（板块 + 历史制度版本 + 状态标志）。"""
     code = str(code).strip()
-    limit, rule_id = board_limit(code)
+    board = _board_of(code)
+    if status:
+        board = status.get("board") or board
+        is_st = bool(status.get("is_st", is_st))
+        is_ipo = bool(status.get("is_ipo", is_ipo))
+        is_delisting = bool(status.get("is_delisting", is_delisting))
+        if reference_price is None:
+            reference_price = status.get("reference_price")
+
+    limit, rule_id = _era_limit(board, trade_date)
     applies = True
     note = ""
 
     if is_st:
-        if rule_id in ("board_chinext_20", "board_star_20"):
+        if board in ("chinext", "star"):
             note = "风险警示 ST（创业板/科创板 20%）"
-            rule_id = "status_st_growth_20"
+            rule_id = rule_id + "_st20"
         else:
             limit = 0.05
             rule_id = "status_st_main_05"
@@ -67,14 +114,21 @@ def get_rule(code, trade_date=None, *, is_st: bool = False, is_ipo: bool = False
         rule_id = "status_delisting_10"
         note = "退市整理期 10%"
 
-    return TradeRule(code=code, trade_date=str(trade_date) if trade_date else None,
+    # 状态未知显式标注（不静默套用普通规则）
+    if status and not status.get("is_st_known", True) and not is_st:
+        note = (note + "；" if note else "") + "ST状态未知(名称不可用/历史不可考)"
+
+    return TradeRule(code=code, trade_date=str(trade_date)[:10] if trade_date else None,
                      applies_limit=applies, limit_up_pct=limit, limit_down_pct=limit,
-                     rule_id=rule_id, reference_price=reference_price, note=note)
+                     rule_id=rule_id, reference_price=reference_price, note=note, board=board)
 
 
 def price_band(cur_close, rule: Optional[TradeRule]):
     """返回 (下轨, 上轨)；无涨跌幅限制或无法确定时返回 (None, None)。"""
-    if cur_close is None or rule is None or not rule.applies_limit:
+    ref = cur_close
+    if rule is not None and getattr(rule, "reference_price", None):
+        ref = rule.reference_price
+    if ref is None or rule is None or not rule.applies_limit:
         return None, None
-    return (cur_close * (1.0 - rule.limit_down_pct),
-            cur_close * (1.0 + rule.limit_up_pct))
+    return (ref * (1.0 - rule.limit_down_pct),
+            ref * (1.0 + rule.limit_up_pct))

@@ -283,6 +283,38 @@ def run():
     else:
         skip("optional compare", "部分可选依赖缺失")
 
+    # ================= P1 回归（本轮整改新增）=================
+    # P1-01：_kline_meta 必须保存数据「真实」复权方式，不得用请求参数覆盖
+    _d = synth(n=10, seed=1); _d.attrs.update({"source": "sina", "adjust": "none", "is_fallback": True})
+    _meta = services_mod._kline_meta("600000", "daily", "qfq", _d)
+    check("P1-01 _kline_meta 保留真实复权(none,非请求qfq)",
+          _meta.get("adjust") == "none" and _meta.get("source") == "sina")
+
+    def _reject2(label, df_bad, cf=False):
+        services_mod.get_kline = lambda *a, **k: df_bad
+        try:
+            _dd, _qq = data_adapter.load_history("600000", check_fresh=cf)
+            check(label, (not _qq.ok), "未被拒绝: %s" % (_qq.reason or ""))
+        finally:
+            services_mod.get_kline = orig
+    _base = synth(n=300, seed=22)
+    _reject2("P1-01 fallback(is_fallback=True) 拒绝", attach(_base, source="eastmoney", adjust="qfq", is_fallback=True))
+    _reject2("P1-01 未知来源(source=unknown) 拒绝", attach(_base, source="unknown", adjust="unknown"))
+
+    # P1-02：get_rule 按交易日选择历史制度版本 + 状态标志
+    check("P1-02 创业板 2019-06=10%", tr.get_rule("300750", trade_date="2019-06-03").limit_up_pct == 0.10)
+    check("P1-02 创业板 2021-06=20%", tr.get_rule("300750", trade_date="2021-06-01").limit_up_pct == 0.20)
+    check("P1-02 创业板ST=20%", tr.get_rule("300750", is_st=True).limit_up_pct == 0.20)
+
+    # P1-03：任意外来模型分位越界 -> finalize 统一裁剪（ML/融合与统计走同一路径）
+    from app.prediction.models import runner as _runner
+    _dd2 = synth(n=400, seed=8); _cu = float(_dd2["close"].iloc[-1])
+    _rule = tr.get_rule("600519", reference_price=_cu)
+    _fake = {"available": True, "targets": {t: {k: _cu * 2.0 for k in ("p10", "p25", "p50", "p75", "p90")} for t in ("high", "low", "close")}}
+    _runner._finalize_model(_fake, _cu, _rule)
+    check("P1-03 越界分位经 finalize 裁剪到涨跌停带内",
+          all(_fake["targets"][t]["p50"] <= _cu * 1.1 + 1e-6 for t in ("high", "low", "close")))
+
     print("\n==== 结果: PASS=%d FAIL=%d SKIP=%d ====" % (_PASS, _FAIL, _SKIP))
     if _FAILS:
         print("失败项:", ", ".join(_FAILS))

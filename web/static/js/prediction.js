@@ -34,6 +34,8 @@
       const r = await fetch(`${API}/task/${tid}`).then(x => x.json());
       if (r.status === "done") return r.result;
       if (r.status === "error") throw new Error(r.error || "任务失败");
+      if (r.status === "interrupted" || r.status === "cancelled" || r.status === "rejected")
+        throw new Error("任务已终止(" + r.status + ")，请重新提交");
       if (statusEl) statusEl.textContent = "运行中…(" + r.status + ")";
       await new Promise(res => setTimeout(res, 1200));
     }

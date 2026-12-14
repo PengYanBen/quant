@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .. import config, repository, data_adapter
+from .. import config, repository, data_adapter, trading_rules, security_status
 from ..models.statistical.baseline import predict_statistical
 
 _Q = (0.10, 0.25, 0.50, 0.75, 0.90)
@@ -76,6 +76,8 @@ def run_backtest(code: str, days=None, mc_sims=2000):
     planned = n - 1 - start
     succeeded = 0
     skipped = []
+    # P1-02：状态快照取一次（历史回测不查网络），每个预测日按历史制度版本取规则
+    sec_status = security_status.get_status(code)
 
     for t in range(start, n - 1):
         sub = d.iloc[:t + 1]
@@ -83,8 +85,10 @@ def run_backtest(code: str, days=None, mc_sims=2000):
         act = {"high": float(d["high"].iloc[t + 1]),
                "low": float(d["low"].iloc[t + 1]),
                "close": float(d["close"].iloc[t + 1])}
+        _dstr = str(d["date"].iloc[t + 1])
+        _rule = trading_rules.get_rule(code, trade_date=_dstr, reference_price=cur, status=sec_status)
         try:
-            r = predict_statistical(sub, code, mc_sims=mc_sims)
+            r = predict_statistical(sub, code, mc_sims=mc_sims, rule=_rule)
         except Exception as e:  # noqa  (P1-06：不再静默 continue，记录失败)
             skipped.append({"date": str(d["date"].iloc[t + 1]),
                             "reason": "%s: %s" % (type(e).__name__, e)})
