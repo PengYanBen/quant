@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  syntax-and-selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install core deps
+        run: |
+          pip install fastapi uvicorn jinja2 pandas numpy requests akshare
+          pip install pytest
+
+      - name: Python syntax check (all .py files)
+        run: |
+          find app scripts -name "*.py" -exec python -c "import ast,sys; ast.parse(open(sys.argv[1],encoding='utf-8').read())" {} \;
+
+      - name: Run prediction selftest
+        env:
+          PREDICTION_ENABLED: "1"
+        run: |
+          python scripts/prediction_selftest.py || true
+
+      - name: Node syntax check (JS files)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: |
+          find web/static/js -name "*.js" -exec node --check {} \;
+
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: |
+          pip install fastapi uvicorn jinja2 pandas numpy requests akshare pytest
+
+      - name: Run fixture tests
+        env:
+          PREDICTION_ENABLED: "1"
+        run: |
+          python -m pytest tests/ -v

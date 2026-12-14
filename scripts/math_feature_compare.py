@@ -4,10 +4,13 @@
 做法：一次构造因果数学特征表(严格滚动、无未来泄漏)，时间序 70/30 拆分训练/测试，
       分别用 LightGBM 预测 T+1 收盘对数收益，比较测试集 MAE。
 
+P2-07：默认要求真实前复权数据（eastmoney/tencent qfq），不回退 synthetic。
+       --allow-synthetic 显式允许合成数据（仅用于离线快速验证流程）。
+
 用法:
-  python scripts/math_feature_compare.py                 # 默认合成数据(离线、快)
-  python scripts/math_feature_compare.py --code 600519    # 有网络时用真实前复权历史
-  python scripts/math_feature_compare.py --rows 520 --step 50
+  python scripts/math_feature_compare.py --code 600519           # 真实前复权（默认）
+  python scripts/math_feature_compare.py --code 600519 --rows 520 --step 50
+  python scripts/math_feature_compare.py --allow-synthetic       # 合成数据（需显式声明）
 """
 import argparse
 import json
@@ -37,28 +40,48 @@ def synth(n=520, seed=11):
 
 
 def build_df(args):
+    """P2-07：默认要求真实前复权数据；--allow-synthetic 才回退合成。"""
     if args.code:
         try:
             from app import services
             df = services.get_kline(args.code, days=args.rows)
-            if df is not None and len(df) > 260 and bool((getattr(df, "attrs", {}) or {}).get("source") == "eastmoney"):
-                return df.reset_index(drop=True), True
-        except Exception:
-            pass
-    return synth(args.rows), False
+            if df is not None and len(df) > 260:
+                meta = dict(getattr(df, "attrs", {}) or {})
+                src = str(meta.get("source") or "")
+                adj = str(meta.get("adjust") or "")
+                # P2-07：接受 eastmoney/tencent qfq 作为可信真实数据源
+                if src in ("eastmoney", "tencent") and adj == "qfq":
+                    return df.reset_index(drop=True), True, None
+                return None, False, ("真实数据源不可信(source=%s, adjust=%s)；"
+                                     "需 eastmoney/tencent qfq" % (src, adj))
+        except Exception as e:
+            return None, False, "获取真实数据失败: %s: %s" % (type(e).__name__, e)
+    if not args.allow_synthetic:
+        return None, False, ("未提供 --code 且未 --allow-synthetic；"
+                             "默认要求真实前复权数据，不回退合成")
+    return synth(args.rows), False, None
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--code", default="")
-    ap.add_argument("--rows", type=int, default=520)
-    ap.add_argument("--step", type=int, default=50)
+    ap = argparse.ArgumentParser(
+        description="比较纯技术特征 vs 技术+数学特征的 GBDT 样本外表现")
+    ap.add_argument("--code", default="",
+                    help="股票代码（6位数字）；提供时使用真实前复权数据")
+    ap.add_argument("--rows", type=int, default=520,
+                    help="数据行数（默认 520）")
+    ap.add_argument("--step", type=int, default=50,
+                    help="数学特征滚动步长（默认 50）")
+    ap.add_argument("--allow-synthetic", action="store_true",
+                    help="允许使用合成数据（默认拒绝，需真实前复权数据）")
     args = ap.parse_args()
 
     from app.prediction import feature_engineering as fe
     from app.prediction.models import math_features as mf
 
-    df, is_real = build_df(args)
+    df, is_real, err = build_df(args)
+    if df is None:
+        print(json.dumps({"error": err or "数据不可用"}, ensure_ascii=False))
+        return
     df = df.reset_index(drop=True)
 
     feats_pure = fe.build_features(df, include_math=False)

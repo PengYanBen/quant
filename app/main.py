@@ -1,4 +1,5 @@
 """FastAPI web application: pages + REST API."""
+import os
 from pathlib import Path
 from fastapi import FastAPI, Request, Query
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -14,6 +15,16 @@ from .jsonutil import SafeJSONResponse
 BASE = Path(__file__).resolve().parent.parent
 WEB = BASE / "web"
 
+# P1-04：CORS 白名单可配置，默认仅允许本机；CORS_ORIGINS=* 时允许全部（开发用）
+_cors_env = os.getenv("CORS_ORIGINS", "").strip()
+if _cors_env == "*":
+    _cors_origins = ["*"]
+elif _cors_env:
+    _cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()]
+else:
+    _cors_origins = ["http://127.0.0.1:8080", "http://localhost:8080",
+                     "http://127.0.0.1:8081", "http://localhost:8081"]
+
 @asynccontextmanager
 async def lifespan(_app):
     logging_setup.setup_logging()
@@ -23,7 +34,8 @@ async def lifespan(_app):
 
 app = FastAPI(title="InStock · A股智能分析系统", version="1.0", lifespan=lifespan,
               default_response_class=SafeJSONResponse)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=_cors_origins,
+                    allow_methods=["*"], allow_headers=["*"])
 app.add_middleware(logging_setup.TraceMiddleware)
 app.mount("/static", StaticFiles(directory=str(WEB / "static")), name="static")
 templates = Jinja2Templates(directory=str(WEB / "templates"))

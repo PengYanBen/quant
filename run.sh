@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # InStock · A股智能分析系统 — 启动脚本
+# P1-04：默认监听 127.0.0.1（不暴露到外网）；HOST 环境变量可覆盖（如 HOST=0.0.0.0）
 set -e
 cd "$(dirname "$0")"
 
 PORT="${1:-8080}"
+HOST="${HOST:-127.0.0.1}"
 
 # 端口占用检查（占用则自动换端口）
 if command -v ss >/dev/null 2>&1; then
@@ -15,5 +17,5 @@ if command -v ss >/dev/null 2>&1; then
   fi
 fi
 
-echo "启动 InStock 于 http://0.0.0.0:${PORT}"
-exec python3 -m uvicorn app.main:app --host 0.0.0.0 --port "${PORT}" --workers 1
+echo "启动 InStock 于 http://${HOST}:${PORT}"
+exec python3 -m uvicorn app.main:app --host "${HOST}" --port "${PORT}" --workers 1
