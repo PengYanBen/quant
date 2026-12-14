@@ -167,19 +167,37 @@
       }).then(x => x.json());
       if (!r.ok) throw new Error(r.error || "提交失败");
       const result = await pollTask(r.task_id, $("cmpStatus"));
-      $("cmpStatus").textContent = "完成";
-      renderCompare(result.metrics || {});
+      const _q = (result && result.result_quality) ||
+        (result && result.metrics && result.metrics._window && result.metrics._window.result_quality) || "complete";
+      $("cmpStatus").textContent = _q === "complete" ? "完成" : ("完成（结果 " + _q + "）");
+      renderCompare(result.metrics || {}, _q);
     } catch (e) {
       $("cmpStatus").textContent = "失败：" + e.message;
       $("cmpResults").innerHTML = '<div class="err">' + esc(e.message) + "</div>";
     }
   };
 
-  function renderCompare(metrics) {
+  function renderCompare(metrics, resultQuality) {
     if (metrics.error) { $("cmpResults").innerHTML = '<div class="err">' + esc(metrics.error) + "</div>"; return; }
     const v = metrics._verdict || {};
     const w = metrics._window || {};
-    let h = '<div class="table-wrap"><table><thead><tr><th>目标</th><th>参照独立基准</th><th>共同有效日</th><th>融合 vs 参照</th><th>各模型 MAE(共同日)</th><th>描述性最佳</th></tr></thead><tbody>';
+    const quality = resultQuality || w.result_quality || "complete";
+    let banner = "";
+    if (quality !== "complete" || w.rule_status_incomplete) {
+      const unkDays = num(w.rule_status_uncertain_days);
+      const planned = num(w.planned_days);
+      const flds = (w.rule_status_unknown_fields && w.rule_status_unknown_fields.length)
+        ? w.rule_status_unknown_fields.join("、") : "ST/IPO/退市整理";
+      const note = esc(w.rule_status_note || "");
+      const color = quality === "incomplete" ? "#ef4444" : "#fbbf24";
+      banner = '<div style="border:1px solid ' + color + ';background:#2a2412;color:' + color +
+        ';padding:8px 12px;border-radius:8px;margin-bottom:8px">' +
+        '<b>⚠ 结果质量：' + esc(quality) + '（规则近似回测）</b> — 未知状态 ' + unkDays + '/' + planned +
+        ' 日；未知字段：' + esc(flds) + '。' +
+        '<div class="tiny" style="margin-top:4px;color:#d1d5db">' + note +
+        '。该结果仅按板块规则近似，不可作为完整交易制度验证。</div></div>';
+    }
+    let h = banner + '<div class="table-wrap"><table><thead><tr><th>目标</th><th>参照独立基准</th><th>共同有效日</th><th>融合 vs 参照</th><th>各模型 MAE(共同日)</th><th>描述性最佳</th></tr></thead><tbody>';
     ["high", "low", "close"].forEach(t => {
       const vv = v[t]; if (!vv) return;
       const ref = vv.reference_independent || w.reference_model || "-";

@@ -61,6 +61,7 @@ def run_backtest(code: str, days=None, mc_sims=2000):
     succeeded = 0
     skipped = []
     status_uncertain_days = 0
+    unknown_fields_seen = set()
 
     for t in range(start, n - 1):
         sub = d.iloc[:t + 1]
@@ -71,17 +72,32 @@ def run_backtest(code: str, days=None, mc_sims=2000):
         _rule = trading_rules.get_rule(code, trade_date=_dstr, reference_price=cur, status=_status)
         if getattr(_rule, "status_uncertain", False):
             status_uncertain_days += 1
+            _uf = (getattr(_rule, "status_unknown_fields", "") or "").split(",")
+            unknown_fields_seen.update(x for x in _uf if x)
         try:
             r = predict_statistical(sub, code, mc_sims=mc_sims, rule=_rule)
             if r.get("error"):
                 skipped.append((_dstr, r["error"]))
                 continue
+            _tg = r.get("targets") or {}
+            _p50 = {t: (_tg.get(t) or {}).get("p50") for t in ("high", "low", "close")}
+            _up = (r.get("probabilities") or {}).get("up", 0.5)
+            _base = r.get("baselines") or {}
+            # statistical_mc：来自受约束模拟分布分位与方向概率
+            if all(_p50[t] is not None for t in ("high", "low", "close")):
+                pt["statistical_mc"]["high"].append((_p50["high"], act["high"]))
+                pt["statistical_mc"]["low"].append((_p50["low"], act["low"]))
+                pt["statistical_mc"]["close"].append((_p50["close"], act["close"]))
+                pt["statistical_mc"]["dir"].append((_up, act["close"] >= cur))
+            # atr_baseline / naive：来自 baselines 点预测（无方向概率）
+            for _m in ("atr_baseline", "naive"):
+                _bm = _base.get(_m) or {}
+                if all(_bm.get(t) is not None for t in ("high", "low", "close")):
+                    pt[_m]["high"].append((float(_bm["high"]), act["high"]))
+                    pt[_m]["low"].append((float(_bm["low"]), act["low"]))
+                    pt[_m]["close"].append((float(_bm["close"]), act["close"]))
+                    pt[_m]["dir"].append((0.5, act["close"] >= cur))
             succeeded += 1
-            for m in pt:
-                pt[m]["high"].append((r["models"][m]["high"]["p50"], act["high"]))
-                pt[m]["low"].append((r["models"][m]["low"]["p50"], act["low"]))
-                pt[m]["close"].append((r["models"][m]["close"]["p50"], act["close"]))
-                pt[m]["dir"].append((r["models"][m]["close"]["dir_up_prob"], act["close"] >= cur))
             for tgt in qr:
                 qr[tgt].append((act[tgt], r["targets"][tgt]))
         except Exception as e:
@@ -101,6 +117,10 @@ def run_backtest(code: str, days=None, mc_sims=2000):
     for tgt in qr:
         q_res[tgt] = _quant_metrics(qr[tgt])
     metrics["statistical_mc_interval"] = q_res
+    # 把各目标的区间指标(pinball/coverage/width)并入 statistical_mc[target]，便于按目标统一读取
+    for _t in q_res:
+        if _t in metrics.get("statistical_mc", {}):
+            metrics["statistical_mc"][_t].update(q_res[_t])
 
     # Compatibility parameters mapped to top-level dict to pass legacy tests
     if "statistical_mc" in metrics:
@@ -126,8 +146,13 @@ def run_backtest(code: str, days=None, mc_sims=2000):
         "status_rule": "succeeded/planned_days (P1-06)",
         "rule_status_uncertain_days": int(status_uncertain_days),
         "rule_status_incomplete": bool(status_uncertain_days > 0),
-        "rule_status_note": "Approximated rule applied",
+        "rule_status_unknown_fields": sorted(unknown_fields_seen),
+        "rule_status_note": (("规则近似：%d/%d 日证券状态(ST/IPO/退市)未知，按板块规则近似，"
+                              "不可作为完整交易制度验证" % (status_uncertain_days, planned))
+                             if status_uncertain_days > 0 else "全部交易日证券状态已知"),
         "result_quality": result_quality,
     }
+    metrics["_meta"]["execution_status"] = overall
     repository.save_backtest(bid, code, overall, {"days": days, "mc_sims": mc_sims}, metrics)
-    return {"id": bid, "code": code, "status": overall, "metrics": metrics}
+    return {"id": bid, "code": code, "status": overall,
+            "execution_status": overall, "result_quality": result_quality, "metrics": metrics}

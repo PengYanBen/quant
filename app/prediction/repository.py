@@ -41,7 +41,19 @@ def init_db():
         c.execute("CREATE INDEX IF NOT EXISTS idx_pred_code_asof ON predictions(code, asof)")
         c.execute("""CREATE TABLE IF NOT EXISTS calibration(
             code TEXT, target TEXT, level TEXT, qhat REAL, n_calib INTEGER, updated REAL,
+            calibration_asof TEXT, window_start TEXT, window_end TEXT,
+            data_source TEXT, adjust TEXT, model_version TEXT, feature_version TEXT,
             PRIMARY KEY(code, target, level))""")
+        # P2-02：对旧库做增量迁移（补齐校准可追溯元数据列，避免 SELECT * 列缺失）
+        _cal_cols = ("calibration_asof", "window_start", "window_end",
+                     "data_source", "adjust", "model_version", "feature_version")
+        try:
+            _existing = {r[1] for r in c.execute("PRAGMA table_info(calibration)").fetchall()}
+            for _col in _cal_cols:
+                if _col not in _existing:
+                    c.execute("ALTER TABLE calibration ADD COLUMN %s TEXT" % _col)
+        except Exception:
+            pass
     _inited[0] = True
 
 
@@ -237,23 +249,82 @@ def list_actuals(limit: int = 50) -> list:
 
 
 # ---------------- calibration (P2-09 共形区间校准状态) ----------------
-def upsert_calibration(code, target, level, qhat, n_calib):
+def upsert_calibration(code, target, level, qhat, n_calib,
+                       calibration_asof=None, window_start=None, window_end=None,
+                       data_source=None, adjust=None, model_version=None, feature_version=None):
+    """P2-02：写入/更新某 (code,target,level) 的共形校准 qhat，并记录可追溯元数据。"""
     _ensure()
+    now = time.time()
     with _lock, _conn() as c:
-        c.execute("""INSERT INTO calibration(code,target,level,qhat,n_calib,updated)
-                     VALUES(?,?,?,?,?,?)
+        c.execute("""INSERT INTO calibration(code,target,level,qhat,n_calib,updated,
+                     calibration_asof,window_start,window_end,data_source,adjust,model_version,feature_version)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(code,target,level) DO UPDATE SET
-                     qhat=excluded.qhat, n_calib=excluded.n_calib, updated=excluded.updated""",
-                  (str(code), str(target), str(level), float(qhat), int(n_calib), time.time()))
+                     qhat=excluded.qhat, n_calib=excluded.n_calib, updated=excluded.updated,
+                     calibration_asof=excluded.calibration_asof, window_start=excluded.window_start,
+                     window_end=excluded.window_end, data_source=excluded.data_source,
+                     adjust=excluded.adjust, model_version=excluded.model_version,
+                     feature_version=excluded.feature_version""",
+                  (str(code), str(target), str(level), float(qhat), int(n_calib), now,
+                   calibration_asof, window_start, window_end, data_source, adjust,
+                   model_version, feature_version))
 
 
-def get_calibration(code):
-    _ensure()
-    with _lock, _conn() as c:
-        rows = c.execute("SELECT target, level, qhat, n_calib FROM calibration WHERE code=?",
-                         (str(code),)).fetchall()
+def _rows_to_qhat(rows):
+    """rows: [(target, level, qhat, n_calib)] -> {target:{level:qhat, 'n_calib':n}}。"""
     out = {}
     for target, level, qhat, n in rows:
         out.setdefault(target, {})[level] = qhat
         out[target]["n_calib"] = n
     return out
+
+
+def get_calibration(code):
+    """向后兼容：仅返回 qhat 映射 {target:{level:qhat,'n_calib':n}}。"""
+    _ensure()
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT target, level, qhat, n_calib FROM calibration WHERE code=?",
+                         (str(code),)).fetchall()
+    return _rows_to_qhat(rows)
+
+
+def get_calibration_state(code, *, model_version=None, feature_version=None,
+                          max_age_days=None, min_samples=None):
+    """P2-02：返回 (qhat_map, meta, ok, reason)。
+
+    ok=False 表示该校准不可用（无记录/过期/版本不符/样本不足），调用方应退回名义 P10-P90。
+    meta 含 calibration_asof / window_start / window_end / data_source / adjust /
+    model_version / feature_version / n_samples / updated，便于追溯。
+    """
+    _ensure()
+    try:
+        with _lock, _conn() as c:
+            rows = c.execute(
+                "SELECT target, level, qhat, n_calib, updated, calibration_asof, window_start, "
+                "window_end, data_source, adjust, model_version, feature_version "
+                "FROM calibration WHERE code=?", (str(code),)).fetchall()
+    except Exception:
+        return {}, {}, False, "calibration_read_error"
+    if not rows:
+        return {}, {}, False, "no_calibration"
+    qhat_map = _rows_to_qhat([(r[0], r[1], r[2], r[3]) for r in rows])
+    n_samples = max(int(r[3] or 0) for r in rows)
+    _first = rows[0]
+    meta = {"code": str(code), "updated": _first[4],
+            "calibration_asof": _first[5], "window_start": _first[6], "window_end": _first[7],
+            "data_source": _first[8], "adjust": _first[9],
+            "model_version": _first[10], "feature_version": _first[11],
+            "n_samples": n_samples}
+    if min_samples is not None and n_samples < int(min_samples):
+        return qhat_map, meta, False, "insufficient_samples"
+    if max_age_days is not None and max_age_days > 0:
+        try:
+            if _first[4] is not None and (time.time() - float(_first[4])) > int(max_age_days) * 86400:
+                return qhat_map, meta, False, "calibration_expired"
+        except Exception:
+            pass
+    if model_version is not None and _first[10] and str(_first[10]) != str(model_version):
+        return qhat_map, meta, False, "model_version_mismatch"
+    if feature_version is not None and _first[11] and str(_first[11]) != str(feature_version):
+        return qhat_map, meta, False, "feature_version_mismatch"
+    return qhat_map, meta, True, "ok"

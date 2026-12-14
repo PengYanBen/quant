@@ -73,8 +73,17 @@ def calibrate_coverage(records, qhat):
             "nominal_width": round(w1 / n, 4), "calibrated_width": round(w2 / n, 4)}
 
 
-def widen_targets(targets, qhat_by_target):
-    """按每目标 qhat（如 {'close':{'80':x,...}}）向外扩 P10/P90，生成校准后 targets。"""
+def widen_targets(targets, qhat_by_target, *, code=None, current_close=None,
+                  trade_date=None, name=None, rule=None):
+    """按每目标 qhat（如 {'close':{'80':x,...}}）向外扩 P10/P90，生成校准后 targets。
+
+    P2-02：校准扩张后必须重新执行交易价格边界，禁止扩张把区间推出涨跌停带。
+      - 扩张 P10/P90 后重新生成 interval_80 / interval_50。
+      - 若提供 rule，或提供 (code + current_close)，则复用统一价格后处理器
+        models/_common.finalize_targets：重新施加涨跌幅价格带裁剪，做 LOW<=CLOSE<=HIGH
+        一致性修正，并回填 interval 字段。
+      - 向后兼容：仅传 (targets, qhat_by_target) 且无 rule/current_close 时，按纯扩张返回。
+    """
     import copy as _copy
     out = _copy.deepcopy(targets) if targets else {}
     for tgt, q in (qhat_by_target or {}).items():
@@ -89,4 +98,23 @@ def widen_targets(targets, qhat_by_target):
         if td.get("p90") is not None:
             td["p90"] = round(td["p90"] + qv, 3)
         td["interval_80"] = [td.get("p10"), td.get("p90")]
+        if "p25" in td and "p75" in td:
+            td["interval_50"] = [td.get("p25"), td.get("p75")]
+    # P2-02：扩张后统一走价格后处理器（价格带裁剪 + 一致性修正 + interval 回填）
+    if out:
+        _rule = rule
+        try:
+            if _rule is None and code is not None:
+                from .. import security_status as _ss, trading_rules as _tr
+                _status = _ss.get_status(code, trade_date=trade_date, name=name)
+                _rule = _tr.get_rule(code, trade_date=trade_date,
+                                     reference_price=current_close, status=_status)
+        except Exception:
+            _rule = None
+        if _rule is not None and current_close is not None:
+            try:
+                from ..models._common import finalize_targets as _finalize
+                out = _finalize(out, float(current_close), _rule)
+            except Exception:
+                pass
     return out
