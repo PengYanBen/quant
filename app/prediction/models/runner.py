@@ -72,7 +72,10 @@ def predict_equity_bundle(df, code, rule, mc_sims=None, use_model_cache=False, m
     不再在每个预测日重训。返回 (out, cur_close)；out 含 statistical_mc 与各模型 targets。
     """
     cur_close = float(df["close"].iloc[-1])
-    _ml = ml_models or {}
+    # ml_models is not None means the caller owns training responsibility (for example Compare).
+    # This prevents an implicit second training on refit days.
+    _ml = ml_models if ml_models is not None else {}
+    no_training = ml_models is not None
     out = {}
 
     try:
@@ -82,9 +85,9 @@ def predict_equity_bundle(df, code, rule, mc_sims=None, use_model_cache=False, m
         out["statistical_mc"] = {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
 
     out["lightgbm"] = gbdt.run_lightgbm(df, code=code, use_cache=use_model_cache,
-                                        precomputed=_ml.get("lightgbm"))
+                                        precomputed=_ml.get("lightgbm"), no_training=no_training)
     out["xgboost"] = gbdt.run_xgboost(df, code=code, use_cache=use_model_cache,
-                                      precomputed=_ml.get("xgboost"))
+                                      precomputed=_ml.get("xgboost"), no_training=no_training)
 
     # 先对基础模型统一施加约束，再据以构建融合
     for k in ("statistical_mc", "lightgbm", "xgboost"):

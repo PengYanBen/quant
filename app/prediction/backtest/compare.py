@@ -40,6 +40,7 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
     status_uncertain_days = 0
     unknown_fields_seen = set()
     history_runs = []
+    skipped_days = []
 
     # P2-06：rolling_refit 状态
     ml_models_cache = None     # {kind: models} 缓存
@@ -60,18 +61,7 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
 
         # P2-06：rolling_refit —— 判断是否需要重训
         need_train = (ml_models_cache is None) or (t - trained_until >= refit_interval)
-        ml_models_arg = None
-        if not need_train and ml_models_cache is not None:
-            ml_models_arg = ml_models_cache
-
-        try:
-            r, _cur_close = runner.predict_equity_bundle(
-                sub, code, mc_sims=mc_sims, rule=_rule, ml_models=ml_models_arg)
-            history_runs.append({"date": _dstr, "actual": act, "predictions": r})
-        except Exception:
-            continue
-
-        # P2-06：rolling_refit —— 训练并缓存模型
+        # 训练责任只属于 Compare：重训日前先训练一次，再把同一批模型用于当天和缓存。
         if need_train:
             try:
                 from ..models.machine_learning import gbdt as _gbdt
@@ -84,8 +74,25 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
                     ml_models_cache = new_cache
                     trained_until = t
                     train_count += 1
-            except Exception:
-                pass
+                elif ml_models_cache is None:
+                    ml_models_cache = {}
+            except Exception as e:
+                if ml_models_cache is None:
+                    ml_models_cache = {}
+
+        ml_models_arg = ml_models_cache if ml_models_cache is not None else {}
+        try:
+            r, _cur_close = runner.predict_equity_bundle(
+                sub, code, mc_sims=mc_sims, rule=_rule, ml_models=ml_models_arg)
+            history_runs.append({"date": _dstr, "actual": act, "predictions": r})
+        except Exception as e:
+            skipped_days.append({
+                "date": _dstr,
+                "category": "prediction_error",
+                "affected_models": _MODELS,
+                "summary": "%s: %s" % (type(e).__name__, str(e)[:300]),
+            })
+            continue
 
     point = {m: {"high": [], "low": [], "close": []} for m in _MODELS}
     active = set()
@@ -157,17 +164,30 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
         verdict[tgt] = v
 
     common_counts = {tgt: len(common_dates(tgt)) for tgt in _TARGETS}
+    succeeded_days = len(history_runs)
+    success_rate = succeeded_days / planned if planned else 0.0
     per_target_status = {tgt: ("done" if common_counts.get(tgt, 0) >= config.PREDICTION_MIN_BACKTEST_VALID else "incomplete") for tgt in _TARGETS}
     overall = "done"
     
     result_quality = "complete"
     if any(s == "incomplete" for s in per_target_status.values()):
         result_quality = "incomplete"
+    elif success_rate < 0.80:
+        result_quality = "incomplete"
     elif status_uncertain_days > 0:
         result_quality = "provisional"
 
     metrics["_window"] = {
         "planned_days": int(planned),
+        "attempted_days": int(planned),
+        "succeeded_days": int(succeeded_days),
+        "skipped_days": skipped_days,
+        "skipped_count": int(len(skipped_days)),
+        "success_rate": round(success_rate, 4),
+        "common_coverage": {
+            tgt: round(common_counts.get(tgt, 0) / planned, 4) if planned else 0.0
+            for tgt in _TARGETS
+        },
         "models": _MODELS,
         "active_models": list(active),
         "common_dates": common_counts,

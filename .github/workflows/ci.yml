@@ -30,7 +30,7 @@ jobs:
         env:
           PREDICTION_ENABLED: "1"
         run: |
-          python scripts/prediction_selftest.py || true
+          python scripts/prediction_selftest.py
 
       - name: Node syntax check (JS files)
         uses: actions/setup-node@v4

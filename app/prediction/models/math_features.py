@@ -13,11 +13,12 @@ import numpy as np
 import pandas as pd
 
 MATH_FEATURE_COLUMNS = ["mf_arima_mu", "mf_garch_vol", "mf_egarch_vol",
-                        "mf_hmm_p0", "mf_hmm_p1", "mf_hmm_p2"]
+                        "mf_hmm_p0", "mf_hmm_p1", "mf_hmm_p2",
+                        "mf_hmm_mapping_confidence"]
 _NAN = {c: np.nan for c in MATH_FEATURE_COLUMNS}
 
 
-def _fit_point(logret: np.ndarray, window: int = 250) -> dict:
+def _fit_point(logret: np.ndarray, window: int = 250, previous_profile=None) -> dict:
     """在截至当前的 log 收益序列上拟合各统计模型，返回该点的数学特征（失败项为 NaN）。
 
     P2-03：window 由 build_math_features 显式传入（不再固定 250）；win 取其最近 window 个样本。
@@ -68,11 +69,39 @@ def _fit_point(logret: np.ndarray, window: int = 250) -> dict:
                 break
             vol_by_state[_s] = float(np.std(win[_mask]))
         if vol_by_state is not None and len(set(round(v, 12) for v in vol_by_state.values())) == 3:
-            order = sorted(vol_by_state, key=lambda s: vol_by_state[s])   # 低->高波动
+            profile = {
+                s: {
+                    "mean": float(np.mean(win[states == s])) if int((states == s).sum()) else 0.0,
+                    "vol": vol_by_state[s],
+                    "share": float(np.mean(states == s)),
+                }
+                for s in range(3)
+            }
+            order = sorted(vol_by_state, key=lambda s: vol_by_state[s])
+            if previous_profile:
+                import itertools
+                best_order = None
+                best_cost = float("inf")
+                for candidate in itertools.permutations(range(3)):
+                    cost = sum(
+                        abs(profile[candidate[i]]["vol"] - previous_profile[i]["vol"])
+                        + abs(profile[candidate[i]]["mean"] - previous_profile[i]["mean"])
+                        for i in range(3)
+                    )
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_order = candidate
+                if best_order is not None:
+                    order = list(best_order)
+            confidence = 1.0
+            if previous_profile:
+                confidence = float(np.clip(1.0 - best_cost / (1.0 + best_cost), 0.0, 1.0))
+            out["mf_hmm_mapping_confidence"] = confidence
             p = hm.predict_proba(X)[-1]
             out["mf_hmm_p0"] = float(p[order[0]])
             out["mf_hmm_p1"] = float(p[order[1]])
             out["mf_hmm_p2"] = float(p[order[2]])
+            out["_hmm_profile"] = [profile[s] for s in order]
         # 无法可靠匹配（样本过少/波动率并列）-> 保持 NaN，不静默错配
     except Exception:
         pass
@@ -89,10 +118,12 @@ def build_math_features(df: pd.DataFrame, step: int = 20, window: int = 250) -> 
     step = max(1, int(step))
     window = max(30, int(window))
     last = None
+    previous_profile = None
     for t in range(n):
         need = (t % step == 0) or (last is None)
         if need and np.isfinite(lr[:t + 1]).sum() >= 120:
-            last = _fit_point(lr[:t + 1], window)
+            last = _fit_point(lr[:t + 1], window, previous_profile=previous_profile)
+            previous_profile = last.pop("_hmm_profile", previous_profile)
         if last is not None:
             for c in MATH_FEATURE_COLUMNS:
                 cols[c][t] = last[c]

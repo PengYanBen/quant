@@ -71,11 +71,13 @@ class TestP203MathFeaturesWindow:
             "close": close, "volume": 1e6, "amount": close * 1e6,
         })
         # window=100 不应报错（之前硬编码 250）
-        result = _fit_point(df, window=100)
-        assert result is not None or result is None  # 只要不抛异常即可
+        logret = np.diff(np.log(close))
+        result = _fit_point(logret, window=100)
+        assert isinstance(result, dict)
+        assert "mf_hmm_mapping_confidence" in result
 
     def test_build_math_features_passes_window(self):
-        from app.prediction.models.math_features import build_math_features
+        from app.prediction.models import math_features
         rng = np.random.default_rng(42)
         n = 300
         ret = rng.normal(0, 0.02, n)
@@ -85,10 +87,22 @@ class TestP203MathFeaturesWindow:
             "open": close, "high": close * 1.01, "low": close * 0.99,
             "close": close, "volume": 1e6, "amount": close * 1e6,
         })
-        mdf = build_math_features(df, step=20, window=100)
+        calls = []
+        original = math_features._fit_point
+
+        def fake_fit(logret, window=250, previous_profile=None):
+            calls.append(window)
+            return dict(math_features._NAN)
+
+        math_features._fit_point = fake_fit
+        try:
+            mdf = math_features.build_math_features(df, step=20, window=100)
+        finally:
+            math_features._fit_point = original
         assert mdf is not None
-        # 应有数学特征列
-        assert len(mdf.columns) > 0
+        assert calls
+        assert set(calls) <= {100}
+        assert "mf_hmm_mapping_confidence" in mdf.columns
 
 
 # ============================ P2-04：持久化指纹 ============================
@@ -120,6 +134,26 @@ class TestP204PersistenceFingerprint:
         assert isinstance(comp, dict)
         assert "kind" in comp
         assert comp["kind"] == "lightgbm"
+
+    def test_fingerprint_changes_when_history_content_changes(self):
+        from app.prediction.models.persistence import build_fingerprint
+        base = pd.DataFrame({
+            "date": pd.date_range("2026-01-01", periods=3),
+            "open": [10.0, 10.1, 10.2],
+            "high": [10.5, 10.6, 10.7],
+            "low": [9.5, 9.6, 9.7],
+            "close": [10.2, 10.3, 10.4],
+            "volume": [100.0, 101.0, 102.0],
+            "amount": [1000.0, 1010.0, 1020.0],
+        })
+        changed = base.copy()
+        changed.loc[1, "close"] = 11.1
+        fp1, comp1 = build_fingerprint("lightgbm", data_asof="2026-01-03",
+                                       n_rows=3, source="eastmoney", adjust="qfq", df=base)
+        fp2, comp2 = build_fingerprint("lightgbm", data_asof="2026-01-03",
+                                       n_rows=3, source="eastmoney", adjust="qfq", df=changed)
+        assert fp1 != fp2
+        assert comp1["data_digest"] != comp2["data_digest"]
 
 
 # ============================ P2-05：并发去重 ============================
@@ -183,20 +217,77 @@ class TestP206CompareRefitInterval:
         sig = inspect.signature(service.start_compare_task)
         assert "refit_interval" in sig.parameters, "start_compare_task 应有 refit_interval 参数"
 
+    def test_refit_trains_before_prediction_and_records_skip(self, monkeypatch):
+        from app.prediction.backtest import compare
+        n = 100
+        close = np.linspace(100, 110, n)
+        df = pd.DataFrame({
+            "date": pd.date_range("2025-01-01", periods=n),
+            "open": close, "high": close * 1.01, "low": close * 0.99,
+            "close": close, "volume": 1e6, "amount": close * 1e6,
+        })
+        df.attrs.update({"source": "eastmoney", "adjust": "qfq"})
+        monkeypatch.setattr(compare.data_adapter, "load_history",
+                            lambda code: (df, type("Q", (), {"ok": True})()))
+        monkeypatch.setattr(compare.repository, "save_backtest", lambda *args, **kwargs: None)
+
+        train_calls = []
+        def fake_fit(sub, kind):
+            train_calls.append((kind, len(sub)))
+            return {"kind": kind}
+
+        import app.prediction.models.machine_learning.gbdt as gbdt
+        monkeypatch.setattr(gbdt, "fit_models", fake_fit)
+
+        prediction_calls = []
+        def fake_predict(sub, code, **kwargs):
+            prediction_calls.append(kwargs["ml_models"])
+            if len(prediction_calls) == 1:
+                raise RuntimeError("injected prediction failure")
+            return ({
+                "statistical_mc": {"available": True, "targets": {
+                    t: {"p50": float(sub["close"].iloc[-1])} for t in ("high", "low", "close")
+                }, "baselines": {}},
+            }, float(sub["close"].iloc[-1]))
+
+        monkeypatch.setattr(compare.runner, "predict_equity_bundle", fake_predict)
+        out = compare.run_compare("600519", days=5, mc_sims=100, refit_interval=2)
+        window = out["metrics"]["_window"]
+        assert window["planned_days"] == window["attempted_days"]
+        assert window["succeeded_days"] + window["skipped_count"] == window["planned_days"]
+        assert window["skipped_days"][0]["category"] == "prediction_error"
+        assert len(train_calls) == 6
+
 
 # ============================ P2-09：execution_status / result_quality ============================
 
 class TestP209ExecutionStatus:
     """compare/walk_forward 返回应包含 execution_status 和 result_quality。"""
 
-    def test_compare_return_fields(self):
-        """run_compare 返回 dict 应包含 execution_status 和 result_quality 键。"""
-        # 用合成数据验证字段存在（不依赖 ML 库）
+    def test_compare_return_fields(self, monkeypatch):
+        """行为测试：run_compare 实际返回 execution_status/result_quality 和覆盖率。"""
         from app.prediction.backtest import compare
-        import inspect
-        src = inspect.getsource(compare.run_compare)
-        assert "execution_status" in src, "run_compare 应输出 execution_status"
-        assert "result_quality" in src, "run_compare 应输出 result_quality"
+        n = 110
+        ret = np.linspace(100, 120, n)
+        df = pd.DataFrame({
+            "date": pd.date_range("2025-01-01", periods=n),
+            "open": ret, "high": ret * 1.01, "low": ret * 0.99, "close": ret,
+            "volume": 1e6, "amount": ret * 1e6,
+        })
+        df.attrs.update({"source": "eastmoney", "adjust": "qfq"})
+
+        monkeypatch.setattr(compare.data_adapter, "load_history",
+                            lambda code: (df, type("Q", (), {"ok": True})()))
+        monkeypatch.setattr(compare.repository, "save_backtest", lambda *args, **kwargs: None)
+        monkeypatch.setattr(compare.runner, "predict_equity_bundle", lambda sub, code, **kw: ({
+            "statistical_mc": {"available": True, "targets": {
+                t: {"p50": float(sub["close"].iloc[-1])} for t in ("high", "low", "close")
+            }, "baselines": {}},
+        }, float(sub["close"].iloc[-1])))
+        out = compare.run_compare("600519", days=10, mc_sims=100)
+        assert "execution_status" in out
+        assert "result_quality" in out
+        assert "planned_days" in out["metrics"]["_window"]
 
     def test_walk_forward_return_fields(self):
         from app.prediction.backtest import walk_forward
@@ -270,6 +361,8 @@ class TestP104CorsSecurity:
             src = f.read()
         assert "CORS_ORIGINS" in src, ".env.example 应包含 CORS_ORIGINS 说明"
         assert "HOST" in src, ".env.example 应包含 HOST 说明"
+        assert "API_AUTH_ENABLED" in src
+        assert "API_AUTH_TOKEN" in src
 
 
 # ============================ P2-01：920 板块识别 ============================

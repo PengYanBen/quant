@@ -20,12 +20,44 @@ import json
 import os
 import pickle
 import time
+import threading
+from contextlib import contextmanager
 
 from .. import config
 
 _DEPS = ("lightgbm", "xgboost", "numpy", "pandas", "scikit-learn")
 _QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
 _MANIFEST_VERSION = 2
+_LOCKS = threading.RLock()
+
+
+@contextmanager
+def _bundle_lock(code, kind):
+    d = _dir(code)
+    lock_path = os.path.join(d, kind + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        with _LOCKS:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_END)
+                if os.path.getsize(lock_path) == 0:
+                    os.write(fd, b"\0")
+                    os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _feature_version(include_math=None) -> str:
@@ -69,8 +101,34 @@ def _ml_hyperparams() -> dict:
     }
 
 
+def _data_digest(df) -> str:
+    """对参与训练的标准化 K 线序列计算稳定 SHA-256 摘要。"""
+    if df is None:
+        return ""
+    try:
+        d = df.copy().reset_index(drop=True)
+        d = d.sort_values("date") if "date" in d.columns else d
+        cols = [c for c in ("date", "open", "high", "low", "close", "volume", "amount") if c in d.columns]
+        norm = d[cols].copy()
+        for c in cols:
+            if c != "date":
+                norm[c] = pd_to_float(norm[c])
+        payload = norm.to_json(orient="records", date_format="iso")
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    except Exception:
+        return ""
+
+
+def pd_to_float(series):
+    try:
+        import pandas as pd
+        return pd.to_numeric(series, errors="coerce").round(12)
+    except Exception:
+        return series
+
+
 def build_fingerprint(kind, *, data_asof=None, n_rows=None, source=None, adjust=None,
-                      model_version=None):
+                      model_version=None, df=None, data_digest=None):
     """P2-04：构建完整 artifact_fingerprint（规范化 JSON -> SHA-256），返回 (hash, components)。"""
     try:
         use_math = bool(getattr(config, "PREDICTION_USE_MATH_FEATURES", False))
@@ -93,6 +151,8 @@ def build_fingerprint(kind, *, data_asof=None, n_rows=None, source=None, adjust=
         "data_asof": str(data_asof) if data_asof else None,
         "source": (None if source is None else str(source)),
         "adjust": (None if adjust is None else str(adjust)),
+        "data_digest": str(data_digest or _data_digest(df) or ""),
+        "data_columns": [c for c in ("date", "open", "high", "low", "close", "volume", "amount") if df is not None and c in df.columns],
     }
     blob = json.dumps(comp, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest(), comp
@@ -113,37 +173,59 @@ def _paths(code, kind):
     return os.path.join(d, kind + ".pkl"), os.path.join(d, kind + ".json")
 
 
+def _immutable_paths(code, kind, fingerprint):
+    d = _dir(code)
+    stem = "%s.%s" % (kind, fingerprint)
+    return os.path.join(d, stem + ".pkl"), os.path.join(d, stem + ".json")
+
+
 def save_bundle(code, kind, fingerprint, data_asof, models, fingerprint_components=None, extra=None):
-    """P2-04：临时文件 + 原子 rename 写 pickle 与 manifest；manifest 记录 pickle SHA-256。"""
+    """P2-04/P2-06：按 fingerprint 隔离产物，并用进程锁协调当前指针更新。"""
     if not model_cache_enabled() or not code or models is None:
         return None
     tmp_pkl = tmp_mani = None
     try:
-        pkl, mani = _paths(code, kind)
-        tmp_pkl = pkl + ".tmp"
-        tmp_mani = mani + ".tmp"
-        with open(tmp_pkl, "wb") as f:
-            pickle.dump(models, f)
-            f.flush()
-            os.fsync(f.fileno())
-        with open(tmp_pkl, "rb") as f:
-            pkl_sha = hashlib.sha256(f.read()).hexdigest()
-        meta = {"code": str(code), "kind": kind,
-                "manifest_version": _MANIFEST_VERSION,
-                "artifact_fingerprint": fingerprint,
-                "fingerprint_components": fingerprint_components or {},
-                "data_asof": str(data_asof) if data_asof else None,
-                "pickle_sha256": pkl_sha,
-                "deps": _deps_versions(), "created": time.time()}
-        if extra:
-            meta.update(extra)
-        with open(tmp_mani, "w", encoding="utf-8") as f:
-            json.dump(meta, f, ensure_ascii=False, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_pkl, pkl)
-        os.replace(tmp_mani, mani)
-        return meta
+        with _LOCKS, _bundle_lock(code, kind):
+            pkl, mani = _immutable_paths(code, kind, fingerprint)
+            current_pkl, current_mani = _paths(code, kind)
+            tmp_pkl = pkl + ".tmp"
+            tmp_mani = mani + ".tmp"
+            with open(tmp_pkl, "wb") as f:
+                pickle.dump(models, f)
+                f.flush()
+                os.fsync(f.fileno())
+            with open(tmp_pkl, "rb") as f:
+                pkl_sha = hashlib.sha256(f.read()).hexdigest()
+            meta = {"code": str(code), "kind": kind,
+                    "manifest_version": _MANIFEST_VERSION,
+                    "artifact_fingerprint": fingerprint,
+                    "fingerprint_components": fingerprint_components or {},
+                    "data_asof": str(data_asof) if data_asof else None,
+                    "pickle_sha256": pkl_sha,
+                    "deps": _deps_versions(), "created": time.time()}
+            if extra:
+                meta.update(extra)
+            with open(tmp_mani, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_pkl, pkl)
+            os.replace(tmp_mani, mani)
+            # Current pointer is published only after the versioned pair is complete.
+            tmp_current_pkl = current_pkl + ".tmp"
+            tmp_current_mani = current_mani + ".tmp"
+            with open(tmp_current_pkl, "wb") as src:
+                with open(pkl, "rb") as dst:
+                    src.write(dst.read())
+                src.flush()
+                os.fsync(src.fileno())
+            with open(tmp_current_mani, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_current_pkl, current_pkl)
+            os.replace(tmp_current_mani, current_mani)
+            return meta
     except Exception:
         for _t in (tmp_pkl, tmp_mani):
             try:
@@ -159,7 +241,9 @@ def load_bundle(code, kind, fingerprint, data_asof=None, max_age_days=None):
     if not model_cache_enabled() or not code:
         return None
     try:
-        pkl, mani = _paths(code, kind)
+        pkl, mani = _immutable_paths(code, kind, fingerprint)
+        if not (os.path.exists(pkl) and os.path.exists(mani)):
+            pkl, mani = _paths(code, kind)
         if not (os.path.exists(pkl) and os.path.exists(mani)):
             return None
         with open(mani, encoding="utf-8") as f:

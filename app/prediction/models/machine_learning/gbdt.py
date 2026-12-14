@@ -83,7 +83,7 @@ def _predict_targets(models, xpred, cur_close):
                                cross_tol=getattr(pconfig, "PREDICTION_QUANTILE_CROSS_TOL", 0.05))
 
 
-def _run(df, kind, code=None, use_cache=False, precomputed=None):
+def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=False):
     try:
         if kind == "lightgbm":
             import lightgbm  # noqa: F401
@@ -98,11 +98,14 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None):
             targets, qmeta = _predict_targets(precomputed, xpred, cur_close)
             return {"available": True, "targets": targets, "source": "rolling_refit",
                     "quantile_check": qmeta}
+        if no_training:
+            return {"available": False, "error": "%s 模型未训练，当前回测日未使用可用缓存" % kind,
+                    "low_confidence": True}
         dasof = str(df["date"].iloc[-1]) if "date" in df.columns and len(df) else None
         _attrs = dict(getattr(df, "attrs", {}) or {})
         fp, _comp = persistence.build_fingerprint(
             kind, data_asof=dasof, n_rows=int(len(df)),
-            source=_attrs.get("source"), adjust=_attrs.get("adjust"))
+            source=_attrs.get("source"), adjust=_attrs.get("adjust"), df=df)
         models = None
         source = "train"
         n_train = None
@@ -126,12 +129,12 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None):
         return {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
 
 
-def run_lightgbm(df, code=None, use_cache=False, precomputed=None):
-    return _run(df, "lightgbm", code, use_cache, precomputed)
+def run_lightgbm(df, code=None, use_cache=False, precomputed=None, no_training=False):
+    return _run(df, "lightgbm", code, use_cache, precomputed, no_training)
 
 
-def run_xgboost(df, code=None, use_cache=False, precomputed=None):
-    return _run(df, "xgboost", code, use_cache, precomputed)
+def run_xgboost(df, code=None, use_cache=False, precomputed=None, no_training=False):
+    return _run(df, "xgboost", code, use_cache, precomputed, no_training)
 
 
 def fit_models(df, kind):
@@ -167,7 +170,7 @@ def train_and_persist(df, code):
             _attrs = dict(getattr(df, "attrs", {}) or {})
             fp, _comp = persistence.build_fingerprint(
                 kind, data_asof=dasof, n_rows=int(len(df)),
-                source=_attrs.get("source"), adjust=_attrs.get("adjust"))
+                source=_attrs.get("source"), adjust=_attrs.get("adjust"), df=df)
             models, cur_close, xpred, n_train = _fit(df, kind)
             meta = persistence.save_bundle(code, kind, fp, dasof, models,
                                            fingerprint_components=_comp)

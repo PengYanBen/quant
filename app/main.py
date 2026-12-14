@@ -1,5 +1,6 @@
 """FastAPI web application: pages + REST API."""
 import os
+import secrets
 from pathlib import Path
 from fastapi import FastAPI, Request, Query
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -25,6 +26,15 @@ else:
     _cors_origins = ["http://127.0.0.1:8080", "http://localhost:8080",
                      "http://127.0.0.1:8081", "http://localhost:8081"]
 
+_api_auth_enabled = os.getenv("API_AUTH_ENABLED", "0").strip().lower() in ("1", "true", "on", "yes")
+_api_auth_token = os.getenv("API_AUTH_TOKEN", "").strip()
+_host = os.getenv("HOST", "127.0.0.1").strip()
+_loopback_hosts = {"127.0.0.1", "localhost", "::1"}
+if _host and _host not in _loopback_hosts and (_api_auth_enabled is False):
+    raise RuntimeError("Refusing non-loopback HOST=%s without API_AUTH_ENABLED=1" % _host)
+if _api_auth_enabled and not _api_auth_token:
+    raise RuntimeError("API_AUTH_ENABLED=1 requires a non-empty API_AUTH_TOKEN")
+
 @asynccontextmanager
 async def lifespan(_app):
     logging_setup.setup_logging()
@@ -37,6 +47,16 @@ app = FastAPI(title="InStock · A股智能分析系统", version="1.0", lifespan
 app.add_middleware(CORSMiddleware, allow_origins=_cors_origins,
                     allow_methods=["*"], allow_headers=["*"])
 app.add_middleware(logging_setup.TraceMiddleware)
+
+
+@app.middleware("http")
+async def api_auth_middleware(request: Request, call_next):
+    if _api_auth_enabled and request.url.path.startswith("/api/"):
+        authorization = request.headers.get("Authorization", "")
+        scheme, _, supplied = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not supplied or not secrets.compare_digest(supplied, _api_auth_token):
+            return JSONResponse(status_code=401, content={"ok": False, "error": "Unauthorized"})
+    return await call_next(request)
 app.mount("/static", StaticFiles(directory=str(WEB / "static")), name="static")
 templates = Jinja2Templates(directory=str(WEB / "templates"))
 
