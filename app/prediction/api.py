@@ -216,9 +216,17 @@ async def backtest_run(request: Request):
             return JSONResponse(status_code=400, content={"ok": False, "error": "days 必须为整数"})
         days = max(5, min(config.PREDICTION_MAX_BACKTEST_DAYS, days))
     mode = str(body.get("mode") or "standard")
+    refit_interval = body.get("refit_interval")
+    if refit_interval is not None:
+        try:
+            refit_interval = int(refit_interval)
+        except Exception:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "refit_interval 必须为整数"})
+        if refit_interval < 1:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "refit_interval 必须 >= 1"})
     try:
         if mode == "compare":
-            tid = service.start_compare_task(code, days)
+            tid = service.start_compare_task(code, days, refit_interval=refit_interval)
         else:
             tid = service.start_backtest_task(code, days)
     except service.QueueFull as e:

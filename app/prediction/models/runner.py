@@ -64,13 +64,15 @@ def build_rule(code, cur_close, trade_date=None, status=None, name=None):
     return rule, status
 
 
-def predict_equity_bundle(df, code, rule, mc_sims=None, use_model_cache=False):
+def predict_equity_bundle(df, code, rule, mc_sims=None, use_model_cache=False, ml_models=None):
     """P1-03 统一后处理核心：statistical_mc / lightgbm / xgboost / ensemble 全部经
     finalize_targets 施加同一涨跌停约束。线上预测、Walk-Forward、Compare 必须复用本函数。
 
-    返回 (out, cur_close)；out 含 statistical_mc(完整 mc 结果) 与各模型 targets。
+    P2-06：ml_models 可选，{kind: 已训练模型}；提供时 gbdt 直接复用（rolling_refit），
+    不再在每个预测日重训。返回 (out, cur_close)；out 含 statistical_mc 与各模型 targets。
     """
     cur_close = float(df["close"].iloc[-1])
+    _ml = ml_models or {}
     out = {}
 
     try:
@@ -79,8 +81,10 @@ def predict_equity_bundle(df, code, rule, mc_sims=None, use_model_cache=False):
     except Exception as e:  # noqa
         out["statistical_mc"] = {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
 
-    out["lightgbm"] = gbdt.run_lightgbm(df, code=code, use_cache=use_model_cache)
-    out["xgboost"] = gbdt.run_xgboost(df, code=code, use_cache=use_model_cache)
+    out["lightgbm"] = gbdt.run_lightgbm(df, code=code, use_cache=use_model_cache,
+                                        precomputed=_ml.get("lightgbm"))
+    out["xgboost"] = gbdt.run_xgboost(df, code=code, use_cache=use_model_cache,
+                                      precomputed=_ml.get("xgboost"))
 
     # 先对基础模型统一施加约束，再据以构建融合
     for k in ("statistical_mc", "lightgbm", "xgboost"):

@@ -7,9 +7,20 @@ from ..models import runner
 _MODELS = ("statistical_mc", "atr_baseline", "naive", "lightgbm", "xgboost", "ensemble")
 _TARGETS = ("high", "low", "close")
 
-def run_compare(code: str, days=None, mc_sims=2000):
+def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
+    """多模型样本外对比。
+
+    P2-06：refit_interval 控制 ML 重训频率。
+      - 1（默认）= daily_refit：每个预测日重训（当前行为，最严谨但最慢）
+      - >1 = rolling_refit：每 N 个预测日重训一次，中间日复用缓存模型（提速 N 倍）
+    输出中标注 strategy（daily_refit / rolling_refit）、train_count、trained_until。
+    """
     code = str(code).strip()
     days = int(days or config.PREDICTION_BACKTEST_DAYS)
+    if refit_interval is None:
+        refit_interval = getattr(config, "PREDICTION_COMPARE_REFIT_INTERVAL", 1)
+    refit_interval = max(1, int(refit_interval))
+    strategy = "daily_refit" if refit_interval == 1 else "rolling_refit"
     bid = repository.new_id("cmp")
     df, q = data_adapter.load_history(code)
     if not q.ok:
@@ -27,7 +38,13 @@ def run_compare(code: str, days=None, mc_sims=2000):
 
     planned = n - 1 - start
     status_uncertain_days = 0
+    unknown_fields_seen = set()
     history_runs = []
+
+    # P2-06：rolling_refit 状态
+    ml_models_cache = None     # {kind: models} 缓存
+    trained_until = -1         # 缓存模型训练截止行索引
+    train_count = 0            # 实际训练次数
 
     for t in range(start, n - 1):
         sub = d.iloc[:t + 1]
@@ -38,25 +55,65 @@ def run_compare(code: str, days=None, mc_sims=2000):
         _rule = trading_rules.get_rule(code, trade_date=_dstr, reference_price=cur, status=_status)
         if getattr(_rule, "status_uncertain", False):
             status_uncertain_days += 1
+            _uf = (getattr(_rule, "status_unknown_fields", "") or "").split(",")
+            unknown_fields_seen.update(x for x in _uf if x)
+
+        # P2-06：rolling_refit —— 判断是否需要重训
+        need_train = (ml_models_cache is None) or (t - trained_until >= refit_interval)
+        ml_models_arg = None
+        if not need_train and ml_models_cache is not None:
+            ml_models_arg = ml_models_cache
+
         try:
-            r = runner.predict_equity_bundle(sub, code, mc_sims=mc_sims, rule=_rule)
+            r, _cur_close = runner.predict_equity_bundle(
+                sub, code, mc_sims=mc_sims, rule=_rule, ml_models=ml_models_arg)
             history_runs.append({"date": _dstr, "actual": act, "predictions": r})
         except Exception:
             continue
+
+        # P2-06：rolling_refit —— 训练并缓存模型
+        if need_train:
+            try:
+                from ..models.machine_learning import gbdt as _gbdt
+                new_cache = {}
+                for _kind in ("lightgbm", "xgboost"):
+                    _m = _gbdt.fit_models(sub, _kind)
+                    if _m is not None:
+                        new_cache[_kind] = _m
+                if new_cache:
+                    ml_models_cache = new_cache
+                    trained_until = t
+                    train_count += 1
+            except Exception:
+                pass
 
     point = {m: {"high": [], "low": [], "close": []} for m in _MODELS}
     active = set()
     for item in history_runs:
         act = item["actual"]
-        preds = item["predictions"]
+        preds = item["predictions"]          # runner.predict_equity_bundle 返回的 out(dict)
+        baselines = ((preds.get("statistical_mc") or {}).get("baselines") or {})
         for m in _MODELS:
-            m_data = preds["models"].get(m)
-            if m_data and m_data.get("available"):
-                active.add(m)
+            p50s = {}
+            if m in ("atr_baseline", "naive"):
+                # 这两个是 statistical_mc 内部基线（点预测标量），不是独立分位模型
+                bm = baselines.get(m) or {}
                 for tgt in _TARGETS:
-                    p50 = m_data.get(tgt, {}).get("p50")
-                    if p50 is not None:
-                        point[m][tgt].append((item["date"], p50, act[tgt]))
+                    v = bm.get(tgt)
+                    if v is not None:
+                        p50s[tgt] = float(v)
+                if p50s:
+                    active.add(m)
+            else:
+                m_data = preds.get(m)
+                if m_data and m_data.get("available") and m_data.get("targets"):
+                    active.add(m)
+                    for tgt in _TARGETS:
+                        p50 = (m_data.get("targets", {}).get(tgt) or {}).get("p50")
+                        if p50 is not None:
+                            p50s[tgt] = float(p50)
+            for tgt, p50 in p50s.items():
+                point[m][tgt].append((item["date"], p50, act[tgt]))
 
     def common_dates(tgt):
         s = None
@@ -121,9 +178,19 @@ def run_compare(code: str, days=None, mc_sims=2000):
         "status_rule": "evaluated multi targets",
         "rule_status_uncertain_days": int(status_uncertain_days),
         "rule_status_incomplete": bool(status_uncertain_days > 0),
-        "rule_status_note": "Uncertain rules note",
+        "rule_status_unknown_fields": sorted(unknown_fields_seen),
+        "rule_status_note": (("规则近似：%d/%d 日证券状态(ST/IPO/退市)未知，按板块规则近似，"
+                              "不可作为完整交易制度验证" % (status_uncertain_days, planned))
+                             if status_uncertain_days > 0 else "全部交易日证券状态已知"),
         "result_quality": result_quality,
+        # P2-06：rolling_refit 策略标注
+        "ml_strategy": strategy,
+        "ml_refit_interval": refit_interval,
+        "ml_train_count": train_count,
+        "ml_trained_until_idx": trained_until if trained_until >= 0 else None,
     }
     metrics["_verdict"] = verdict
+    metrics["_window"]["execution_status"] = overall
     repository.save_backtest(bid, code, overall, {"days": days, "mc_sims": mc_sims, "mode": "compare"}, metrics)
-    return {"id": bid, "code": code, "status": overall, "metrics": metrics}
+    return {"id": bid, "code": code, "status": overall,
+            "execution_status": overall, "result_quality": result_quality, "metrics": metrics}

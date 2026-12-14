@@ -39,15 +39,25 @@ _active_lock = threading.Lock()
 
 
 def _enqueue(kind, key_payload, fn, *args, **kwargs):
-    """提交后台任务：同参去重；超过总容量抛 QueueFull（不阻塞请求线程）。"""
+    """提交后台任务：同参原子去重；超容量抛 QueueFull（不阻塞请求线程）。
+
+    P2-05：去重检查、semaphore 占用、task 创建与登记在**同一临界区**内完成，
+    消除「查重后解锁再占位」的并发竞态（100 个同参并发只会创建一个 task）；
+    create_task / executor.submit 失败时均释放 semaphore 与去重占位，避免容量泄漏。
+    锁内只做轻量 DB 写入（单条 INSERT），不执行长时间模型任务。
+    """
     key = kind + ":" + "|".join(str(x) for x in key_payload)
     with _active_lock:
-        if key in _active:
-            return _active[key]          # 去重：相同参数的任务已在排队/运行，直接复用其 task_id
-    if not _sem.acquire(blocking=False):
-        raise QueueFull("预测任务队列已满（总容量 %d），请稍后重试" % _CAP)
-    tid = repository.create_task(kind)
-    with _active_lock:
+        existing = _active.get(key)
+        if existing is not None:
+            return existing          # 去重：相同参数的任务已在排队/运行，直接复用其 task_id
+        if not _sem.acquire(blocking=False):
+            raise QueueFull("预测任务队列已满（总容量 %d），请稍后重试" % _CAP)
+        try:
+            tid = repository.create_task(kind)
+        except Exception:
+            _sem.release()
+            raise
         _active[key] = tid
 
     def _wrapped():
@@ -107,18 +117,39 @@ def predict_one(code: str, history_days=None, mc_sims=None) -> dict:
         "ensemble_targets": ens.get("targets"),
         "ensemble_available": bool(ens.get("available")),
     })
-    # P2-09：若该股已有历史共形校准，附加「校准后区间」；否则保持名义区间并标注
+    # P2-02：仅当存在「未过期、版本一致、样本充足」的共形校准时附加校准后区间；
+    # 无记录/过期/样本不足/版本不符 -> 退回名义 P10–P90 并如实标注原因（不得静默用旧校准）。
+    _fv = None
     try:
-        _cal = repository.get_calibration(code)
+        from .models import persistence as _pers
+        _fv = _pers.feature_version()
     except Exception:
-        _cal = {}
-    if _cal:
+        _fv = None
+    try:
+        _cal_map, _cal_meta, _cal_ok, _cal_reason = repository.get_calibration_state(
+            code,
+            model_version=getattr(config, "PREDICTION_MODEL_VERSION", None),
+            feature_version=_fv,
+            max_age_days=getattr(config, "PREDICTION_CALIBRATION_TTL_DAYS", 30),
+            min_samples=getattr(config, "PREDICTION_CALIBRATION_MIN_SAMPLES", 20))
+    except Exception as _e:  # noqa
+        _cal_map, _cal_meta, _cal_ok, _cal_reason = {}, {}, False, "calibration_error: %s" % type(_e).__name__
+    if _cal_ok and _cal_map:
         from .calibration import conformal as _conf
-        base["calibrated_targets"] = _conf.widen_targets(base.get("targets"), _cal, code=code, current_close=base.get("current_close"), trade_date=base.get("asof"), name=base.get("name"))
+        base["calibrated_targets"] = _conf.widen_targets(
+            base.get("targets"), _cal_map, code=code,
+            current_close=base.get("current_close"),
+            trade_date=base.get("asof"), name=base.get("name"))
         base["interval_type"] = "conformal_calibrated"
-        base["calibration_applied"] = _cal
+        base["calibration_applied"] = _cal_meta
     else:
-        base["interval_type"] = "nominal_p10_p90"
+        if _cal_reason == "no_calibration":
+            base["interval_type"] = "nominal_p10_p90"
+        else:
+            base["interval_type"] = "nominal_uncalibrated"
+            base["calibration_rejected_reason"] = _cal_reason
+            if _cal_meta:
+                base["calibration_rejected_meta"] = _cal_meta
     repository.save_prediction(base)
     return base
 
@@ -171,7 +202,11 @@ def start_backtest_task(code, days=None, include_ml=False) -> str:
     return _enqueue("backtest", (str(code), days or ""), run_backtest, code, days)
 
 
-def start_compare_task(code, days=None) -> str:
-    """多模型样本外对比任务（含 verdict 数据裁定）。"""
+def start_compare_task(code, days=None, refit_interval=None) -> str:
+    """多模型样本外对比任务（含 verdict 数据裁定）。
+
+    P2-06：refit_interval 控制 ML 重训频率（1=daily_refit, >1=rolling_refit）。
+    """
     from .backtest.compare import run_compare
-    return _enqueue("compare", (str(code), days or ""), run_compare, code, days)
+    return _enqueue("compare", (str(code), days or "", refit_interval or ""),
+                    run_compare, code, days, refit_interval=refit_interval)
