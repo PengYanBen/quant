@@ -11,6 +11,7 @@ import numpy as np
 
 from ... import feature_engineering as fe
 from .._common import assemble_targets
+from ... import config as pconfig
 
 _QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
 _TARGET_MAP = {"high": "y_high", "low": "y_low", "close": "y_close"}
@@ -25,6 +26,10 @@ def _xy(df):
     mask = yall.notna().all(axis=1).values
     Xtr = Xall[mask]
     ytr = yall[mask]
+    _max = getattr(pconfig, "PREDICTION_ML_MAX_TRAIN", 0)
+    if _max and len(Xtr) > _max:
+        Xtr = Xtr.iloc[-_max:]
+        ytr = ytr.iloc[-_max:]
     cur_close = float(df["close"].iloc[-1])
     return Xtr, ytr, xpred, cur_close
 
@@ -50,7 +55,7 @@ def run_lightgbm(df):
             yv = ytr[col].values
             qmap = {}
             for q in _QUANTILES:
-                m = lgb.LGBMRegressor(objective="quantile", alpha=q, n_estimators=120,
+                m = lgb.LGBMRegressor(objective="quantile", alpha=q, n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120),
                                       num_leaves=15, learning_rate=0.05, subsample=0.8,
                                       colsample_bytree=0.8, min_child_samples=20,
                                       random_state=42, verbosity=-1)
@@ -79,12 +84,12 @@ def run_xgboost(df):
             for q in _QUANTILES:
                 try:
                     m = xgb.XGBRegressor(objective="reg:quantileerror", quantile_alpha=q,
-                                         n_estimators=120, max_depth=3, learning_rate=0.05,
+                                         n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120), max_depth=3, learning_rate=0.05,
                                          subsample=0.8, colsample_bytree=0.8,
                                          random_state=42, verbosity=0)
                 except TypeError:
                     # 老版本回退
-                    m = xgb.XGBRegressor(objective="reg:squarederror", n_estimators=120,
+                    m = xgb.XGBRegressor(objective="reg:squarederror", n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120),
                                          max_depth=3, learning_rate=0.05, random_state=42, verbosity=0)
                 m.fit(Xtr.values, yv)
                 qmap[q] = float(m.predict(xpred.values)[0])

@@ -48,6 +48,10 @@ PREDICTION_MC_SIMS = _i("PREDICTION_MC_SIMS", 10000)
 # 蒙特卡洛采样窗口（用最近 N 日的经验分布；0=用全部可用历史）
 PREDICTION_MC_WINDOW = _i("PREDICTION_MC_WINDOW", 0)
 
+# ---- ML 训练优化（回测提速 / 可调；默认保持生产行为）----
+PREDICTION_ML_MAX_TRAIN = _i("PREDICTION_ML_MAX_TRAIN", 1500)  # 训练样本上限(取最近N行,0=不限)
+PREDICTION_ML_N_EST = _i("PREDICTION_ML_N_EST", 120)           # 每个分位模型的树数量
+
 # ---- 选股数量（需求 10~20；放宽下限以便单票测试/演示，可用 .env 收紧）----
 PREDICTION_MIN_STOCKS = _i("PREDICTION_MIN_STOCKS", 1)
 PREDICTION_MAX_STOCKS = _i("PREDICTION_MAX_STOCKS", 20)

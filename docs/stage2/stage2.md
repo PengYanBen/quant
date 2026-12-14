@@ -626,3 +626,30 @@ Phase 8：完整测试与模拟运行。
 - 训练池/预测池分离、交易日历/停牌精细处理。
 - Stacking、按 HMM 状态动态权重、Brier/校准误差、滚动共形接入默认区间。
 - 浏览器可视化（预测区间/回测曲线 ECharts）。
+
+### 迭代 6（2026-12-14）：扩大真实数据对比（更多股票 / 更长窗口 / 更多统计量）
+
+**已完成**
+- 给 LightGBM / XGBoost 增加可调项：`PREDICTION_ML_MAX_TRAIN`（训练样本上限，默认 1500）、`PREDICTION_ML_N_EST`（每分位树数，默认 120）；默认保持生产行为，回测可按需提速。
+- 重写 `scripts/prediction_compare_report.py`：支持更多股票、更长窗口、**分行业汇总**、**总体均值统计**，输出更完整报告 `docs/stage2/comparison-report.md`。
+- **生成报告**（8 只 × 最近 15 交易日真实缓存前复权日线，覆盖 银行 / 房地产 / 家电 / 白酒 / 面板·电子 / 化工 / 建材）：
+  - 融合明确更优 **1 只 / 未更优 7 只**；平均 ensemble MAE **0.3381** > 平均「最佳独立模型」MAE **0.3311**。
+  - 各模型平均 close MAE：statistical_mc 0.3389 / atr 0.3355 / naive 0.3355 / lightgbm 0.3430 / xgboost 0.3360 / ensemble 0.3381。
+  - **结论：所测样本上融合未证明优于最佳独立模型 → 保留独立模型、不标记融合更优（符合 stage2.md）。**
+  - 观察：不同股票最佳模型各异（statistical_mc / atr / xgboost / ensemble），无单一模型恒优。
+
+**关键文件**
+- 修改：`config.py`（+2 可调项）、`models/machine_learning/gbdt.py`（用 config 的 n_est + 训练样本上限）、`scripts/prediction_compare_report.py`
+- 更新：`docs/stage2/comparison-report.md`（8 票 × 15 日）
+
+**问题与解决**
+| # | 问题现象 | 原因 | 解决方案 | 状态 |
+|---|---|---|---|---|
+| 9 | 真实数据 ML 回测较慢（原每票约 28s/10 天） | 每日需训练 15×2 个分位模型 | 增加 `n_est`/训练样本上限可调，报告用 `n_est=60 / train=800` 提速；8 票×15 天总耗时约 135s | ✅ 已解决 |
+
+**自检**：报告成功生成；8 只票 `compare` 均 `status=done`；结论与 stage2.md「无法证明则保留独立模型」一致。
+
+**未完成 / 后续（诚实）**
+- 更长窗口 / 更多样本 / 分行业更细的稳健性检验；训练池/预测池分离、交易日历/停牌精细处理。
+- Stacking、按 HMM 状态动态权重、Brier/校准、滚动共形接入默认区间。
+- 浏览器可视化（预测区间 / 回测曲线 ECharts）。
