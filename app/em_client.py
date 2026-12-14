@@ -53,6 +53,8 @@ def _get_json(url, params):
 def secid(code: str) -> str:
     """Map a 6-digit code to eastmoney secid (market.code)."""
     code = str(code).strip()
+    if code.startswith("920"):                       # 优先北交所 920
+        return f"0.{code}"
     if code.startswith(("6", "9", "5")):             # SH stocks / funds / indexes
         return f"1.{code}"
     if code.startswith(("0", "2", "3", "1")):        # SZ
@@ -64,6 +66,8 @@ def secid(code: str) -> str:
 
 def _sina_symbol(code: str) -> str:
     code = str(code).strip()
+    if code.startswith("920"):                       # 优先北交所 920
+        return "bj" + code
     if code.startswith(("6", "9", "5")):
         return "sh" + code
     if code.startswith(("4", "8")):

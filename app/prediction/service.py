@@ -114,7 +114,7 @@ def predict_one(code: str, history_days=None, mc_sims=None) -> dict:
         _cal = {}
     if _cal:
         from .calibration import conformal as _conf
-        base["calibrated_targets"] = _conf.widen_targets(base.get("targets"), _cal)
+        base["calibrated_targets"] = _conf.widen_targets(base.get("targets"), _cal, code=code, current_close=base.get("current_close"), trade_date=base.get("asof"), name=base.get("name"))
         base["interval_type"] = "conformal_calibrated"
         base["calibration_applied"] = _cal
     else:
