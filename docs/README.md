@@ -30,7 +30,7 @@ docs/
 | 阶段 | 状态 | 主要任务 / 功能 | 文档入口 |
 |---|---|---|---|
 | **Stage 1** | ✅ 已完成 | A股智能分析系统（仪表盘 / K线技术分析 / 智能选股 / 策略回测 / 每日数据 / 模拟交易）+ 智能选股 Agent（Phase 0–5）+ 运行期 bug 修复 | [docs/stage1/](./stage1/README.md) |
-| **Stage 2** | 🚧 进行中（迭代4） | T+1 次日价格概率预测：架构+数据/特征+统计基准+ARIMA/GARCH/HMM+LightGBM/XGBoost分位+静态融合+扩展回测指标+actuals+样本外对比数据裁定融合+**前端可视化(模型竞技场/对比回测/actuals)**（详见 stage2.md 进度）；Stacking/动态权重/真实全量报告/浏览器验收待后续 | [docs/stage2/](./stage2/README.md) · [进度](./stage2/stage2.md) |
+| **Stage 2** | 🚧 进行中（迭代5） | T+1 次日价格概率预测：架构+数据/特征+统计基准+ARIMA/GARCH/HMM+LightGBM/XGBoost分位+静态融合+扩展回测指标+actuals+样本外对比数据裁定+前端可视化+**真实数据样本外对比报告**（详见 stage2.md 进度与 comparison-report.md）；Stacking/动态权重/校准/更长窗口待后续 | [docs/stage2/](./stage2/README.md) · [进度](./stage2/stage2.md) |
 
 ## 三、Stage 1 里程碑（时间线）
 
