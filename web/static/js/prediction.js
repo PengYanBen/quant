@@ -1,4 +1,4 @@
-// Stage2 · T+1 次日价格预测前端（独立，不重写全站）
+// Stage2 · T+1 次日价格预测前端（独立，不重写全站；含 ECharts 图表化）
 (function () {
   const API = "/api/prediction";
   let selected = [];
@@ -8,6 +8,7 @@
   function pct(x) { return (x == null) ? "-" : (x * 100).toFixed(1) + "%"; }
   function num(x) { return (x == null) ? "-" : Number(x).toLocaleString("zh-CN"); }
   function mclose(m) { return (m && m.targets && m.targets.close) ? m.targets.close.p50 : null; }
+  function hasEcharts() { return typeof echarts !== "undefined"; }
 
   window.predAddCodes = function () {
     const raw = ($("predCode").value || "").trim();
@@ -39,6 +40,35 @@
     throw new Error("任务超时");
   }
 
+  // ---------------- 图表：预测区间 ----------------
+  function renderPredChart(rows) {
+    const el = $("predChart"); if (!el) return;
+    if (!hasEcharts()) { el.innerHTML = '<div class="muted tiny">图表库未加载</div>'; return; }
+    const ok = rows.filter(p => !p.error);
+    if (!ok.length) { if (window._predChart) window._predChart.clear(); return; }
+    const cats = ok.map(p => p.code);
+    const cur = ok.map(p => p.current_close);
+    const lo = ok.map(p => (p.targets.low || {}).p50);
+    const cl = ok.map(p => (p.targets.close || {}).p50);
+    const hi = ok.map(p => (p.targets.high || {}).p50);
+    if (!window._predChart) window._predChart = echarts.init(el, "dark");
+    window._predChart.setOption({
+      backgroundColor: "transparent",
+      tooltip: { trigger: "axis" },
+      legend: { data: ["今收", "预测最低P50", "预测收盘P50", "预测最高P50"], textStyle: { color: "#8b97a8" } },
+      grid: { left: 52, right: 20, top: 44, bottom: 30 },
+      xAxis: { type: "category", data: cats, axisLabel: { color: "#8b97a8" } },
+      yAxis: { type: "value", scale: true, axisLabel: { color: "#8b97a8" }, splitLine: { lineStyle: { color: "#1c2333" } } },
+      series: [
+        { name: "今收", type: "bar", data: cur, itemStyle: { color: "#8b97a8" } },
+        { name: "预测最低P50", type: "bar", data: lo, itemStyle: { color: "#22c55e" } },
+        { name: "预测收盘P50", type: "bar", data: cl, itemStyle: { color: "#eab308" } },
+        { name: "预测最高P50", type: "bar", data: hi, itemStyle: { color: "#ef4444" } }
+      ]
+    }, true);
+    window._predChart.resize();
+  }
+
   // ---------------- 预测 ----------------
   window.predRun = async function () {
     if (!selected.length) { alert("请先添加股票代码"); return; }
@@ -62,7 +92,6 @@
   function renderResults(result) {
     const rows = (result && result.results) || [];
     if (!rows.length) { $("predResults").innerHTML = '<div class="muted">无结果</div>'; return; }
-    // 主表：统计基准主结果
     let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th>数据截止</th><th>今收</th>' +
       '<th>收盘(P10/P50/P90)</th><th>最高(P50)</th><th>最低(P50)</th><th>涨/跌/横</th><th>状态</th></tr></thead><tbody>';
     rows.forEach(p => {
@@ -76,7 +105,6 @@
     });
     h += "</tbody></table></div>";
 
-    // 模型竞技场表
     h += '<h4 style="margin-top:12px">模型竞技场（收盘 P50 / ARIMA 次日收盘 / 波动 / HMM 状态）</h4>';
     h += '<div class="table-wrap"><table><thead><tr><th>代码</th><th>统计基准</th><th>LightGBM</th><th>XGBoost</th><th>融合</th><th>ARIMA</th><th>GARCH波动%</th><th>HMM</th></tr></thead><tbody>';
     rows.forEach(p => {
@@ -93,6 +121,32 @@
     h += "</tbody></table></div>";
     h += '<div class="muted tiny" style="margin-top:8px">统计基准 = Monte Carlo 经验分布；区间已做 LOW≤CLOSE≤HIGH 与涨跌停修正。融合是否更优见下方「对比回测」。</div>';
     $("predResults").innerHTML = h;
+    renderPredChart(rows);
+  }
+
+  // ---------------- 图表：回测对比（各模型各目标 MAE） ----------------
+  function renderCmpChart(metrics) {
+    const el = $("cmpChart"); if (!el) return;
+    if (!hasEcharts()) { el.innerHTML = '<div class="muted tiny">图表库未加载</div>'; return; }
+    const models = ["statistical_mc", "atr_baseline", "naive", "lightgbm", "xgboost", "ensemble"];
+    const present = models.filter(m => metrics[m] && metrics[m].close);
+    if (!present.length) { if (window._cmpChart) window._cmpChart.clear(); return; }
+    const getMae = (m, t) => { try { return metrics[m][t].mae; } catch (e) { return null; } };
+    if (!window._cmpChart) window._cmpChart = echarts.init(el, "dark");
+    window._cmpChart.setOption({
+      backgroundColor: "transparent",
+      tooltip: { trigger: "axis" },
+      legend: { data: ["close MAE", "high MAE", "low MAE"], textStyle: { color: "#8b97a8" } },
+      grid: { left: 56, right: 20, top: 44, bottom: 54 },
+      xAxis: { type: "category", data: present, axisLabel: { color: "#8b97a8", rotate: 20 } },
+      yAxis: { type: "value", name: "MAE", scale: true, axisLabel: { color: "#8b97a8" }, splitLine: { lineStyle: { color: "#1c2333" } } },
+      series: [
+        { name: "close MAE", type: "bar", data: present.map(m => getMae(m, "close")), itemStyle: { color: "#eab308" } },
+        { name: "high MAE", type: "bar", data: present.map(m => getMae(m, "high")), itemStyle: { color: "#ef4444" } },
+        { name: "low MAE", type: "bar", data: present.map(m => getMae(m, "low")), itemStyle: { color: "#22c55e" } }
+      ]
+    }, true);
+    window._cmpChart.resize();
   }
 
   // ---------------- 对比回测 ----------------
@@ -102,6 +156,7 @@
     const days = parseInt($("cmpDays").value || "30", 10);
     $("cmpStatus").textContent = "提交任务…(训练ML较慢，请耐心)";
     $("cmpResults").innerHTML = '<div class="loading"><span class="spinner"></span>样本外多模型回测中…</div>';
+    if (window._cmpChart) window._cmpChart.clear();
     try {
       const r = await fetch(`${API}/backtest/run`, {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -133,6 +188,7 @@
     const meta = metrics._window || {};
     h += `<div class="muted tiny" style="margin-top:6px">窗口交易日 ${num(meta.test_days)}，mc_sims ${num(meta.mc_sims)}。融合仅在样本外确实更优时才标记"是"。</div>`;
     $("cmpResults").innerHTML = h;
+    renderCmpChart(metrics);
   }
 
   // ---------------- actuals ----------------
@@ -156,6 +212,12 @@
       $("actStatus").textContent = "失败：" + e.message;
     }
   };
+
+  // 自适应
+  window.addEventListener("resize", function () {
+    try { if (window._predChart) window._predChart.resize(); } catch (e) {}
+    try { if (window._cmpChart) window._cmpChart.resize(); } catch (e) {}
+  });
 
   renderSelected();
 })();

@@ -653,3 +653,24 @@ Phase 8：完整测试与模拟运行。
 - 更长窗口 / 更多样本 / 分行业更细的稳健性检验；训练池/预测池分离、交易日历/停牌精细处理。
 - Stacking、按 HMM 状态动态权重、Brier/校准、滚动共形接入默认区间。
 - 浏览器可视化（预测区间 / 回测曲线 ECharts）。
+
+### 迭代 7（2026-12-14）：前端 ECharts 图表化（预测区间 / 回测对比）
+
+**已完成**
+- `prediction.html` 新增图表容器 `#predChart`、`#cmpChart`；`prediction.js` 新增 ECharts 渲染：
+  - **预测区间图**：逐股展示「今收 / 预测最低P50 / 预测收盘P50 / 预测最高P50」分组柱状图，直观呈现次日预测区间。
+  - **回测对比图**：对比回测后渲染各模型（statistical_mc / atr_baseline / naive / lightgbm / xgboost / ensemble）的 close / high / low MAE 分组柱状图。
+  - 窗口 resize 自适应；图表库沿用**本地托管 ECharts**（不依赖外网 CDN）。
+- 校验：`node --check` JS 语法通过；`import app.main` 通过；页面含 `#predChart` / `#cmpChart` 容器；图表逻辑基于 ECharts 标准 option。
+
+**关键文件**
+- 修改：`web/templates/prediction.html`、`web/static/js/prediction.js`
+
+**问题与解决**
+| # | 问题现象 | 原因 | 解决方案 | 状态 |
+|---|---|---|---|---|
+| 10 | 本环境 arm64 无 Chromium，无法浏览器视觉验收 | 平台不提供可用 Chromium | 以 `node --check`(JS 语法) + `import app.main` + 页面 DOM 容器/路由级校验为准；图表用 ECharts 标准 option | ✅ 规避 |
+
+**未完成 / 后续（诚实）**
+- 浏览器视觉验收（本环境受限）；actuals 也可加对照图；更长窗口回测曲线（当前对比为聚合 MAE 柱状图）。
+- Stacking、按 HMM 状态动态权重、Brier/校准、滚动共形接入默认区间；更长窗口/更多样本稳健性。
