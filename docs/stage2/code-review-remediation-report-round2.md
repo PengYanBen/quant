@@ -186,3 +186,20 @@ PREDICTION_ENABLED=0 .venv/bin/python scripts/prediction_selftest.py
 - P2-02 样本级混合为按权重抽样近似，非解析分布卷积；页面/API 文案仍如实标注 method。
 - P2-08 产物按 data_asof 精确匹配，跨日重训；未做分布式训练调度。
 - P2-09 共形校准为非平稳市场下的经验校准，不宣称无条件覆盖保证。
+
+
+---
+
+## 9. 数据源可用性修复：东方财富 K 线不可达时用腾讯前复权(qfq)兜底
+
+**现象**：预测报错「行情来源非白名单(sina)…；行情来自回退源(sina)…」。
+**根因**：本环境东方财富 `push2his` K线接口不可达(http=000，多次重试均失败)，`em_client.kline()` 回退到新浪（**未复权**），被 P1-01 严格门禁**正确地**拒绝。
+
+**修复**：
+- `em_client.kline()`：东财失败时**优先用腾讯「前复权(qfq)」日线兜底**（qfq 质量、可信），新浪未复权仅作最后兜底。
+- `data_adapter` 严格门禁：前复权白名单由 `{eastmoney}` 扩为 `{eastmoney, tencent}`；来自可信前复权源的回退**放行并记 warning**；未复权(none)/未知(unknown)源仍一律拒绝。
+- 清理旧的新浪 K 线缓存表（TTL 6h）并重启服务加载新代码。
+
+**验证**：`get_kline→source=tencent/adjust=qfq`；`load_history` ok=True；`predict_one` 端到端成功（无 error，给出预测区间）。自检新增「可信前复权回退源(tencent qfq)放行」回归用例。
+
+**边界**：腾讯 qfq 接口不含北交所(8/4/920 开头)，北交所仍走新浪未复权→被拒（安全侧）；腾讯日线约 641 根(>最小样本 250)；东财恢复后自动优先用东财主源。

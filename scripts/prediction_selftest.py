@@ -355,6 +355,14 @@ def run():
     else:
         skip("P2-01 数学特征计算", "统计依赖缺失")
 
+    # P1-01 扩展：可信前复权回退源(tencent qfq) 应放行（不再一律拒绝 fallback）
+    services_mod.get_kline = lambda *a, **k: attach(_base, source="tencent", adjust="qfq", is_fallback=True)
+    try:
+        _dt, _qt = data_adapter.load_history("600000", check_fresh=False)
+        check("P1-01 可信前复权回退源(tencent qfq) 放行", bool(_qt.ok), _qt.reason or "")
+    finally:
+        services_mod.get_kline = orig
+
     print("\n==== 结果: PASS=%d FAIL=%d SKIP=%d ====" % (_PASS, _FAIL, _SKIP))
     if _FAILS:
         print("失败项:", ", ".join(_FAILS))

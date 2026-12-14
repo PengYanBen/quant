@@ -103,6 +103,53 @@ def _sina_kline(code: str, datalen: int = 1200) -> pd.DataFrame:
     return df
 
 
+def _tencent_kline_qfq(code: str, datalen: int = 1550) -> pd.DataFrame:
+    """Fallback daily K-line from Tencent -- 前复权(qfq). Same schema as eastmoney kline.
+
+    东财 push2his 在部分网络环境不可达时，用腾讯「前复权」日线兜底（qfq 质量，可进严格预测）。
+    腾讯该接口仅支持沪深；北交所返回空 -> 交由上层（Sina 兜底 / 严格门禁拒绝）。
+    腾讯 qfqday 行格式: [date, open, close, high, low, volume, ...]。
+    """
+    sym = _sina_symbol(code)
+    if sym.startswith("bj"):
+        return pd.DataFrame()
+    url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+    params = {"param": "%s,day,,,%d,qfq" % (sym, int(datalen))}
+    r = _session.get(url, params=params, timeout=15,
+                     headers={"Referer": "https://gu.qq.com/", "User-Agent": USER_AGENT})
+    r.raise_for_status()
+    js = r.json()
+    node = (js.get("data") or {}).get(sym) or {}
+    rows = node.get("qfqday") or node.get("day") or []
+    if not rows:
+        return pd.DataFrame()
+    recs = []
+    prev_close = None
+    for it in rows:
+        try:
+            dt = str(it[0]); o = float(it[1]); c = float(it[2]); h = float(it[3]); l = float(it[4]); v = float(it[5])
+        except Exception:
+            continue
+        pc = prev_close if prev_close else o
+        recs.append({"date": dt, "open": o, "close": c, "high": h, "low": l, "volume": v,
+                     "amount": round(c * v * 100, 2),
+                     "amplitude": round((h - l) / pc * 100, 2) if pc else 0.0,
+                     "pct_chg": round((c / pc - 1) * 100, 2) if pc else 0.0,
+                     "change": round(c - pc, 3) if pc else 0.0, "turnover": float("nan")})
+        prev_close = c
+    if not recs:
+        return pd.DataFrame()
+    df = pd.DataFrame(recs)
+    df["code"] = str(code); df["name"] = ""
+    try:
+        df.attrs.update({"source": "tencent", "adjust": "qfq", "is_fallback": True,
+                         "trusted_qfq": True, "fetched_at": time.time()})
+        df.attrs["data_asof"] = str(df["date"].iloc[-1])
+    except Exception:
+        pass
+    return df
+
+
 _KLT = {"daily": 101, "weekly": 102, "monthly": 103, "60m": 60, "30m": 30, "15m": 15, "5m": 5, "1m": 1}
 
 
@@ -144,8 +191,15 @@ def kline(code: str, period: str = "daily", adjust: str = "qfq", beg: str = "0",
         except Exception:
             pass
         return df
-    # fallback to Sina when eastmoney fails / throttled (daily only)
+    # 东财不可达/限流时的日线兜底：优先腾讯「前复权(qfq)」，其次新浪「未复权」(最后兜底)
     if period == "daily":
+        if adjust in ("qfq", ""):
+            try:
+                td = _tencent_kline_qfq(code)
+                if td is not None and len(td):
+                    return td
+            except Exception:
+                pass
         try:
             sd = _sina_kline(code)
             if sd is not None and len(sd):

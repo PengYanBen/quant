@@ -114,18 +114,22 @@ def load_history(code: str, days: int | None = None, strict: bool = True, check_
     # 严格模式下：来源必须在白名单、复权必须确认为前复权、回退源一律拒绝；
     # 不再把 fallback / unknown 降级为 warning —— 否则未复权回退数据会污染预测。
     if config.PREDICTION_REQUIRE_QFQ:
-        _allowed_sources = {"eastmoney"}
+        # 白名单为「能提供前复权(qfq)」的可信源：东财为主，腾讯 qfq 为可信兜底（东财不可达时）。
+        # 未复权(none)/未知(unknown)源一律拒绝；仅「非白名单来源」的回退才拒绝。
+        _allowed_sources = {"eastmoney", "tencent"}
         adj = str(q.adjust).lower()
         if q.source in (None, "", "unknown"):
             q.issues.append("行情来源未知(source=unknown)，严格模式拒绝预测")
         elif q.source not in _allowed_sources:
-            q.issues.append("行情来源非白名单(%s)，严格模式拒绝预测" % q.source)
-        if adj in ("", "none", "unknown", "None"):
+            q.issues.append("行情来源非前复权白名单(%s)，严格模式拒绝预测" % q.source)
+        if adj in ("", "none", "unknown", "none"):
             q.issues.append("复权方式未确认/非前复权(%s)，严格模式拒绝预测" % q.adjust)
         elif adj != "qfq":
             q.issues.append("复权方式非前复权(%s)，严格模式拒绝预测" % q.adjust)
-        if q.is_fallback:
-            q.issues.append("行情来自回退源(%s)，严格模式拒绝预测（须使用东财主源前复权）" % q.source)
+        if q.is_fallback and q.source not in _allowed_sources:
+            q.issues.append("行情来自非可信回退源(%s)，严格模式拒绝预测" % q.source)
+        elif q.is_fallback and q.source in _allowed_sources:
+            q.warnings.append("行情来自可信前复权回退源(%s qfq)，已放行" % q.source)
 
     # ---- 数据新鲜度（P1-02）----
     if check_fresh and config.PREDICTION_MAX_STALE_DAYS and config.PREDICTION_MAX_STALE_DAYS > 0:
