@@ -74,6 +74,9 @@ function initECharts(){ if(!chart) chart=echarts.init(document.getElementById('c
 
 async function loadStock(code){
   code=(code||'600000').trim(); document.getElementById('codeInput').value=code;
+  // 修复：重载会清空 #chart（销毁已有 canvas），必须同步销毁旧 ECharts 实例并置空，
+  // 否则 initECharts() 因 chart 非空跳过重建，setOption 会画到已脱离 DOM 的旧画布上，页面卡在“加载中”。
+  if(chart){ try{chart.dispose();}catch(_){} chart=null; }
   document.getElementById('chart').innerHTML='<div class="loading" style="padding:60px"><span class="spinner"></span>加载K线与指标计算中…</div>';
   document.getElementById('signals').innerHTML='<div class="loading"><span class="spinner"></span>计算中…</div>';
   try{

@@ -11,7 +11,13 @@ def get_llm(strong: bool = True, temperature: float = 0.0):
     """返回一个 ChatOpenAI 实例；未配置则返回 None。"""
     if not config.llm_configured():
         return None
-    from langchain_openai import ChatOpenAI
+    try:
+        from langchain_openai import ChatOpenAI
+    except Exception as _e:  # SDK 未安装等 -> 优雅降级为无 LLM（数据版报告），不抛 500
+        import logging
+        logging.getLogger(__name__).warning(
+            "langchain_openai 不可用（请先安装 requirements-agent.txt），Agent 降级为无 LLM 数据版：%s", _e)
+        return None
 
     model = config.MODEL_STRONG if strong else config.MODEL_FAST
     return ChatOpenAI(
