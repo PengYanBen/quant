@@ -188,6 +188,7 @@ LOG_LEVEL=INFO
 
 ## 七、更新日志
 
+- **2026-12-14（Stage2 质量加固）**：依据代码审查修复 P1 问题——数据硬校验(拒绝坏 OHLC/非正价/NaN/Inf/负量额)、来源·复权·新鲜度元数据(em_client→cache→services→适配器)、按交易日涨跌停规则统一约束所有模型、Monte Carlo 概率与受约束样本同源、ML 分位单调性检查、Walk-Forward 失败透明化(有效日/覆盖率/incomplete)、区间文案改“名义 P10–P90”、对比裁定改预指定参照(规避选择偏差)、actuals 持久化、API 参数校验、受限任务线程池、自检拆核心/可选+回归用例。
 - **2026-12-14（Stage2）**：新增独立的「T+1 次日价格预测」模块（`app/prediction/`，默认关闭 `PREDICTION_ENABLED=0`）：Monte Carlo / ARIMA / GARCH / EGARCH / HMM + LightGBM / XGBoost 分位 + 静态融合；分位区间、涨跌横概率、样本外对比回测、actuals 回填、`/prediction` 页面（ECharts 图表化）；真实数据对比报告（8 票×15 日，融合尚未证明更优→保留独立模型）。设计/进度/使用/报告见 `docs/stage2/`。
 
 - **2026-12-12**：模拟交易再增强——「成交时间」改为可点选的日期时间选择控件（flatpickr，本地托管、支持手动输入），改动即自动带当日收盘价；单只股票 / 全部交易日志支持**按时间升降序排序**与**起止日期范围筛选**，并支持分页/逐条删除/清空。

@@ -3,6 +3,10 @@
 对 high/low/close 三个目标各训练 P10/25/50/75/90（每目标 5 个分位模型）。
 训练样本 = 该股历史特征(t) -> t+1 对数收益标签；预测最后一行(当前日)特征的次日。
 严格无未来泄漏（特征因果、标签仅训练用、训练集排除最后一行）。
+
+P1-05：分位数分别训练可能交叉，统一经 _common.build_price_targets 做单调重排；
+       交叉幅度超过阈值(PREDICTION_QUANTILE_CROSS_TOL)则抛 QuantileCrossError -> 标记不可用。
+P1-03：价格最终由 runner 统一施加涨跌停约束（此处不做，避免重复）。
 缺库/样本不足时 available=False，绝不伪造。
 """
 from __future__ import annotations
@@ -10,7 +14,7 @@ from __future__ import annotations
 import numpy as np
 
 from ... import feature_engineering as fe
-from .._common import assemble_targets
+from .._common import build_price_targets, QuantileCrossError
 from ... import config as pconfig
 
 _QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
@@ -34,13 +38,6 @@ def _xy(df):
     return Xtr, ytr, xpred, cur_close
 
 
-def _run_maker(make_model, name):
-    try:
-        return True
-    except Exception:
-        return False
-
-
 def run_lightgbm(df):
     try:
         import lightgbm as lgb
@@ -62,8 +59,11 @@ def run_lightgbm(df):
                 m.fit(Xtr.values, yv)
                 qmap[q] = float(m.predict(xpred.values)[0])
             preds[tgt] = qmap
-        return {"available": True, "targets": assemble_targets(preds, cur_close),
-                "n_train": int(len(Xtr))}
+        targets, qmeta = build_price_targets(preds, cur_close,
+                                             cross_tol=getattr(pconfig, "PREDICTION_QUANTILE_CROSS_TOL", 0.05))
+        return {"available": True, "targets": targets, "n_train": int(len(Xtr)), "quantile_check": qmeta}
+    except QuantileCrossError as e:
+        return {"available": False, "error": str(e), "low_confidence": True}
     except Exception as e:
         return {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
 
@@ -84,8 +84,8 @@ def run_xgboost(df):
             for q in _QUANTILES:
                 try:
                     m = xgb.XGBRegressor(objective="reg:quantileerror", quantile_alpha=q,
-                                         n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120), max_depth=3, learning_rate=0.05,
-                                         subsample=0.8, colsample_bytree=0.8,
+                                         n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120), max_depth=3,
+                                         learning_rate=0.05, subsample=0.8, colsample_bytree=0.8,
                                          random_state=42, verbosity=0)
                 except TypeError:
                     # 老版本回退
@@ -94,7 +94,10 @@ def run_xgboost(df):
                 m.fit(Xtr.values, yv)
                 qmap[q] = float(m.predict(xpred.values)[0])
             preds[tgt] = qmap
-        return {"available": True, "targets": assemble_targets(preds, cur_close),
-                "n_train": int(len(Xtr))}
+        targets, qmeta = build_price_targets(preds, cur_close,
+                                             cross_tol=getattr(pconfig, "PREDICTION_QUANTILE_CROSS_TOL", 0.05))
+        return {"available": True, "targets": targets, "n_train": int(len(Xtr)), "quantile_check": qmeta}
+    except QuantileCrossError as e:
+        return {"available": False, "error": str(e), "low_confidence": True}
     except Exception as e:
         return {"available": False, "error": "%s: %s" % (type(e).__name__, e)}

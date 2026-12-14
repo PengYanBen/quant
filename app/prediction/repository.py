@@ -27,6 +27,13 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS backtests(
             id TEXT PRIMARY KEY, code TEXT, created REAL, status TEXT,
             params TEXT, metrics TEXT, error TEXT)""")
+        # P2-06：持久化的预测兑现记录（按 code+asof 幂等，避免重复预测污染统计）
+        c.execute("""CREATE TABLE IF NOT EXISTS actuals(
+            code TEXT, asof TEXT, prediction_id TEXT, actual_date TEXT,
+            actual TEXT, pred_close_p50 REAL, close_abs_err REAL, close_in_80 INTEGER,
+            interval_type TEXT, created REAL, updated REAL,
+            PRIMARY KEY(code, asof))""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_pred_code_asof ON predictions(code, asof)")
     _inited[0] = True
 
 
@@ -37,6 +44,14 @@ def _ensure():
 
 def new_id(prefix: str) -> str:
     return prefix + "-" + uuid.uuid4().hex[:12]
+
+
+def _clamp_limit(limit, lo=1, hi=200):
+    try:
+        limit = int(limit)
+    except Exception:
+        return 50
+    return max(lo, min(hi, limit))
 
 
 # ---------------- predictions ----------------
@@ -55,6 +70,7 @@ def save_prediction(p: dict) -> str:
 
 def list_predictions(limit: int = 50) -> list:
     _ensure()
+    limit = _clamp_limit(limit)
     with _lock, _conn() as c:
         rows = c.execute("SELECT id,code,asof,model,created,payload FROM predictions "
                          "ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
@@ -76,6 +92,22 @@ def get_prediction(pid: str):
     with _lock, _conn() as c:
         r = c.execute("SELECT payload FROM predictions WHERE id=?", (pid,)).fetchone()
     return json.loads(r[0]) if r else None
+
+
+def list_predictions_full(limit: int = 20) -> list:
+    """返回完整预测 payload（供 /actuals 回填真实值使用）。"""
+    _ensure()
+    limit = _clamp_limit(limit)
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT payload FROM predictions ORDER BY created DESC LIMIT ?",
+                         (limit,)).fetchall()
+    out = []
+    for r in rows:
+        try:
+            out.append(json.loads(r[0]))
+        except Exception:
+            pass
+    return out
 
 
 # ---------------- tasks ----------------
@@ -120,6 +152,14 @@ def get_task(tid):
             "updated": r[4], "error": r[5], "result": result}
 
 
+def mark_stale_tasks():
+    """P2-04：服务启动时把上次遗留的 pending/running 任务标记为 interrupted（不永久卡住）。"""
+    _ensure()
+    with _lock, _conn() as c:
+        c.execute("UPDATE tasks SET status='interrupted', updated=? "
+                  "WHERE status IN ('pending','running')", (time.time(),))
+
+
 # ---------------- backtests ----------------
 def save_backtest(bid, code, status, params, metrics, error=None):
     _ensure()
@@ -134,6 +174,7 @@ def save_backtest(bid, code, status, params, metrics, error=None):
 
 def list_backtests(limit: int = 50) -> list:
     _ensure()
+    limit = _clamp_limit(limit)
     with _lock, _conn() as c:
         rows = c.execute("SELECT id,code,created,status,metrics FROM backtests "
                          "ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
@@ -147,16 +188,40 @@ def list_backtests(limit: int = 50) -> list:
     return out
 
 
-def list_predictions_full(limit: int = 20) -> list:
-    """返回完整预测 payload（供 /actuals 回填真实值使用）。"""
+# ---------------- actuals（P2-06 持久化兑现记录）----------------
+def upsert_actual(code, asof, prediction_id, actual_date, actual, pred_close_p50,
+                  close_abs_err, close_in_80, interval_type="nominal_p10_p90"):
     _ensure()
+    now = time.time()
     with _lock, _conn() as c:
-        rows = c.execute("SELECT payload FROM predictions ORDER BY created DESC LIMIT ?",
-                         (limit,)).fetchall()
+        c.execute("""INSERT INTO actuals(code,asof,prediction_id,actual_date,actual,pred_close_p50,
+                     close_abs_err,close_in_80,interval_type,created,updated)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(code,asof) DO UPDATE SET
+                     prediction_id=excluded.prediction_id, actual_date=excluded.actual_date,
+                     actual=excluded.actual, pred_close_p50=excluded.pred_close_p50,
+                     close_abs_err=excluded.close_abs_err, close_in_80=excluded.close_in_80,
+                     interval_type=excluded.interval_type, updated=excluded.updated""",
+                  (code, asof, prediction_id, actual_date,
+                   json.dumps(actual, ensure_ascii=False, default=str),
+                   pred_close_p50, close_abs_err, int(bool(close_in_80)), interval_type,
+                   now, now))
+
+
+def list_actuals(limit: int = 50) -> list:
+    _ensure()
+    limit = _clamp_limit(limit)
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT code,asof,prediction_id,actual_date,actual,pred_close_p50,"
+                         "close_abs_err,close_in_80,interval_type,updated FROM actuals "
+                         "ORDER BY asof DESC, code LIMIT ?", (limit,)).fetchall()
     out = []
     for r in rows:
         try:
-            out.append(json.loads(r[0]))
+            actual = json.loads(r[4]) if r[4] else None
         except Exception:
-            pass
+            actual = None
+        out.append({"code": r[0], "asof": r[1], "prediction_id": r[2], "actual_date": r[3],
+                    "actual": actual, "pred_close_p50": r[5], "close_abs_err": r[6],
+                    "close_in_80": bool(r[7]), "interval_type": r[8], "updated": r[9]})
     return out

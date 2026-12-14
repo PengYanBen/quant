@@ -8,14 +8,22 @@ from typing import List, Optional, Dict, Any
 
 @dataclass
 class DataQuality:
-    """数据质量与来源报告（训练/预测前必产出）。"""
+    """数据质量与来源报告（训练/预测前必产出）。
+
+    P1-02：补充来源/复权/新鲜度元数据（由 services.get_kline 的 attrs 传入）。
+    issues   = 致命问题（任一存在即 ok=False，拒绝预测）
+    warnings = 提示性问题（不阻断）
+    """
     code: str
     ok: bool
     n_days: int = 0
     date_min: Optional[str] = None
     date_max: Optional[str] = None
-    source: str = "eastmoney"
-    adjust: str = "qfq"
+    source: str = "unknown"
+    adjust: str = "unknown"
+    is_fallback: bool = False
+    cache_age_seconds: Optional[float] = None
+    data_asof: Optional[str] = None
     issues: List[str] = field(default_factory=list)      # 严重问题（可导致拒绝）
     warnings: List[str] = field(default_factory=list)    # 提示性问题
     reason: Optional[str] = None                          # 不可用时的原因
@@ -33,7 +41,7 @@ class PriceTarget:
     p50: Optional[float] = None
     p75: Optional[float] = None
     p90: Optional[float] = None
-    interval_80: Optional[List[float]] = None   # [p10, p90]
+    interval_80: Optional[List[float]] = None   # [p10, p90] —— 名义 P10–P90（未经共形校准）
     interval_50: Optional[List[float]] = None   # [p25, p75]
 
     def to_dict(self) -> dict:
@@ -65,7 +73,7 @@ class PredictionResult:
 class TaskInfo:
     id: str
     type: str
-    status: str                       # pending / running / done / error
+    status: str                       # pending / running / done / error / interrupted
     created: float
     updated: float
     error: Optional[str] = None

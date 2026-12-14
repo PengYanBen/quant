@@ -2,7 +2,11 @@
 
 Everything the web layer shows is read from here, so a throttled upstream never
 breaks the UI. Tables are created on demand via pandas.to_sql.
+
+P1-02：save_df 支持附带 DataFrame 来源/复权/新鲜度等元数据(meta)，供预测适配器读取，
+       避免"回退到未复权源却仍被标记为东财前复权"。
 """
+import json
 import sqlite3
 import threading
 import time
@@ -28,14 +32,20 @@ def _sanitize(name: str) -> str:
     return "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in name)
 
 
-def save_df(name: str, df: pd.DataFrame):
-    """Store a DataFrame (replaces existing table) and stamp its fetch time."""
+def save_df(name: str, df: pd.DataFrame, meta: dict = None):
+    """Store a DataFrame (replaces existing table) and stamp its fetch time.
+
+    meta：可选的来源/复权/新鲜度等元数据（JSON 存储，供 data_adapter 读取）。
+    """
     name = _sanitize(name)
     with _lock:
         with _conn() as c:
             df.to_sql(name, c, if_exists="replace", index=False)
             c.execute("INSERT OR REPLACE INTO _cache_meta(name, ts, rows) VALUES (?,?,?)",
                       (name, time.time(), int(len(df))))
+            if meta is not None:
+                c.execute("INSERT OR REPLACE INTO _kv(k, v) VALUES (?,?)",
+                          ("dfmeta:" + name, json.dumps(meta, ensure_ascii=False, default=str)))
 
 
 def load_df(name: str):
@@ -48,6 +58,20 @@ def load_df(name: str):
                 return df
             except Exception:
                 return None
+
+
+def get_meta(name: str) -> dict:
+    """Return stored DataFrame metadata dict (or {})."""
+    name = _sanitize(name)
+    with _lock:
+        with _conn() as c:
+            row = c.execute("SELECT v FROM _kv WHERE k=?", ("dfmeta:" + name,)).fetchone()
+    if not row:
+        return {}
+    try:
+        return json.loads(row[0])
+    except Exception:
+        return {}
 
 
 def age(name: str):

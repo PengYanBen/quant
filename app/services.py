@@ -45,11 +45,23 @@ def _bg_refresh_spot():
             _inflight.discard("spot")
 
 
+def _kline_meta(code, period, adjust, df):
+    meta = {"source": getattr(df, "attrs", {}).get("source"),
+            "adjust": adjust,
+            "is_fallback": getattr(df, "attrs", {}).get("is_fallback", False),
+            "fetched_at": time.time()}
+    try:
+        meta["data_asof"] = str(df["date"].iloc[-1]) if len(df) else None
+    except Exception:
+        meta["data_asof"] = None
+    return meta
+
+
 def _bg_refresh_kline(code, period, adjust, table):
     try:
         new = em_client.kline(code, period=period, adjust=adjust)
         if new is not None and len(new):
-            cache.save_df(table, new)
+            cache.save_df(table, new, _kline_meta(code, period, adjust, new))
     except Exception:
         pass
     finally:
@@ -90,7 +102,11 @@ def get_spot(force=False) -> pd.DataFrame:
 
 
 def get_kline(code, days=DEFAULT_KLINE_DAYS, period="daily", adjust="qfq", force=False) -> pd.DataFrame:
-    """Stale-while-revalidate: cached bars return instantly; miss triggers a blocking fetch."""
+    """Stale-while-revalidate: cached bars return instantly; miss triggers a blocking fetch.
+
+    P1-02：返回的 DataFrame.attrs 携带行情来源/复权/新鲜度元数据(source/adjust/is_fallback/
+    cache_age_seconds/data_asof)，供预测适配器判断数据可信度，避免"回退到未复权源仍标记为东财qfq"。
+    """
     table = f"kline_{code}_{period}_{adjust or 'none'}"
     df, fresh = cache.get_df(table, TTL_KLINE)
     if df is not None and len(df) and not force:
@@ -99,17 +115,27 @@ def get_kline(code, days=DEFAULT_KLINE_DAYS, period="daily", adjust="qfq", force
                 if table not in _inflight:
                     _inflight.add(table)
                     threading.Thread(target=_bg_refresh_kline, args=(code, period, adjust, table), daemon=True).start()
-        return df.tail(days).reset_index(drop=True)
+        out = df.tail(days).reset_index(drop=True)
+        meta = dict(cache.get_meta(table) or {})
+        meta.setdefault("adjust", adjust)
+        meta["cache_age_seconds"] = cache.age(table)
+        meta["from_cache"] = True
+        out.attrs.update(meta)
+        return out
     try:
         new = em_client.kline(code, period=period, adjust=adjust)
         if new is not None and len(new):
-            cache.save_df(table, new)
+            cache.save_df(table, new, _kline_meta(code, period, adjust, new))
             df = new
     except Exception:
         pass
     if df is None:
         return pd.DataFrame()
-    return df.tail(days).reset_index(drop=True)
+    out = df.tail(days).reset_index(drop=True)
+    meta = _kline_meta(code, period, adjust, df)
+    meta["from_cache"] = False
+    out.attrs.update(meta)
+    return out
 
 
 def stock_name(code) -> str:

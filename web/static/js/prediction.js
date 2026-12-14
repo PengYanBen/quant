@@ -93,15 +93,16 @@
     const rows = (result && result.results) || [];
     if (!rows.length) { $("predResults").innerHTML = '<div class="muted">无结果</div>'; return; }
     let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th>数据截止</th><th>今收</th>' +
-      '<th>收盘(P10/P50/P90)</th><th>最高(P50)</th><th>最低(P50)</th><th>涨/跌/横</th><th>状态</th></tr></thead><tbody>';
+      '<th>收盘(P10/P50/P90·名义)</th><th>最高(P50)</th><th>最低(P50)</th><th>涨/跌/横</th><th>主模型</th><th>状态</th></tr></thead><tbody>';
     rows.forEach(p => {
       const t = p.targets || {};
       const c = t.close || {}, hi = t.high || {}, lo = t.low || {}, pr = p.probabilities || {};
       const st = p.error ? `<span class="down">${esc(p.error)}</span>` : `<span class="up">OK</span>`;
+      const pm = p.error ? '-' : esc(p.primary_model || 'statistical_baseline');
       h += `<tr><td>${esc(p.code)}</td><td>${esc(p.name)}</td><td>${esc(p.asof)}</td><td>${num(p.current_close)}</td>` +
         `<td>${num(c.p10)} / <b>${num(c.p50)}</b> / ${num(c.p90)}</td>` +
         `<td>${num(hi.p50)}</td><td>${num(lo.p50)}</td>` +
-        `<td>${pct(pr.up)} / ${pct(pr.down)} / ${pct(pr.flat)}</td><td>${st}</td></tr>`;
+        `<td>${pct(pr.up)} / ${pct(pr.down)} / ${pct(pr.flat)}</td><td>${pm}</td><td>${st}</td></tr>`;
     });
     h += "</tbody></table></div>";
 
@@ -113,13 +114,13 @@
       const ens = p.ensemble_targets && p.ensemble_targets.close ? p.ensemble_targets.close.p50 : mclose(mo.ensemble);
       const arima = (mo.arima && mo.arima.available) ? mo.arima.next_close : null;
       const garch = (mo.garch && mo.garch.available) ? mo.garch.cond_vol_pct : null;
-      const hmm = (mo.hmm && mo.hmm.available) ? ('S' + mo.hmm.latest_state) : null;
+      const hmm = (mo.hmm && mo.hmm.available) ? ('S' + mo.hmm.latest_state + '(隐状态)') : null;
       h += `<tr><td>${esc(p.code)}</td><td>${num(mclose(mo.statistical_mc))}</td>` +
         `<td>${num(mclose(mo.lightgbm))}</td><td>${num(mclose(mo.xgboost))}</td>` +
         `<td><b>${num(ens)}</b></td><td>${num(arima)}</td><td>${garch == null ? '-' : num(garch)}</td><td>${esc(hmm || '-')}</td></tr>`;
     });
     h += "</tbody></table></div>";
-    h += '<div class="muted tiny" style="margin-top:8px">统计基准 = Monte Carlo 经验分布；区间已做 LOW≤CLOSE≤HIGH 与涨跌停修正。融合是否更优见下方「对比回测」。</div>';
+    h += '<div class="muted tiny" style="margin-top:8px">当前主结果 = 统计基准（Monte Carlo 经验分布）；ML/融合未证明更优，仅作并列候选。区间为<b>名义 P10–P90</b>（未经共形校准），已做 LOW≤CLOSE≤HIGH 与涨跌停修正。融合是否更优见下方「对比回测」。</div>';
     $("predResults").innerHTML = h;
     renderPredChart(rows);
   }
@@ -175,18 +176,22 @@
   function renderCompare(metrics) {
     if (metrics.error) { $("cmpResults").innerHTML = '<div class="err">' + esc(metrics.error) + "</div>"; return; }
     const v = metrics._verdict || {};
-    let h = '<div class="table-wrap"><table><thead><tr><th>目标</th><th>最佳模型</th><th>最佳独立</th><th>融合更优?</th><th>各模型 MAE</th></tr></thead><tbody>';
+    const w = metrics._window || {};
+    let h = '<div class="table-wrap"><table><thead><tr><th>目标</th><th>参照独立基准</th><th>共同有效日</th><th>融合 vs 参照</th><th>各模型 MAE(共同日)</th><th>描述性最佳</th></tr></thead><tbody>';
     ["high", "low", "close"].forEach(t => {
       const vv = v[t]; if (!vv) return;
-      const fb = vv.fusion_better === true ? '<span class="up">是(有样本外证据)</span>'
-        : (vv.fusion_better === false ? '<span class="down">否</span>' : '<span class="muted">未定</span>');
+      const ref = vv.reference_independent || w.reference_model || "-";
+      const fb = vv.fusion_better === true ? '<span class="up">融合更优</span>'
+        : (vv.fusion_better === false ? '<span class="down">未更优(保留独立)</span>' : '<span class="muted">未定</span>');
       const scores = Object.keys(vv.scores || {}).map(k => esc(k) + ':' + num(vv.scores[k])).join(' / ');
-      h += `<tr><td>${t}</td><td><b>${esc(vv.best_model)}</b></td><td>${esc(vv.best_independent)}</td><td>${fb}</td><td class="muted tiny">${scores}</td></tr>`;
+      h += `<tr><td>${t}</td><td>${esc(ref)}</td><td>${num(vv.n_common)}</td><td>${fb}</td>` +
+        `<td class="muted tiny">${scores}</td><td>${esc(vv.best_model)}</td></tr>`;
     });
     h += "</tbody></table></div>";
     ["high", "low", "close"].forEach(t => { if (v[t] && v[t].conclusion) h += `<div class="muted tiny" style="margin-top:4px">${t}: ${esc(v[t].conclusion)}</div>`; });
-    const meta = metrics._window || {};
-    h += `<div class="muted tiny" style="margin-top:6px">窗口交易日 ${num(meta.test_days)}，mc_sims ${num(meta.mc_sims)}。融合仅在样本外确实更优时才标记"是"。</div>`;
+    const cd = w.common_dates || {};
+    h += `<div class="muted tiny" style="margin-top:6px">计划 ${num(w.planned_days)} 日；共同有效日 high/low/close = ${num(cd.high)}/${num(cd.low)}/${num(cd.close)}；参照基准 ${esc(w.reference_model || '-')}；mc_sims ${num(w.mc_sims)}。</div>`;
+    h += '<div class="muted tiny" style="margin-top:2px">方法：融合的优劣以“预指定独立基准”为对照（避免在测试集上挑最佳→选择偏差）；“描述性最佳”仅作排名参考，不作统计证据。</div>';
     $("cmpResults").innerHTML = h;
     renderCmpChart(metrics);
   }
@@ -198,14 +203,15 @@
       const r = await fetch(`${API}/actuals?limit=20`).then(x => x.json());
       const arr = r.actuals || [];
       if (!arr.length) { $("actualsResults").innerHTML = '<div class="muted tiny">暂无可回填的预测（次日行情未出现或尚无预测记录）。</div>'; $("actStatus").textContent = ""; return; }
-      let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>预测asof</th><th>实际日</th><th>实际收盘</th><th>预测P50</th><th>收盘误差</th><th>落入80%区间</th></tr></thead><tbody>';
+      let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>预测asof</th><th>实际日</th><th>实际收盘</th><th>预测P50</th><th>收盘误差</th><th>落入名义P10–P90</th></tr></thead><tbody>';
       arr.forEach(a => {
         const act = a.actual || {};
         h += `<tr><td>${esc(a.code)}</td><td>${esc(a.asof)}</td><td>${esc(a.actual_date)}</td>` +
           `<td>${num(act.close)}</td><td>${num(a.pred_close_p50)}</td><td>${num(a.close_abs_err)}</td>` +
-          `<td>${a.close_in_80_range ? '<span class="up">是</span>' : '<span class="down">否</span>'}</td></tr>`;
+          `<td>${a.close_in_80 ? '<span class="up">是</span>' : '<span class="down">否</span>'}</td></tr>`;
       });
       h += "</tbody></table></div>";
+      h += '<div class="muted tiny" style="margin-top:6px">区间为<b>名义 P10–P90</b>（尚未经共形校准为实证 80% 覆盖）；命中率为历史经验统计，非无条件保证。</div>';
       $("actualsResults").innerHTML = h;
       $("actStatus").textContent = "共 " + arr.length + " 条";
     } catch (e) {

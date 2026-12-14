@@ -3,10 +3,9 @@
 每个历史预测日 t：仅用 df[:t+1]（当时可见数据）预测 t+1 的 high/low/close，
 与真实值比较；严格时间隔离，无未来泄漏。
 
-指标：
-- 点估计(P50)：MAE / RMSE / NMAE / 方向准确率(收盘)。
-- 区间(statistical_mc 分位)：Pinball Loss / P10-P90 覆盖率 / P25-P75 覆盖率 / 平均区间宽度。
-（LightGBM/XGBoost/融合的 walk-forward 全量对比为后续增量，不在本版循环内以控时。）
+P1-06：显式记录 attempted/succeeded/skipped（失败日期+原因），
+       _meta 区分「计划测试日」与「有效预测数」；有效样本不足则 status=incomplete。
+指标：点估计(P50) MAE/RMSE/NMAE/方向准确率；区间 Pinball/覆盖率/宽度。
 """
 from __future__ import annotations
 
@@ -74,6 +73,10 @@ def run_backtest(code: str, days=None, mc_sims=2000):
           for m in ("statistical_mc", "atr_baseline", "naive")}
     qr = {"high": [], "low": [], "close": []}   # mc 分位记录
 
+    planned = n - 1 - start
+    succeeded = 0
+    skipped = []
+
     for t in range(start, n - 1):
         sub = d.iloc[:t + 1]
         cur = float(d["close"].iloc[t])
@@ -82,8 +85,11 @@ def run_backtest(code: str, days=None, mc_sims=2000):
                "close": float(d["close"].iloc[t + 1])}
         try:
             r = predict_statistical(sub, code, mc_sims=mc_sims)
-        except Exception:
+        except Exception as e:  # noqa  (P1-06：不再静默 continue，记录失败)
+            skipped.append({"date": str(d["date"].iloc[t + 1]),
+                            "reason": "%s: %s" % (type(e).__name__, e)})
             continue
+        succeeded += 1
         for tgt in ("high", "low", "close"):
             pt["statistical_mc"][tgt].append((r["targets"][tgt]["p50"], act[tgt]))
             qr[tgt].append((act[tgt], r["targets"][tgt]))
@@ -108,10 +114,17 @@ def run_backtest(code: str, days=None, mc_sims=2000):
             tot = sum(1 for p, a in dirs if p != 0)
             mm["dir_acc"] = round(corr / tot, 4) if tot else None
         metrics[m] = mm
-    # mc 分位指标
     for tgt in ("high", "low", "close"):
         metrics["statistical_mc"][tgt].update(_quant_metrics(qr[tgt]))
 
-    metrics["_meta"] = {"test_days": int(n - 1 - start), "mc_sims": mc_sims}
-    repository.save_backtest(bid, code, "done", {"days": days, "mc_sims": mc_sims}, metrics)
-    return {"id": bid, "code": code, "status": "done", "metrics": metrics}
+    coverage = round(succeeded / planned, 4) if planned else 0.0
+    incomplete = succeeded < config.PREDICTION_MIN_BACKTEST_VALID
+    metrics["_meta"] = {
+        "planned_days": int(planned), "valid_days": int(succeeded),
+        "coverage": coverage, "mc_sims": mc_sims,
+        "skipped_count": len(skipped), "skipped": skipped[:50],
+        "incomplete": bool(incomplete),
+    }
+    status = "incomplete" if incomplete else "done"
+    repository.save_backtest(bid, code, status, {"days": days, "mc_sims": mc_sims}, metrics)
+    return {"id": bid, "code": code, "status": status, "metrics": metrics}

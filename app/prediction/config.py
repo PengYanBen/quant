@@ -61,6 +61,25 @@ PREDICTION_FLAT_THRESHOLD = _f("PREDICTION_FLAT_THRESHOLD", 0.005)
 
 # ---- 回测默认回看交易日数 ----
 PREDICTION_BACKTEST_DAYS = _i("PREDICTION_BACKTEST_DAYS", 120)
+PREDICTION_MAX_BACKTEST_DAYS = _i("PREDICTION_MAX_BACKTEST_DAYS", 250)   # 回测天数上限
+PREDICTION_MAX_HISTORY_DAYS = _i("PREDICTION_MAX_HISTORY_DAYS", 5000)    # 历史窗口上限
+PREDICTION_MIN_BACKTEST_VALID = _i("PREDICTION_MIN_BACKTEST_VALID", 5)   # 回测有效预测最少条数(<则incomplete)
+
+# ---- 数据可信度门禁（P1-01 / P1-02）----
+# 严格要求前复权(qfq)：非 qfq 复权口径时拒绝预测（可用 .env 放宽做离线实验）
+PREDICTION_REQUIRE_QFQ = _b("PREDICTION_REQUIRE_QFQ", True)
+# 行情最大陈旧天数（按 data_asof 与今天比较，日历日）；0=不检查
+PREDICTION_MAX_STALE_DAYS = _i("PREDICTION_MAX_STALE_DAYS", 15)
+
+# ---- 分位数单调性（P1-05）----
+# 相邻分位交叉幅度(相对现价)超过该阈值 → 判定该模型不可用（不静默修正）；以下则做单调重排
+PREDICTION_QUANTILE_CROSS_TOL = _f("PREDICTION_QUANTILE_CROSS_TOL", 0.05)
+
+# ---- 融合优劣裁定的「预指定」独立参照（P1-08：避免在测试集上挑最佳造成选择偏差）----
+PREDICTION_REFERENCE_MODEL = _s("PREDICTION_REFERENCE_MODEL", "statistical_mc")
+
+# ---- 后台任务并发上限（P2-04：受限执行池，避免无上限线程）----
+PREDICTION_TASK_MAX_WORKERS = _i("PREDICTION_TASK_MAX_WORKERS", 4)
 
 
 def _ensure_dirs():
@@ -84,4 +103,8 @@ def summary() -> dict:
         "mc_sims": PREDICTION_MC_SIMS,
         "max_stocks": PREDICTION_MAX_STOCKS,
         "flat_threshold": PREDICTION_FLAT_THRESHOLD,
+        "require_qfq": PREDICTION_REQUIRE_QFQ,
+        "max_stale_days": PREDICTION_MAX_STALE_DAYS,
+        "reference_model": PREDICTION_REFERENCE_MODEL,
+        "task_max_workers": PREDICTION_TASK_MAX_WORKERS,
     }

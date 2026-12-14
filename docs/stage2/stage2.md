@@ -674,3 +674,38 @@ Phase 8：完整测试与模拟运行。
 **未完成 / 后续（诚实）**
 - 浏览器视觉验收（本环境受限）；actuals 也可加对照图；更长窗口回测曲线（当前对比为聚合 MAE 柱状图）。
 - Stacking、按 HMM 状态动态权重、Brier/校准、滚动共形接入默认区间；更长窗口/更多样本稳健性。
+
+### 迭代 8（2026-12-14）：依据代码审查报告（quant_code_review_2026-12-14）的 P1 质量加固 + 部分 P2
+
+> 目标：按审查报告“第一批 P1”整改，把预测从“可运行原型”向“结果可信”推进。不新增算法，聚焦数据可信、约束正确、回测可信。
+
+**已完成（P1）**
+- **P1-01 数据硬校验**：`data_adapter.load_history` 区分 issues(致命)/warnings；非正价格、OHLC 关系错误、Inf/NaN、负量额、缺列一律 `ok=False` 拒绝预测，不自动“修复”价格关系；`strict` 参数不再形同虚设。
+- **P1-02 来源/复权/新鲜度元数据**：`em_client.kline` 在返回 DF 上写 `attrs(source/adjust/is_fallback/fetched_at/data_asof)`；`cache` 支持 `save_df(...,meta)`/`get_meta`；`services.get_kline` 透传 attrs(+cache_age)；适配器据此拒绝非 qfq、回退源未复权、数据陈旧。
+- **P1-03 交易规则统一约束**：新增 `trading_rules.py`（板块 10/20/30% + ST/IPO/退市状态，rule_id 版本化）；`_common.finalize_targets` 统一施加涨跌停于**所有**模型(统计/ML/融合)。
+- **P1-04 MC 概率与受约束样本同源**：先对每条模拟路径施加涨跌停约束，再从同一份受约束样本计算分位与涨/跌/横概率。
+- **P1-05 ML 分位单调性**：`build_price_targets` 做单调重排，交叉超 `PREDICTION_QUANTILE_CROSS_TOL` 抛 `QuantileCrossError`→模型标不可用（不静默修正）。
+- **P1-06 回测透明化**：walk-forward / compare 记录 planned/valid/skipped(+原因)/coverage，`_meta.valid_days`；有效样本不足→`status=incomplete`；compare 主对比用各模型**共同成功日期**。
+- **P1-07 区间文案**：UI/API 统一标注“名义 P10–P90（未经共形校准）”，不再宣称已校准 80% 覆盖。
+- **P1-08 对比裁定去偏**：融合优劣以**预指定独立基准**（`PREDICTION_REFERENCE_MODEL`，默认 statistical_mc）为对照，不在测试窗口挑最佳独立模型；报告改 NMAE 跨股票口径 + “探索性小样本”标注。
+
+**已完成（P2 部分）**
+- **P2-01**：预测记录显式 `primary_model=statistical_baseline`，前端主表显示“主模型”。
+- **P2-04**：`service` 用受限 `ThreadPoolExecutor`(`PREDICTION_TASK_MAX_WORKERS`)；启动时 `mark_stale_tasks` 把遗留 pending/running 标 `interrupted`。
+- **P2-06**：新增 `actuals` 表，`/actuals` upsert(按 code+asof 幂等) 并返回持久记录。
+- **P2-07**：API 校验 6 位代码、去重、数量/天数/limit 范围，错误 4xx 前置返回。
+- **P2-08**：自检拆 `core`(主依赖必过) / `optional`(缺依赖 SKIP)；新增 P1 回归用例(T01–T10 等)。
+
+**关键文件**
+- 新增：`app/prediction/trading_rules.py`
+- 修改：`config / schemas / data_adapter / repository / service / api`、`models/_common / runner / statistical/baseline / machine_learning/gbdt / ensemble/ensemble`、`backtest/walk_forward / compare`、`app/em_client.py`、`app/services.py`、`app/cache.py`、`web/static/js/prediction.js`、`scripts/prediction_selftest.py`、`scripts/prediction_compare_report.py`、`docs/stage2/usage.md`、`docs/stage2/comparison-report.md`
+
+**自检结果**
+- `scripts/prediction_selftest.py`：**PASS=46 FAIL=0 SKIP=7**（SKIP 为未安装的可选 ML 依赖，按设计跳过不算失败）。覆盖：数据门禁(T01–T05)、分位交叉(T07)、概率同源、涨跌停统一、回测透明化、共形、关闭隔离、API 前缀、repository actuals、trading_rules 板块/ST/IPO。
+
+**未完成 / 后续（诚实，第二批 P2 与 P3）**
+- P2-02 融合改“分布/CDF 混合”（当前为分位点加权，已如实标注，非严格分布混合）。
+- P2-03 HMM 状态语义映射 + 次日状态转移概率（当前仅隐状态编号）。
+- P2-05 训练与推理分离、模型产物持久化复用（`/models/train` 仍 501）。
+- P2-09 预测写接口鉴权/限流（当前仅本机使用；CORS 非鉴权）。
+- P3 结构化日志、DB 索引/清理、模型注册表版本化；可选 ML 依赖在本环境因 xgboost→nvidia-nccl(336MB) 下载未完成，故 optional 组运行时为 SKIP（代码层与核心路径已验证）。

@@ -137,12 +137,24 @@ def kline(code: str, period: str = "daily", adjust: str = "qfq", beg: str = "0",
     except Exception:
         df = None
     if df is not None and len(df):
+        try:
+            df.attrs.update({"source": "eastmoney", "adjust": adjust,
+                             "is_fallback": False, "fetched_at": time.time()})
+            df.attrs["data_asof"] = str(df["date"].iloc[-1])
+        except Exception:
+            pass
         return df
     # fallback to Sina when eastmoney fails / throttled (daily only)
     if period == "daily":
         try:
             sd = _sina_kline(code)
             if sd is not None and len(sd):
+                try:
+                    sd.attrs.update({"source": "sina", "adjust": "none",
+                                     "is_fallback": True, "fetched_at": time.time()})
+                    sd.attrs["data_asof"] = str(sd["date"].iloc[-1])
+                except Exception:
+                    pass
                 return sd
         except Exception:
             pass
