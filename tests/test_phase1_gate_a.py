@@ -24,7 +24,8 @@ from app.prediction import feature_snapshot as fsnap
 DEFAULT_FV = fsnap.feature_schema_version()
 CAL_INFO = {"source": "test", "authoritative": True}
 CAL_VERSIONS = {"test": {"version": "test", "source": "test", "coverage_start": "2018-01-01",
-                         "coverage_end": "2027-12-31", "authoritative": 1}}
+                         "coverage_end": "2027-12-31", "authoritative": 1,
+                         "fetched_at": "2020-01-01T00:00:00"}}
 
 
 def _ident(seed):
@@ -45,11 +46,12 @@ def mk_label(symbol, anchor, horizon="T+1", status="mature", target=None, avail=
 
 def mk_snap(symbol, anchor, sdv, fv=None, avail=None, values=None, snapshot_id=None):
     fv = DEFAULT_FV if fv is None else fv
+    vals = values if values is not None else {"close": 10.0}
+    avail_ts = avail or (anchor + "T15:00:00+08:00")
     return {"snapshot_id": snapshot_id or ("S_%s_%s_%s" % (symbol, anchor, fv)),
             "symbol": symbol, "anchor_date": anchor, "feature_version": fv,
-            "source_data_version": sdv,
-            "available_at": avail or (anchor + "T15:00:00+08:00"),
-            "feature_values": values if values is not None else {"close": 10.0}}
+            "source_data_version": sdv, "available_at": avail_ts, "feature_values": vals,
+            "feature_quality": {"per_feature_available_at": {k: avail_ts for k in vals}}}
 
 
 def mk_data(symbol, full_hash, snapshot_id=None):
@@ -198,7 +200,7 @@ def db(tmp_path, monkeypatch):
     phase1_store.init_phase1_tables()
     # 安装确定性权威日历并落库版本（否则 store 构建器读到实时日历会因非权威而正确拒绝样本）
     days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2019-01-01", "2027-12-31")]
-    tcal.set_calendar_for_test(days)
+    tcal.set_calendar_for_test(days, fetched_at="2020-01-01T00:00:00")
     phase1_store.save_calendar_version(tcal.calendar_info())
     yield phase1_store
     tcal._reset_for_test()

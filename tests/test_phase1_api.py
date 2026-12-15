@@ -65,7 +65,7 @@ def ctx(tmp_path, monkeypatch):
     monkeypatch.setattr(pcfg, "PREDICTION_DB_PATH", str(tmp_path / "p.db"))
     phase1_store._inited[0] = False
     phase1_store.init_phase1_tables()
-    tcal.set_calendar_for_test(_cal_days())
+    tcal.set_calendar_for_test(_cal_days(), fetched_at="2020-01-01T00:00:00")
     df = _synth()
     monkeypatch.setattr(data_adapter, "load_history", lambda code, **k: (df.copy(), _DQ()))
     app = FastAPI()

@@ -76,8 +76,8 @@ def source_version(df) -> str:
 
 
 def price_data_version(df) -> str:
-    """完整数据版本：来源元数据 + 内容指纹（标签/快照唯一键引用此值）。"""
-    return "%s|content=%s" % (source_version(df), content_hash(df)[:32])
+    """完整数据版本：来源元数据 + 完整内容指纹（64 位，优先唯一匹配，不截断）。"""
+    return "%s|content=%s" % (source_version(df), content_hash(df))
 
 
 def full_content_json(df) -> str:

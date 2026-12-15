@@ -14,22 +14,23 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from app.prediction.decision import formulas as F
+from app.prediction.decision import legacy_costs as LC
 
 
 def test_gross_vs_net_return():
-    assert abs(F.gross_return(100, 110) - 0.10) < 1e-9
-    assert F.net_return(100, 110) < F.gross_return(100, 110)  # 成本使净收益更低
+    assert abs(LC.gross_return(100, 110) - 0.10) < 1e-9
+    assert LC.net_return(100, 110) < LC.gross_return(100, 110)  # 成本使净收益更低
 
 
 def test_max_buy_for_min_net_return_binds():
     r_min = 0.05
-    buy_cap = F.max_buy_for_min_net_return(110, r_min)
-    assert F.net_return(buy_cap, 110) <= r_min + 1e-6      # 恰在 r_min 附近
-    assert F.net_return(buy_cap * 0.98, 110) > r_min        # 更低买入价→更高净收益
+    buy_cap = LC.max_buy_for_min_net_return(110, r_min)
+    assert LC.net_return(buy_cap, 110) <= r_min + 1e-6      # 恰在 r_min 附近
+    assert LC.net_return(buy_cap * 0.98, 110) > r_min        # 更低买入价→更高净收益
 
 
 def test_net_risk_reward_positive():
-    rr = F.net_risk_reward(100, 110, 92)
+    rr = LC.net_risk_reward(100, 110, 92)
     assert rr is not None and rr > 0
 
 
@@ -37,7 +38,7 @@ def test_stop_maxloss_hard_cap_not_overridden_by_vol_9_2():
     """§9.2：波动率很大时，名义止损距离很深，但实际止损必须尊重用户最大亏损硬上限。"""
     buy = 100.0
     max_loss = 3.0  # 元
-    res = F.feasible_stop(buy, max_loss, vol_h=0.5, alpha=2.0, gap_ratio=0.0, min_stop_dist=0.01)
+    res = LC.feasible_stop(buy, max_loss, vol_h=0.5, alpha=2.0, gap_ratio=0.0, min_stop_dist=0.01)
     assert res["feasible"] is True
     assert res["loss_amt"] <= max_loss + 1e-6          # 未突破最大亏损
     assert res["desired_stop_dist"] >= 0.5              # 波动名义距离确很大
@@ -46,7 +47,7 @@ def test_stop_maxloss_hard_cap_not_overridden_by_vol_9_2():
 
 def test_stop_min_distance_makes_infeasible():
     """最小现实止损距离 > 最大亏损允许距离 → 不可行（不得强行给价）。"""
-    res = F.feasible_stop(100.0, user_max_loss_amt=0.5, vol_h=0.01, alpha=1.0,
+    res = LC.feasible_stop(100.0, user_max_loss_amt=0.5, vol_h=0.01, alpha=1.0,
                           gap_ratio=0.0, min_stop_dist=0.05)
     assert res["feasible"] is False
     assert "infeasible_stop" in res["reason"]
@@ -54,7 +55,7 @@ def test_stop_min_distance_makes_infeasible():
 
 def test_stop_gap_increases_loss_and_may_be_infeasible():
     """§9.2：止损可能跳空成交，不能假设一定在止损价成交；跳空可能致不可行。"""
-    res = F.feasible_stop(100.0, user_max_loss_amt=1.0, vol_h=0.02, alpha=1.0,
+    res = LC.feasible_stop(100.0, user_max_loss_amt=1.0, vol_h=0.02, alpha=1.0,
                           gap_ratio=0.2, min_stop_dist=0.01)
     assert res["feasible"] is False
 

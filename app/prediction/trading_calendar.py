@@ -28,6 +28,7 @@ _CACHE = {
     "version": None,         # akshare 版本或函数名
     "coverage_start": None,
     "coverage_end": None,
+    "fetched_at": None,       # 真实抓取时间（ISO）；未知=None（不得用 created/当前时间伪造）
 }
 
 _AUTHORITATIVE_SOURCES = {"akshare_sina", "akshare_sina_legacy", "test"}
@@ -79,13 +80,14 @@ def _fallback_weekday_days():
     return out
 
 
-def _set_cache(days, source, version=None):
+def _set_cache(days, source, version=None, fetched_at=None):
     ds = sorted(set(days))
     _CACHE["days"] = ds
     _CACHE["source"] = source
     _CACHE["version"] = version
     _CACHE["coverage_start"] = ds[0] if ds else None
     _CACHE["coverage_end"] = ds[-1] if ds else None
+    _CACHE["fetched_at"] = fetched_at
 
 
 def _ensure_loaded():
@@ -94,16 +96,18 @@ def _ensure_loaded():
             return _CACHE
         days, src = _fetch_akshare_days()
         if days:
-            _set_cache(days, src, _akshare_version())
+            # 真实抓取时间 = 本次真正拉取到 akshare 日历时的时间（不伪造）
+            _set_cache(days, src, _akshare_version(), fetched_at=_dt.datetime.now().isoformat(timespec="seconds"))
         else:
-            _set_cache(_fallback_weekday_days(), "fallback_weekday", None)
+            # 工作日近似为回退源，无真实抓取时间 → None
+            _set_cache(_fallback_weekday_days(), "fallback_weekday", None, fetched_at=None)
         return _CACHE
 
 
-def set_calendar_for_test(days, source="test"):
-    """测试注入：设置确定性交易日列表（升序 YYYY-MM-DD）。"""
+def set_calendar_for_test(days, source="test", fetched_at=None, version="test"):
+    """测试注入：设置确定性交易日列表（升序 YYYY-MM-DD）。可注入 fetched_at 以测试可获得性。"""
     with _LOCK:
-        _set_cache([pd.Timestamp(x).strftime("%Y-%m-%d") for x in days], source, "test")
+        _set_cache([pd.Timestamp(x).strftime("%Y-%m-%d") for x in days], source, version, fetched_at=fetched_at)
 
 
 def _reset_for_test():
@@ -146,7 +150,7 @@ def calendar_info() -> dict:
         "authoritative": c["source"] in _AUTHORITATIVE_SOURCES,
         "content_hash": ch,
         "calendar_version_id": "cal-" + ch[:16],
-        "fetched_at": None,   # 真实抓取时间不可证 → None
+        "fetched_at": c.get("fetched_at"),   # 真实抓取时间；未知=None
         "days": days,
     }
 

@@ -82,8 +82,11 @@ def test_solve_rejects_bad_prices():
 def test_solve_executable_by_capital():
     r = F.solve_buy_range(capital=50000, **FEAS)
     assert r["feasible"] and r["calculation_mode"] == "executable"
-    assert r["order_shares"] == F.round_lot(50000 / 100, 100) == 500
-    assert r["order_shares"] % 100 == 0
+    # 指定资金不得超额使用：整手数量经可负担性收敛，买入总额<=资金，剩余现金>=0
+    assert r["order_shares"] > 0 and r["order_shares"] % 100 == 0
+    bc = F.order_buy_cost(r["order_shares"], r["buy_high"])
+    assert bc["total_cost"] <= 50000 + 1e-6
+    assert r["remaining_cash"] >= -1e-6
 
 
 def test_solve_executable_by_shares_rounds_lot():
