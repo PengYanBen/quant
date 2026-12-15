@@ -18,6 +18,16 @@ try:
 except Exception:
     _HAS_AK = False
 
+    class _MissingAkshare:
+        """akshare 未安装时的占位对象：任何属性访问都抛出清晰、可操作的错误，
+        由 fetch_feed 统一捕获并作为 error 返回给 UI（避免裸 'name ak is not defined'）。"""
+
+        def __getattr__(self, name):
+            raise RuntimeError(
+                "akshare 未安装，该数据源不可用；请在部署环境执行 `pip install akshare` 后重启服务")
+
+    ak = _MissingAkshare()
+
 
 def _today():
     return dt.date.today().strftime("%Y%m%d")
@@ -30,6 +40,21 @@ def _recent_days(n=10):
     for _ in range(n):
         out.append(d.strftime("%Y%m%d"))
         d -= dt.timedelta(days=1)
+    return out
+
+
+def _recent_quarter_ends(n=12):
+    """最近 n 个「不晚于今天」的季度末日（YYYYMMDD，近→远），用于按报告期查询的接口。"""
+    out = []
+    today = dt.date.today()
+    for yy in range(today.year, today.year - 4, -1):
+        for mm in (12, 9, 6, 3):
+            qe = (dt.date(yy + (1 if mm == 12 else 0), (1 if mm == 12 else mm + 1), 1)
+                  - dt.timedelta(days=1))
+            if qe <= today:
+                out.append(qe.strftime("%Y%m%d"))
+            if len(out) >= n:
+                return out
     return out
 
 
@@ -87,8 +112,6 @@ def fetch_feed(key, force=False, **params):
 
 def _merge_params(key, params):
     p = dict(params)
-    if key in ("dividends",) and "date" not in p:
-        p["date"] = _today()
     if key in ("dragon_tiger", "block_trade") and "start_date" not in p:
         p["start_date"] = _recent_days(20)[-1]
         p["end_date"] = _today()
@@ -132,7 +155,29 @@ def _to_native(df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------- feed implementations ----------------------
 @register_feed("dividends", "股票分红配送", "basic", ttl=24 * 3600)
 def fetch_dividends(date=None):
-    return _ak_retry(ak.stock_fhps_em, date=date or _today(), tries=2)
+    """分红配送按「报告期」查询（如 20251231=年报、20250630=中报）。
+
+    akshare `stock_fhps_em` 需要报告期日期；传非报告期(如今天)会返回空并抛
+    `'NoneType' object is not subscriptable`。未指定 date 时向前回溯最近季度末，
+    优先返回「数据较完整」的报告期（近→远），都很稀疏时回退到最近的非空报告期。
+    """
+    if date:
+        try:
+            return ak.stock_fhps_em(date=str(date))
+        except Exception:
+            return pd.DataFrame()
+    latest_nonempty = None
+    for d in _recent_quarter_ends(12):
+        try:
+            df = ak.stock_fhps_em(date=d)
+        except Exception:
+            continue
+        if df is not None and len(df):
+            if latest_nonempty is None:
+                latest_nonempty = df
+            if len(df) >= 50:   # 数据较完整的报告期直接返回（避免只展示十余行的稀疏季报）
+                return df
+    return latest_nonempty if latest_nonempty is not None else pd.DataFrame()
 
 
 @register_feed("dragon_tiger", "股票龙虎榜", "basic", ttl=12 * 3600)
