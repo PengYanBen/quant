@@ -114,10 +114,9 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
             if models is not None:
                 source = "cache"
         if models is None:
-            models, cur_close, xpred, n_train = _fit(df, kind)
-            if code and persistence.model_cache_enabled():
-                persistence.save_bundle(code, kind, fp, dasof, models,
-                                        fingerprint_components=_comp)
+            # 增量4A：禁止用原始 DataFrame 训练（绕过 PIT Gate）→ fail-closed
+            return {"available": False, "low_confidence": True, "source": "gate_blocked",
+                    "error": "禁止用原始 DataFrame 训练（绕过 Strict PIT Gate）；须先经 Strict 训练链生成合格模型"}
         else:
             _, _, xpred, cur_close = _xy(df)
         targets, qmeta = _predict_targets(models, xpred, cur_close)
@@ -137,45 +136,49 @@ def run_xgboost(df, code=None, use_cache=False, precomputed=None, no_training=Fa
     return _run(df, "xgboost", code, use_cache, precomputed, no_training)
 
 
-def fit_models(df, kind):
-    """P2-06：为回测 rolling_refit 训练并返回分位模型集合；缺库/样本不足返回 None。"""
-    try:
-        if kind == "lightgbm":
-            import lightgbm  # noqa: F401
-        else:
-            import xgboost  # noqa: F401
-    except Exception:
-        return None
-    try:
-        models, _cc, _xp, _n = _fit(df, kind)
-        return models
-    except Exception:
-        return None
-
-
-def train_and_persist(df, code):
-    """训练任务入口（P2-08）：训练 LightGBM/XGBoost 并持久化版本化产物，不预测。"""
+def fit_models(obj, kind):
+    """增量4A：拒绝原始 DataFrame，只接受经 Gate 的训练矩阵。"""
+    from app.prediction import strict_pit_gate as _g
+    import pandas as _pd
+    if isinstance(obj, _pd.DataFrame) or not (isinstance(obj, dict) and obj.get("X") is not None):
+        raise _g.StrictPITGateError("fit_models 拒绝原始 DataFrame：正式训练必须经 Strict PIT Gate 的训练矩阵")
+    from app.prediction import strict_training_matrix as _stm
+    _stm.assert_training_matrix(obj)
+    return _train_matrix(obj, kind)
+def train_and_persist(obj, code):
+    """训练任务入口（增量4A）：**只接受经 Strict PIT Gate 的训练矩阵**，拒绝原始 DataFrame。"""
+    from app.prediction import strict_pit_gate as _g
+    import pandas as _pd
+    if isinstance(obj, _pd.DataFrame) or not (isinstance(obj, dict) and obj.get("X") is not None):
+        raise _g.StrictPITGateError(
+            "train_and_persist 拒绝原始 DataFrame：正式训练必须传入 strict_training_matrix 构建且经 Gate 通过的训练矩阵")
+    from app.prediction import strict_training_matrix as _stm
+    _stm.assert_training_matrix(obj)   # gate + 指纹（未过即抛错 fail-closed）
     res = {}
     for kind in ("lightgbm", "xgboost"):
         try:
-            if kind == "lightgbm":
-                import lightgbm  # noqa: F401
-            else:
-                import xgboost  # noqa: F401
-        except Exception:
-            res[kind] = {"available": False, "error": "%s 未安装" % kind}
-            continue
-        try:
-            dasof = str(df["date"].iloc[-1]) if "date" in df.columns and len(df) else None
-            _attrs = dict(getattr(df, "attrs", {}) or {})
-            fp, _comp = persistence.build_fingerprint(
-                kind, data_asof=dasof, n_rows=int(len(df)),
-                source=_attrs.get("source"), adjust=_attrs.get("adjust"), df=df)
-            models, cur_close, xpred, n_train = _fit(df, kind)
-            meta = persistence.save_bundle(code, kind, fp, dasof, models,
-                                           fingerprint_components=_comp)
-            res[kind] = {"available": True, "trained": True, "saved": bool(meta),
-                         "data_asof": dasof, "artifact_fingerprint": fp, "n_train": n_train}
+            res[kind] = _train_matrix(obj, kind, code)
         except Exception as e:
             res[kind] = {"available": False, "error": "%s: %s" % (type(e).__name__, e)}
     return res
+
+
+def _train_matrix(matrix, kind, code=None):
+    """在 Strict 训练矩阵 X/y 上训练（可追溯到 matrix_fingerprint）。禁止原始 df。"""
+    import numpy as np
+    Xa = np.asarray(matrix["X"], dtype=float)
+    ya = np.asarray(matrix["y"], dtype=float)
+    if Xa.shape[0] < 1:
+        raise ValueError("empty_training_matrix")
+    if kind == "lightgbm":
+        import lightgbm as _lgb
+        model = _lgb.LGBMRegressor(n_estimators=60)
+    elif kind == "xgboost":
+        import xgboost as _xgb
+        model = _xgb.XGBRegressor(n_estimators=60)
+    else:
+        raise ValueError("unknown_kind:%s" % kind)
+    model.fit(Xa, ya)
+    return {"available": True, "trained": True, "n_train": int(Xa.shape[0]),
+            "columns": matrix.get("columns"), "matrix_fingerprint": matrix.get("matrix_fingerprint"),
+            "schema": "strict_matrix_v1", "code": code}

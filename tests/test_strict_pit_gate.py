@@ -32,7 +32,8 @@ def _sample(**over):
          "validation_errors": [], "source_data_pit_status": "passed",
          "feature_snapshot_available_at": "2020-06-01T15:00:00+08:00",
          "per_feature_available_at_evidence": {"close": "2020-06-01T15:00:00+08:00"},
-         "calendar_fetched_at": "2020-01-01T00:00:00", "label_available_at": "2020-06-02T15:00:00+08:00"}
+         "calendar_fetched_at": "2020-01-01T00:00:00", "label_available_at": "2020-06-02T15:00:00+08:00",
+         "source_data_available_at": "2020-06-01T15:00:00+08:00", "target_date": "2020-06-02"}
     s.update(over)
     return s
 

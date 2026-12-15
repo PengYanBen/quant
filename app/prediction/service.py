@@ -208,17 +208,28 @@ def start_prediction_task(codes, history_days=None) -> str:
                     run_prediction, codes, history_days)
 
 
-def train_models(codes):
-    """P2-08：训练并持久化版本化模型产物（不预测）。"""
-    from .models import gbdt
+def train_models(codes, training_cutoff=None):
+    """正式训练入口（增量4A）：必须经 Strict PIT Gate 的训练矩阵，禁止 raw df。
+
+    - 未显式提供 training_cutoff → fail-closed（不退回 raw df 训练）；
+    - 从 phase1 持久化快照构建 Strict 训练矩阵；未过 Gate / 数据不足 → fail-closed；
+    - 绝不使用 data_adapter 的原始行情 df 作为训练输入。
+    """
+    from .models.machine_learning import gbdt
     out = {}
     for code in codes:
         try:
-            df, q = data_adapter.load_history(code)
-            if not q.ok:
-                out[code] = {"ok": False, "error": q.reason}
+            if training_cutoff is None or (isinstance(training_cutoff, str) and training_cutoff.strip() == ""):
+                out[code] = {"ok": False,
+                             "error": "training_cutoff_required_fail_closed: 训练必须显式提供 training_cutoff（禁止 raw df 训练）"}
                 continue
-            out[code] = {"ok": True, "models": gbdt.train_and_persist(df, code)}
+            from . import strict_training_matrix as _stm
+            matrix = _stm.build_strict_training_matrix(code, training_cutoff=training_cutoff)
+            if not matrix.get("trainable"):
+                out[code] = {"ok": False, "error": "strict_data_insufficient_fail_closed",
+                             "strict_gate": matrix.get("strict_gate")}
+                continue
+            out[code] = {"ok": True, "models": gbdt.train_and_persist(matrix, code)}
         except Exception as e:  # noqa
             out[code] = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
     return {"codes": list(codes), "trained": out}
