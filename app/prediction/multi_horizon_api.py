@@ -1,0 +1,132 @@
+"""多周期预测 API（挂载在现有 /api/prediction 之下，复用其认证/中间件）。
+
+路由（相对路径，由 api.py 的 router 以 /api/prediction 前缀包含）：
+  GET  /horizons               六周期配置
+  GET  /available-dates        可用预测基准日期（按股票的数据覆盖）
+  POST /multi-horizon          执行多周期预测（模式 A / B）
+  POST /settle                 结算已到期预测（幂等）
+  GET  /outcomes               预测兑现记录
+  GET  /evaluation/multi-horizon  分周期表现评估
+（历史查询 GET /history 已由 api.py 扩展支持 horizon/mode/base_date 过滤。）
+"""
+from __future__ import annotations
+
+import re
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from . import config, horizons as horizons_mod, mh_repository, multi_horizon
+
+router = APIRouter(tags=["prediction-mh"])
+_CODE_RE = re.compile(r"^\d{6}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+async def _body(request: Request) -> dict:
+    try:
+        b = await request.json()
+        return b if isinstance(b, dict) else {}
+    except Exception:
+        return {}
+
+
+def _clean_codes(raw):
+    if not isinstance(raw, (list, tuple)):
+        return None, "symbols 必须为数组"
+    out, invalid, seen = [], [], set()
+    for c in raw:
+        s = str(c).strip()
+        if not s:
+            continue
+        if not _CODE_RE.match(s):
+            invalid.append(s); continue
+        if s not in seen:
+            seen.add(s); out.append(s)
+    if invalid:
+        return None, "非法股票代码（需 6 位数字）：%s" % ",".join(invalid[:5])
+    if not out:
+        return None, "symbols 不能为空"
+    if len(out) > config.PREDICTION_MAX_STOCKS:
+        return None, "股票数量超过上限 %d" % config.PREDICTION_MAX_STOCKS
+    return out, None
+
+
+@router.get("/horizons")
+def get_horizons():
+    return {"ok": True, "horizons": horizons_mod.list_horizons(enabled_only=True),
+            "default_visible": [h["horizon_id"] for h in horizons_mod.list_horizons()
+                                if h.get("default_visible")]}
+
+
+@router.get("/available-dates")
+def available_dates(code: str = "600000", start_date: str | None = None, end_date: str | None = None):
+    if not _CODE_RE.match(str(code).strip()):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "非法股票代码"})
+    for d in (start_date, end_date):
+        if d and not _DATE_RE.match(d):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "日期格式需为 YYYY-MM-DD"})
+    return multi_horizon.available_dates_for(code, start_date=start_date, end_date=end_date)
+
+
+@router.post("/multi-horizon")
+async def multi_horizon_run(request: Request):
+    body = await _body(request)
+    raw_codes = body.get("symbols") or body.get("codes")
+    codes, err = _clean_codes(raw_codes)
+    if err:
+        return JSONResponse(status_code=400, content={"ok": False, "error": err})
+    base_date = body.get("base_date")
+    if base_date not in (None, ""):
+        base_date = str(base_date).strip()
+        if not _DATE_RE.match(base_date):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "base_date 需为 YYYY-MM-DD"})
+        import pandas as pd
+        if pd.Timestamp(base_date) > pd.Timestamp.today().normalize():
+            return JSONResponse(status_code=400, content={"ok": False, "error": "base_date 不能是未来日期"})
+    mode = body.get("prediction_mode") or multi_horizon.MODE_A
+    try:
+        mode = multi_horizon.normalize_mode(mode)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(e)})
+    try:
+        hcfgs = horizons_mod.resolve_horizons(body.get("horizons"))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(e)})
+    try:
+        result = multi_horizon.run_multi_horizon(
+            codes, base_date=(base_date or None),
+            horizon_ids=[h["horizon_id"] for h in hcfgs], mode=mode)
+    except Exception as e:  # noqa
+        return JSONResponse(status_code=500, content={"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+    result["ok"] = True
+    return result
+
+
+@router.post("/settle")
+async def settle(request: Request):
+    body = await _body(request)
+    codes = body.get("symbols") or body.get("codes")
+    code_list = None
+    if codes is not None:
+        code_list, err = _clean_codes(codes)
+        if err:
+            return JSONResponse(status_code=400, content={"ok": False, "error": err})
+    try:
+        summary = multi_horizon.settle_pending(codes=code_list, limit=int(body.get("limit", 200)))
+    except Exception as e:  # noqa
+        return JSONResponse(status_code=500, content={"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+    return {"ok": True, **summary}
+
+
+@router.get("/outcomes")
+def outcomes(horizon: str | None = None, symbol: str | None = None, status: str | None = None,
+             start_date: str | None = None, end_date: str | None = None, limit: int = 200):
+    rows = mh_repository.list_outcomes(symbol=symbol, horizon=horizon, status=status,
+                                       start_date=start_date, end_date=end_date, limit=limit)
+    return {"ok": True, "count": len(rows), "outcomes": rows}
+
+
+@router.get("/evaluation/multi-horizon")
+def evaluation(horizon: str | None = None, start_date: str | None = None, end_date: str | None = None):
+    return multi_horizon.evaluate_multi_horizon(horizon=horizon, start_date=start_date, end_date=end_date)

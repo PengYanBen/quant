@@ -229,3 +229,12 @@ LOG_LEVEL=INFO
 ## 九、免责声明
 
 本系统仅用于学习与研究，所有指标、信号、策略、回测结果仅供参考，**不构成任何投资建议**。模拟交易模块不对接真实券商、不产生真实委托与资金变动。据此操作风险自负。
+
+## 十、多周期 · 历史时点预测（Multi-Horizon PIT）
+
+在既有 T+1 预测基础上新增**六周期（T+1/T+2/T+3/T+5/T+10/T+20）**预测，支持**历史日期回看**与**严格历史时点（Point-in-Time）模拟**两种模式、预测自动兑现与分周期评估。
+
+- API：`GET /api/prediction/horizons`、`GET /api/prediction/available-dates`、`POST /api/prediction/multi-horizon`、`POST /api/prediction/settle`、`GET /api/prediction/outcomes`、`GET /api/prediction/evaluation/multi-horizon`。
+- 模式 A「当前模型回看」= 非严格历史回测；模式 B「严格历史模拟」= 仅用基准日之前已成熟样本（价格类）。
+- 文档：`docs/multi_horizon_pre_implementation_audit.md`、`docs/MULTI_HORIZON_ARCHITECTURE.md`、`docs/HISTORICAL_PREDICTION_MODES.md`、`docs/POINT_IN_TIME_DATA_POLICY.md`、`docs/MULTI_HORIZON_API.md`、`docs/MULTI_HORIZON_TEST_REPORT.md`、`docs/MULTI_HORIZON_MIGRATION.md`、`docs/MULTI_HORIZON_IMPLEMENTATION_REPORT.md`。
+- 启用：`.env` 设 `PREDICTION_ENABLED=1` 后重启，访问 `/prediction` 页「多周期预测」卡片。

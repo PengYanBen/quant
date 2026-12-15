@@ -280,5 +280,63 @@
     try { if (window._cmpChart) window._cmpChart.resize(); } catch (e) {}
   });
 
+  // ---------------- 多周期（Multi-Horizon PIT）----------------
+  const MH_ALL = ["T+1", "T+2", "T+3", "T+5", "T+10", "T+20"];
+  const MH_DEFAULT = ["T+1", "T+3", "T+5"];
+  function mhInit() {
+    const box = $("mhHorizons"); if (!box) return;
+    if (!box.dataset.init) {
+      box.innerHTML = MH_ALL.map(h => `<label class="tiny" style="margin-right:12px"><input type="checkbox" value="${h}" ${MH_DEFAULT.includes(h) ? "checked" : ""}> ${h}</label>`).join("");
+      box.dataset.init = "1";
+    }
+    const d = $("mhDate"); if (d && !d.value) { const t = new Date(); d.value = t.toISOString().slice(0, 10); }
+  }
+  function fmtRet(x) { return x == null ? "-" : (x * 100).toFixed(2) + "%"; }
+  window.mhRun = async function () {
+    mhInit();
+    const date = $("mhDate").value, mode = $("mhMode").value;
+    const codes = ($("mhCodes").value || "").trim().split(/[,，\s]+/).filter(Boolean);
+    const hs = [...document.querySelectorAll("#mhHorizons input:checked")].map(x => x.value);
+    if (!codes.length) { alert("请输入股票代码"); return; }
+    if (!hs.length) { alert("请选择至少一个周期"); return; }
+    $("mhStatus").textContent = "运行中…";
+    try {
+      const r = await pfetch(`${API}/multi-horizon`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbols: codes, base_date: date || undefined, horizons: hs, prediction_mode: mode }) }).then(x => x.json());
+      if (!r.ok) throw new Error(r.error || "失败");
+      $("mhStatus").textContent = "完成";
+      mhRender(r);
+    } catch (e) { $("mhStatus").textContent = "失败：" + e.message; $("mhResults").innerHTML = '<div class="err">' + esc(e.message) + "</div>"; }
+  };
+  window.mhSettle = async function () {
+    $("mhStatus").textContent = "结算中…";
+    try { const r = await pfetch(`${API}/settle`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(x => x.json()); $("mhStatus").textContent = "结算完成：settled=" + (r.settled || 0); }
+    catch (e) { $("mhStatus").textContent = "结算失败：" + e.message; }
+  };
+  function mhRender(r) {
+    const rows = r.results || [];
+    if (!rows.length) { $("mhResults").innerHTML = '<div class="muted">无结果</div>'; return; }
+    const strict = r.is_strict_backtest === true;
+    $("mhNote").innerHTML = (r.mode === "strict_point_in_time")
+      ? `<span style="color:${strict ? "#22c55e" : "#fbbf24"}">严格历史模拟${strict ? "（通过 PIT 校验）" : "（受限：数据时点/成熟度不完全，仅价格类）"}；仅用基准日之前已成熟样本，非未来函数。</span>`
+      : `<span style="color:#fbbf24">当前模型回看（非严格历史回测）：所用分布/模型可能含基准日之后数据，不代表当时真实可获得的预测。</span>`;
+    let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th>基准日</th><th>周期</th><th>目标日</th><th>预期收益</th><th>上涨概率</th><th>区间(收益)</th><th>置信度</th><th>模型/校准</th><th>严格</th></tr></thead><tbody>';
+    rows.forEach(p => {
+      if (p.error && !Object.keys(p.horizons || {}).length && !p.horizons) { h += `<tr><td>${esc(p.code)}</td><td colspan="10" class="down">${esc(p.error)}</td></tr>`; return; }
+      Object.keys(p.horizons || {}).forEach(hid => {
+        const x = p.horizons[hid] || {};
+        const st = x.model_status === "ok" ? "" : `<span class="down tiny">${esc(x.model_status || "")}</span>`;
+        const cal = x.calibration_applied ? '<span class="up">校准</span>' : '<span class="muted">名义</span>';
+        const iv = (x.ret_lower == null ? "-" : `${fmtRet(x.ret_lower)} ~ ${fmtRet(x.ret_upper)}`);
+        h += `<tr><td>${esc(p.code)}</td><td>${esc(p.name || "")}</td><td>${esc(x.base_date || "")}</td><td>${esc(hid)}</td>` +
+          `<td>${esc(x.target_date || "-")}</td><td>${fmtRet(x.expected_return)}</td><td>${x.prob_up == null ? "-" : (x.prob_up * 100).toFixed(1) + "%"}</td>` +
+          `<td>${iv}</td><td>${x.confidence_score == null ? "-" : x.confidence_score}</td><td>${cal} ${st}</td>` +
+          `<td>${x.is_strict_backtest ? '<span class="up">是</span>' : '<span class="muted">否</span>'}</td></tr>`;
+      });
+    });
+    h += "</tbody></table></div>";
+    $("mhResults").innerHTML = h;
+  }
+  document.addEventListener("DOMContentLoaded", mhInit);
+
   renderSelected();
 })();

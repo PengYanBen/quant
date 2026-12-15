@@ -14,6 +14,10 @@ from . import config, service, repository, models as models_mod
 
 router = APIRouter(prefix="/api/prediction", tags=["prediction"])
 
+# 多周期（Multi-Horizon PIT）路由并入同一 /api/prediction 前缀，复用认证中间件
+from . import multi_horizon_api as _mh_api  # noqa: E402
+router.include_router(_mh_api.router)
+
 try:
     repository.init_db()
     repository.mark_stale_tasks()  # P2-04：启动时把上次遗留的 pending/running 标为 interrupted
@@ -112,7 +116,16 @@ def results(limit: int = 50):
 
 
 @router.get("/history")
-def history(limit: int = 50):
+def history(limit: int = 50, horizon: str | None = None, symbol: str | None = None,
+            base_date: str | None = None, mode: str | None = None,
+            start_date: str | None = None, end_date: str | None = None,
+            page: int = 1, page_size: int = 50):
+    # 多周期历史查询：当带 horizon/mode/base_date/日期区间/分页时走 mh 快照表（不可覆盖的历史）
+    if horizon or symbol or base_date or mode or start_date or end_date or page > 1:
+        from . import mh_repository
+        return {"ok": True, **mh_repository.list_mh_predictions(
+            symbol=symbol, horizon=horizon, base_date=base_date, mode=mode,
+            start_date=start_date, end_date=end_date, page=page, page_size=page_size)}
     return {"ok": True, "history": repository.list_predictions(limit)}
 
 
