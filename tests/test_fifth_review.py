@@ -184,3 +184,89 @@ def test_p0_04_real_sqlite_duplicate_detected(tmp_path, monkeypatch):
         assert out["dataset_complete"] is False
     finally:
         phase1_store._inited[0] = False
+
+
+# ================= P0-02：Vendor Vintage 真实证据（增量2） =================
+def _vds(**over):
+    d = {"snapshot_id": "Dv", "symbol": "600519", "content_hash": "a" * 64, "source": "test",
+         "adjust": "qfq", "adjust_factor_version": "af_v1", "schema_version": "ohlcv_content_v2",
+         "data_asof": "2020-12-01", "fetched_at": None, "data_vintage_id": "vendor_v1",
+         "provider": "prov", "dataset": "ohlcv", "vendor_published_at": "2019-01-01T00:00:00"}
+    d.update(over)
+    return d
+
+
+def _ev(ds, **over):
+    e = {"verification_status": "verified", "content_hash": ds["content_hash"], "source": "test",
+         "adjust_method": "qfq", "adjust_factor_version": "af_v1", "schema_version": "ohlcv_content_v2",
+         "provider": "prov", "dataset": "ohlcv", "symbol": "600519",
+         "vendor_published_at": "2019-01-01T00:00:00"}
+    e.update(over)
+    return e
+
+
+def _verify(ds, lookup):
+    return pt._verify_vendor_vintage(ds, "2028-12-31", lookup=lookup)
+
+
+def test_p0_02_no_evidence_rejected():
+    r = _verify(_vds(), lambda _ds: None)
+    assert not r["ok"] and any("vendor_vintage_evidence_unavailable" in x for x in r["reasons"])
+
+
+def test_p0_02_valid_evidence_passes():
+    ds = _vds()
+    r = _verify(ds, lambda _ds: _ev(ds))
+    assert r["ok"], r["reasons"]
+
+
+def test_p0_02_content_hash_mismatch_rejected():
+    ds = _vds()
+    r = _verify(ds, lambda _ds: _ev(ds, content_hash="b" * 64))
+    assert not r["ok"] and any("vendor_evidence_content_hash_mismatch" in x for x in r["reasons"])
+
+
+def test_p0_02_published_after_rejected():
+    ds = _vds()
+    r = _verify(ds, lambda _ds: _ev(ds, vendor_published_at="2030-01-01T00:00:00"))
+    assert not r["ok"] and any("published_after_sample_prediction_at" in x for x in r["reasons"])
+
+
+def test_p0_02_adjust_factor_version_mismatch_rejected():
+    ds = _vds()
+    r = _verify(ds, lambda _ds: _ev(ds, adjust_factor_version="af_v2"))
+    assert not r["ok"] and any("adjust_factor_version_mismatch" in x for x in r["reasons"])
+
+
+def test_p0_02_not_verified_rejected():
+    ds = _vds()
+    r = _verify(ds, lambda _ds: _ev(ds, verification_status="unverified"))
+    assert not r["ok"] and any("vendor_evidence_not_verified" in x for x in r["reasons"])
+
+
+def test_p0_02_symbol_mismatch_rejected():
+    ds = _vds()
+    r = _verify(ds, lambda _ds: _ev(ds, symbol="000001"))
+    assert not r["ok"] and any("vendor_evidence_symbol_mismatch" in x for x in r["reasons"])
+
+
+def test_p0_02_store_conflict_and_lookup(tmp_path, monkeypatch):
+    from app.prediction import config as pcfg
+    monkeypatch.setattr(pcfg, "PREDICTION_DB_PATH", str(tmp_path / "v.db"))
+    phase1_store._inited[0] = False
+    phase1_store.init_phase1_tables()
+    try:
+        rec = {"provider": "prov", "dataset": "ohlcv", "symbol": "600519", "data_vintage_id": "vendor_v1",
+               "vendor_published_at": "2019-01-01T00:00:00", "content_hash": "a" * 64, "source": "test",
+               "adjust_method": "qfq", "adjust_factor_version": "af_v1", "schema_version": "ohlcv_content_v2",
+               "evidence_uri": "vendor://prov/ohlcv/600519/vendor_v1", "verification_status": "verified",
+               "verified_at": "2020-01-01T00:00:00"}
+        eid = phase1_store.save_vendor_vintage_evidence(rec)
+        got = phase1_store.get_vendor_vintage_evidence("prov", "ohlcv", "600519", "vendor_v1")
+        assert got and got["content_hash"] == "a" * 64 and got["verification_status"] == "verified"
+        assert phase1_store.save_vendor_vintage_evidence(rec) == eid  # 幂等
+        rec2 = dict(rec); rec2["content_hash"] = "b" * 64
+        with pytest.raises(ValueError):
+            phase1_store.save_vendor_vintage_evidence(rec2)  # 冲突不静默覆盖
+    finally:
+        phase1_store._inited[0] = False

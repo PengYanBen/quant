@@ -95,6 +95,13 @@ def init_phase1_tables() -> None:
             calendar_version_id TEXT PRIMARY KEY, version TEXT, source TEXT, source_version TEXT,
             coverage_start TEXT, coverage_end TEXT, authoritative INTEGER, content_hash TEXT,
             days_json TEXT, fetched_at TEXT, created REAL)""")
+        # 增量2 P0-02：不可变 Vendor Vintage 证据库
+        c.execute("""CREATE TABLE IF NOT EXISTS vendor_vintage_evidence(
+            evidence_id TEXT PRIMARY KEY, provider TEXT, dataset TEXT, symbol TEXT, data_vintage_id TEXT,
+            vendor_published_at TEXT, content_hash TEXT, source TEXT, adjust_method TEXT,
+            adjust_factor_version TEXT, schema_version TEXT, evidence_uri TEXT,
+            verification_status TEXT, verified_at TEXT, created REAL,
+            UNIQUE(provider, dataset, symbol, data_vintage_id))""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_fs_sym_date ON feature_snapshots(symbol, anchor_date)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_mhl_sym_date ON multi_horizon_labels(symbol, anchor_date)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_mhl_status ON multi_horizon_labels(label_status, horizon)")
@@ -572,13 +579,8 @@ def get_labels_page(symbol=None, page=1, page_size=500, status=None) -> list:
     return [dict(zip(_LABEL_COLS, r)) for r in rows]
 
 
-def load_all_labels(symbol=None, page_size=500, *, _count_fn=None, _page_fn=None) -> dict:
-    """全量分页读取标签并校验完整性（无重复/无遗漏/数量与库一致）。
-
-    返回 {labels, database_label_count, loaded_label_count, pagination_count,
-          dataset_complete, dataset_status, truncation_detected, duplicate_detected, error}。
-    `_count_fn` / `_page_fn` 可注入用于模拟读取失败/中途新增/重复/遗漏。
-    """
+def _load_all_labels_injected(symbol, page_size, _count_fn, _page_fn) -> dict:
+    """注入式全量读取（仅供故障注入测试；非正式全量分页机制）。"""
     count_fn = _count_fn or (lambda: count_labels(symbol=symbol))
     page_fn = _page_fn or (lambda page, size: get_labels_page(symbol=symbol, page=page, page_size=size))
     try:
@@ -587,6 +589,7 @@ def load_all_labels(symbol=None, page_size=500, *, _count_fn=None, _page_fn=None
         return {"labels": [], "database_label_count": None, "loaded_label_count": 0,
                 "pagination_count": 0, "dataset_complete": False, "dataset_status": "count_failed",
                 "truncation_detected": True, "duplicate_detected": False,
+                "transaction_snapshot_status": "injected", "pagination_strategy": "injected",
                 "error": "count_failed:%s" % type(e).__name__}
     labels, seen = [], set()
     page = 1; pages = 0; dup = False
@@ -597,7 +600,8 @@ def load_all_labels(symbol=None, page_size=500, *, _count_fn=None, _page_fn=None
             return {"labels": labels, "database_label_count": db_count, "loaded_label_count": len(labels),
                     "pagination_count": pages, "dataset_complete": False,
                     "dataset_status": "page_read_failed", "truncation_detected": True,
-                    "duplicate_detected": dup, "error": "page_%d_failed:%s" % (page, type(e).__name__)}
+                    "duplicate_detected": dup, "transaction_snapshot_status": "injected",
+                    "pagination_strategy": "injected", "error": "page_%d_failed:%s" % (page, type(e).__name__)}
         pages += 1
         if not chunk:
             break
@@ -613,7 +617,6 @@ def load_all_labels(symbol=None, page_size=500, *, _count_fn=None, _page_fn=None
             break
         page += 1
     loaded = len(labels)
-    # P0-04：第二次 count 失败必须 fail-closed（不得用第一次 count 冒充校验成功）
     recheck_error = None
     try:
         db_count_end = int(count_fn())
@@ -621,15 +624,106 @@ def load_all_labels(symbol=None, page_size=500, *, _count_fn=None, _page_fn=None
         db_count_end = None
         recheck_error = "count_recheck_failed:%s" % type(e).__name__
     if db_count_end is None:
-        complete = False
-        status = "count_recheck_failed"
+        complete = False; status = "count_recheck_failed"
     else:
         complete = (not dup) and loaded == db_count and db_count == db_count_end
         status = "complete" if complete else "incomplete"
     return {"labels": labels, "database_label_count": db_count, "loaded_label_count": loaded,
-            "pagination_count": pages, "dataset_complete": complete,
-            "dataset_status": status,
-            "truncation_detected": (not complete), "duplicate_detected": dup, "error": recheck_error}
+            "pagination_count": pages, "dataset_complete": complete, "dataset_status": status,
+            "truncation_detected": (not complete), "duplicate_detected": dup,
+            "transaction_snapshot_status": "injected", "pagination_strategy": "injected",
+            "error": recheck_error}
+
+
+def _load_all_labels_txn(symbol=None, page_size=500) -> dict:
+    """P0-04（增量2）：单一 SQLite Read Transaction（同一连接同一快照）+ Keyset Pagination。
+
+    复合键 (symbol, anchor_date, horizon, label_id) 稳定排序；上一页最后一条作为 cursor。
+    count / 全部分页 / 结束校验均在**同一事务快照**内完成；任何异常 fail-closed。
+    """
+    _ensure()
+    page_size = max(1, int(page_size))
+    cols = ",".join(_LABEL_COLS)
+    where = ""
+    args = []
+    if symbol:
+        where = " WHERE symbol=?"
+        args = [str(symbol)]
+    base = {"labels": [], "database_label_count": None, "loaded_label_count": 0,
+            "pagination_count": 0, "dataset_complete": False, "dataset_status": "not_started",
+            "truncation_detected": True, "duplicate_detected": False,
+            "transaction_snapshot_status": "unknown", "pagination_strategy": "keyset", "error": None}
+    conn = None
+    try:
+        conn = _conn()
+        conn.isolation_level = None
+        conn.execute("BEGIN")  # 单一读事务（WAL 下建立一致快照）
+        db_count = int(conn.execute("SELECT COUNT(*) FROM multi_horizon_labels" + where, args).fetchone()[0])
+        labels, seen = [], set()
+        dup = False; pages = 0; cursor = None
+        while True:
+            if cursor is None:
+                sql = ("SELECT %s FROM multi_horizon_labels%s "
+                       "ORDER BY symbol,anchor_date,horizon,label_id LIMIT ?" % (cols, where))
+                qargs = args + [page_size]
+            else:
+                cond = (where + " AND ") if where else " WHERE "
+                sql = ("SELECT %s FROM multi_horizon_labels%s"
+                       "(symbol,anchor_date,horizon,label_id) > (?,?,?,?) "
+                       "ORDER BY symbol,anchor_date,horizon,label_id LIMIT ?" % (cols, cond))
+                qargs = args + [cursor[0], cursor[1], cursor[2], cursor[3], page_size]
+            rows = conn.execute(sql, qargs).fetchall()
+            pages += 1
+            if not rows:
+                break
+            for r in rows:
+                d = dict(zip(_LABEL_COLS, r))
+                lid = d.get("label_id")
+                if lid in seen:
+                    dup = True
+                else:
+                    seen.add(lid); labels.append(d)
+            if len(rows) < page_size:
+                break
+            last = rows[-1]
+            cursor = (last[1], last[2], last[3], last[0])  # symbol,anchor_date,horizon,label_id
+            if pages > 200000:
+                conn.execute("ROLLBACK"); conn.close()
+                base.update(dataset_status="page_limit_exceeded", pagination_count=pages,
+                            transaction_snapshot_status="page_limit_exceeded")
+                return base
+        db_count_end = int(conn.execute("SELECT COUNT(*) FROM multi_horizon_labels" + where, args).fetchone()[0])
+        conn.execute("COMMIT")
+        conn.close()
+    except Exception as e:
+        try:
+            if conn is not None:
+                conn.execute("ROLLBACK"); conn.close()
+        except Exception:
+            pass
+        base.update(transaction_snapshot_status="transaction_failed",
+                    dataset_status="transaction_failed", truncation_detected=True,
+                    error="txn_failed:%s" % type(e).__name__)
+        return base
+    loaded = len(labels)
+    complete = (not dup) and loaded == db_count and db_count == db_count_end
+    status = "complete" if complete else "incomplete"
+    return {"labels": labels, "database_label_count": db_count, "loaded_label_count": loaded,
+            "pagination_count": pages, "dataset_complete": complete, "dataset_status": status,
+            "truncation_detected": (not complete), "duplicate_detected": dup,
+            "transaction_snapshot_status": "single_read_transaction_consistent",
+            "pagination_strategy": "keyset", "error": None}
+
+
+def load_all_labels(symbol=None, page_size=500, *, _count_fn=None, _page_fn=None) -> dict:
+    """全量读取标签并校验完整性。
+
+    P0-04（增量2）：正式路径使用**单一 Read Transaction + Keyset Pagination**（非 OFFSET）。
+    注入 _count_fn/_page_fn 时走注入式路径（仅供故障注入测试）。
+    """
+    if _count_fn is not None or _page_fn is not None:
+        return _load_all_labels_injected(symbol, page_size, _count_fn, _page_fn)
+    return _load_all_labels_txn(symbol, page_size)
 
 
 # ================= 第四轮 P1-01：按 calendar_version_id 读取不可变记录 =================
@@ -646,3 +740,51 @@ def calendar_versions_by_id() -> dict:
         d = dict(zip(cols, r)); d["authoritative"] = int(d.get("authoritative") or 0)
         out[str(d["calendar_version_id"])] = d
     return out
+
+
+# ================= 增量2 P0-02：Vendor Vintage Evidence Repository =================
+_VENDOR_COLS = ["evidence_id", "provider", "dataset", "symbol", "data_vintage_id",
+                "vendor_published_at", "content_hash", "source", "adjust_method",
+                "adjust_factor_version", "schema_version", "evidence_uri",
+                "verification_status", "verified_at", "created"]
+
+
+def save_vendor_vintage_evidence(rec) -> str:
+    """写入不可变 vendor vintage 证据（增量2 P0-02）。
+
+    重复证据（evidence_id 或唯一键 provider/dataset/symbol/data_vintage_id）内容不同 →
+    抛 ValueError（冲突，不静默覆盖）；内容相同 → 幂等返回既有 id。
+    """
+    _ensure()
+    provider = rec.get("provider")
+    dataset = rec.get("dataset")
+    symbol = rec.get("symbol")
+    vid = rec.get("data_vintage_id")
+    eid = rec.get("evidence_id") or _det_id(["vve", provider, dataset, symbol, vid, rec.get("content_hash")])
+    with _lock, _conn() as c:
+        row = c.execute("SELECT evidence_id,content_hash FROM vendor_vintage_evidence WHERE evidence_id=? OR "
+                        "(provider=? AND dataset=? AND symbol=? AND data_vintage_id=?)",
+                        (eid, provider, dataset, symbol, vid)).fetchone()
+        if row is not None:
+            if str(row[1]) != str(rec.get("content_hash")):
+                raise ValueError("vendor_evidence_conflict: existing record differs for evidence_id=%s" % eid)
+            return str(row[0])
+        c.execute("INSERT INTO vendor_vintage_evidence(%s) VALUES(%s)" % (
+            ",".join(_VENDOR_COLS), ",".join(["?"] * len(_VENDOR_COLS))),
+            (eid, provider, dataset, symbol, vid, rec.get("vendor_published_at"),
+             rec.get("content_hash"), rec.get("source"), rec.get("adjust_method"),
+             rec.get("adjust_factor_version"), rec.get("schema_version"), rec.get("evidence_uri"),
+             rec.get("verification_status"), rec.get("verified_at"), time.time()))
+    return eid
+
+
+def get_vendor_vintage_evidence(provider, dataset, symbol, data_vintage_id):
+    _ensure()
+    try:
+        with _lock, _conn() as c:
+            row = c.execute("SELECT %s FROM vendor_vintage_evidence WHERE provider=? AND dataset=? "
+                            "AND symbol=? AND data_vintage_id=?" % ",".join(_VENDOR_COLS),
+                            (provider, dataset, symbol, data_vintage_id)).fetchone()
+    except Exception:
+        return None
+    return dict(zip(_VENDOR_COLS, row)) if row else None

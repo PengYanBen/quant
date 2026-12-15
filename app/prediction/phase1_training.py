@@ -162,7 +162,59 @@ def match_data_snapshot_for_label(label, data_snapshots):
 
 
 # ================= P0-01：原始行情快照 PIT =================
-def _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=True) -> dict:
+def _verify_vendor_vintage(ds, prediction_at, lookup=None) -> dict:
+    """增量2 P0-02：Vendor Vintage 真实证据校验（无证据/证据不完整/不匹配 → fail-closed）。"""
+    vid = ds.get("data_vintage_id")
+    if not vid:
+        return {"ok": False, "reasons": ["source_data_fetched_at_missing"], "available_at": None}
+    if lookup is not None:
+        rec = lookup(ds)
+    else:
+        provider = ds.get("provider") or ds.get("source") or "unknown"
+        dataset = ds.get("dataset") or "ohlcv"
+        try:
+            rec = phase1_store.get_vendor_vintage_evidence(provider, dataset, ds.get("symbol"), vid)
+        except Exception:
+            rec = None
+    if not rec:
+        return {"ok": False, "reasons": ["vendor_vintage_evidence_unavailable"], "available_at": None}
+    reasons = []
+    if rec.get("verification_status") != "verified":
+        reasons.append("vendor_evidence_not_verified")
+    if str(rec.get("content_hash")) != str(ds.get("content_hash")):
+        reasons.append("vendor_evidence_content_hash_mismatch")
+    if rec.get("source") not in (None, "") and ds.get("source") not in (None, "") \
+            and str(rec.get("source")) != str(ds.get("source")):
+        reasons.append("vendor_evidence_source_mismatch")
+    if rec.get("adjust_method") not in (None, "") and ds.get("adjust") not in (None, "") \
+            and str(rec.get("adjust_method")) != str(ds.get("adjust")):
+        reasons.append("vendor_evidence_adjust_method_mismatch")
+    if rec.get("adjust_factor_version") not in (None, "") and ds.get("adjust_factor_version") not in (None, "") \
+            and str(rec.get("adjust_factor_version")) != str(ds.get("adjust_factor_version")):
+        reasons.append("vendor_evidence_adjust_factor_version_mismatch")
+    if rec.get("schema_version") not in (None, "") and ds.get("schema_version") not in (None, "") \
+            and str(rec.get("schema_version")) != str(ds.get("schema_version")):
+        reasons.append("vendor_evidence_schema_version_mismatch")
+    if rec.get("provider") and ds.get("provider") and str(rec.get("provider")) != str(ds.get("provider")):
+        reasons.append("vendor_evidence_provider_mismatch")
+    if rec.get("dataset") and ds.get("dataset") and str(rec.get("dataset")) != str(ds.get("dataset")):
+        reasons.append("vendor_evidence_dataset_mismatch")
+    if rec.get("symbol") and ds.get("symbol") and str(rec.get("symbol")) != str(ds.get("symbol")):
+        reasons.append("vendor_evidence_symbol_mismatch")
+    vp = rec.get("vendor_published_at")
+    if pv._is_missing(vp):
+        reasons.append("vendor_evidence_published_at_missing")
+    else:
+        try:
+            if pv._to_ts(vp) > pv._to_ts(prediction_at, default_end_of_day=True):
+                reasons.append("vendor_evidence_published_after_sample_prediction_at(%s > %s)" % (vp, prediction_at))
+        except Exception:
+            reasons.append("vendor_evidence_published_at_parse_fail(%s)" % vp)
+    return {"ok": len(reasons) == 0, "reasons": reasons,
+            "available_at": rec.get("vendor_published_at")}
+
+
+def _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=True, vendor_evidence_lookup=None) -> dict:
     """原始行情快照 Strict PIT。返回 {ok, reasons, status, available_at, data_asof, fetched_at}。"""
     reasons = []
     if ds is None:
@@ -181,16 +233,9 @@ def _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=True
         except Exception:
             reasons.append("source_data_fetched_at_parse_fail(%s)" % fetched_at)
     else:
-        vp = ds.get("vendor_published_at"); vid = ds.get("data_vintage_id")
-        if vid and vp:
-            avail_at = vp
-            try:
-                if pv._to_ts(vp) > pv._to_ts(prediction_cutoff, default_end_of_day=True):
-                    reasons.append("source_data_vendor_published_after_cutoff")
-            except Exception:
-                reasons.append("source_data_vendor_time_parse_fail")
-        else:
-            reasons.append("source_data_fetched_at_missing")
+        vr = _verify_vendor_vintage(ds, prediction_cutoff, lookup=vendor_evidence_lookup)
+        avail_at = vr.get("available_at")
+        reasons.extend(vr["reasons"])
     if ch is None:
         reasons.append("source_data_content_hash_missing")
     if not ds.get("schema_version"):
@@ -315,7 +360,7 @@ def build_training_samples_matched(labels, snapshots, data_snapshots, *, predict
                                     horizon=None, expected_feature_version=None,
                                     calendar_info=None, calendar_versions=None,
                                     calendar_versions_by_id=None, source_data_verify_content=True,
-                                    source_data_check=True) -> dict:
+                                    source_data_check=True, vendor_evidence_lookup=None) -> dict:
     """逐样本匹配 + 强制 PIT（含原始行情快照 PIT）。prediction_cutoff 缺失直接拒绝。"""
     if prediction_cutoff is None or (isinstance(prediction_cutoff, str) and prediction_cutoff.strip() == ""):
         raise ValueError("prediction_cutoff 不能为空：正式训练必须提供训练截止时点")
@@ -328,7 +373,7 @@ def build_training_samples_matched(labels, snapshots, data_snapshots, *, predict
         ds, d_err = match_data_snapshot_for_label(l, data_snapshots)
         parsed = _parse_pdv(l.get("price_data_version"))
         if source_data_check:
-            sd_pit = _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=source_data_verify_content)
+            sd_pit = _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=source_data_verify_content, vendor_evidence_lookup=vendor_evidence_lookup)
         else:
             sd_pit = {"ok": True, "reasons": [], "status": "skipped",
                       "available_at": (ds or {}).get("fetched_at"), "data_asof": (ds or {}).get("data_asof"),

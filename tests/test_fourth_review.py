@@ -126,10 +126,22 @@ def test_P0_01_snapshot_not_found_rejected():
 
 
 def test_P0_01_vendor_vintage_allows_when_no_fetched_at():
+    # P0-02（增量2）：vendor vintage 不再凭字符串放行，必须提供真实可核验证据（此处注入合规证据）。
     label, snap, ds = _consistent(fetched_at=None)
     ds["data_vintage_id"] = "vendor_v1"; ds["vendor_published_at"] = "2019-01-01T00:00:00"
-    r = _run(label, snap, ds)
+    ds["provider"] = "test"; ds["dataset"] = "ohlcv"
+    ev = {"verification_status": "verified", "content_hash": ds["content_hash"],
+          "source": ds.get("source"), "adjust_method": ds.get("adjust"),
+          "adjust_factor_version": ds.get("adjust_factor_version"),
+          "schema_version": ds.get("schema_version"),
+          "provider": "test", "dataset": "ohlcv", "symbol": ds["symbol"],
+          "vendor_published_at": "2019-01-01T00:00:00"}
+    r = pt.build_training_samples_matched(
+        [label], [snap], [ds], prediction_cutoff="2028-12-31", calendar_info=CAL_INFO,
+        calendar_versions_by_id={"cal-x": _cal_rec()}, source_data_check=True,
+        vendor_evidence_lookup=lambda _ds: ev)
     assert r["summary"]["eligible"] == 1, r["excluded_samples"]
+    assert r["samples"][0]["source_data_pit_status"] == "passed"
 
 
 # ================= P0-02：全量标签读取（不静默截断） =================
