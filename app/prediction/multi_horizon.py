@@ -311,7 +311,7 @@ def _rebuild_results(stored, mode):
     return list(by_symbol.values())
 
 
-def run_multi_horizon(codes, base_date=None, horizon_ids=None, mode=MODE_A, history_days=None):
+def run_multi_horizon(codes, base_date=None, horizon_ids=None, mode=MODE_A, history_days=None, progress_cb=None):
     mode = normalize_mode(mode)
     hcfgs = horizons_mod.resolve_horizons(horizon_ids)
     hid_list = [h["horizon_id"] for h in hcfgs]
@@ -319,12 +319,30 @@ def run_multi_horizon(codes, base_date=None, horizon_ids=None, mode=MODE_A, hist
     if not codes:
         raise ValueError("symbols 不能为空")
 
+    # P2-05：后台任务进度（总单元数 = 股票数 × 周期数）。progress_cb 为空时零影响，保持同步调用原行为。
+    total_units = max(1, len(codes) * len(hid_list))
+    t_start = time.time()
+
+    def _emit(stage, completed, **extra):
+        if not progress_cb:
+            return
+        try:
+            done = int(completed)
+            d = {"stage": stage, "completed": done, "total": int(total_units),
+                 "percent": int(round(100.0 * done / total_units)),
+                 "total_stocks": len(codes), "elapsed": round(time.time() - t_start, 2)}
+            d.update(extra)
+            progress_cb(d)
+        except Exception:
+            pass
+
     canonical_base = _canonical_base(codes, base_date, history_days)
     rkey = _run_key(canonical_base, mode, hid_list, codes)
     existing = mh_repository.find_run(rkey)
     if existing and existing.get("status") == "done":
         stored = mh_repository.get_predictions_by_run_id(existing["run_id"])
         results = _rebuild_results(stored, mode)
+        _emit("done", total_units, reused=True, done_stocks=len(codes))
         return {"run_id": existing["run_id"], "reused": True, "mode": mode,
                 "base_date": canonical_base, "horizons": hid_list,
                 "is_strict_backtest": _overall_strict(results, mode),
@@ -336,20 +354,30 @@ def run_multi_horizon(codes, base_date=None, horizon_ids=None, mode=MODE_A, hist
         "horizons": hid_list, "symbols": codes, "status": "running",
         "is_strict_backtest": False, "started_at": time.time(),
     })
+    _emit("starting", 0, current_stock=None, current_horizon=None, done_stocks=0)
 
     results, errors = [], []
+    completed = 0
     try:
-        for code in codes:
+        for ci, code in enumerate(codes):
             entry = {"code": code, "name": None, "base_date": None, "mode": mode, "horizons": {}, "error": None}
+            _emit("loading", completed, current_stock=code, current_horizon=None, done_stocks=ci)
             df, dq = data_adapter.load_history(code, days=history_days)
             if not getattr(dq, "ok", False):
                 entry["error"] = "data_quality: %s" % (getattr(dq, "reason", "不可用"))
-                errors.append({"code": code, "error": entry["error"]}); results.append(entry); continue
+                errors.append({"code": code, "error": entry["error"]})
+                results.append(entry)
+                completed += len(hid_list)
+                _emit("computing", completed, current_stock=code, done_stocks=ci + 1, errors=len(errors))
+                continue
             try:
                 base_index, actual_base = resolve_base_index(df, base_date)
             except Exception as e:
                 entry["error"] = str(e); errors.append({"code": code, "error": str(e)})
-                results.append(entry); continue
+                results.append(entry)
+                completed += len(hid_list)
+                _emit("computing", completed, current_stock=code, done_stocks=ci + 1, errors=len(errors))
+                continue
             entry["base_date"] = actual_base
             try:
                 from .. import services
@@ -357,6 +385,8 @@ def run_multi_horizon(codes, base_date=None, horizon_ids=None, mode=MODE_A, hist
             except Exception:
                 entry["name"] = code
             for hcfg in hcfgs:
+                _emit("computing", completed, current_stock=code,
+                      current_horizon=hcfg["horizon_id"], done_stocks=ci, errors=len(errors))
                 try:
                     r = compute_horizon_prediction(df, code, entry["name"], base_index, hcfg, mode, dq)
                 except Exception as e:
@@ -389,13 +419,18 @@ def run_multi_horizon(codes, base_date=None, horizon_ids=None, mode=MODE_A, hist
                 except Exception as _save_err:
                     entry.setdefault("save_errors", []).append(
                         "%s/%s: %s" % (code, hcfg["horizon_id"], type(_save_err).__name__))
+                completed += 1
+                _emit("computing", completed, current_stock=code,
+                      current_horizon=hcfg["horizon_id"], done_stocks=ci + 1, errors=len(errors))
             results.append(entry)
         strict_all = _overall_strict(results, mode)
         mh_repository.finish_run(run_id, "done", completed_at=time.time(),
                                  data_cutoff=(results[0]["base_date"] if results else None),
                                  is_strict_backtest=strict_all)
+        _emit("done", total_units, done_stocks=len(codes), errors=len(errors))
     except Exception as e:
         mh_repository.finish_run(run_id, "error", completed_at=time.time(), error_message=str(e)[:300])
+        _emit("error", completed, error=str(e)[:200])
         raise
 
     return {"run_id": run_id, "reused": False, "mode": mode,

@@ -314,6 +314,25 @@
     } catch (e) { /* ignore */ }
   }
   function fmtRet(x) { return x == null ? "-" : (x * 100).toFixed(2) + "%"; }
+  async function mhPollTask(tid, statusEl) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < 300000) {
+      const r = await pfetch(`${API}/multi-horizon/task/${tid}`).then(x => x.json());
+      if (!r.ok) throw new Error(r.error || "任务查询失败");
+      const st = r.status, pr = r.progress || {};
+      if (st === "done") { if (statusEl) statusEl.textContent = "完成"; return r.result; }
+      if (st === "error") throw new Error(r.error || "任务失败");
+      if (st === "interrupted" || st === "cancelled" || st === "rejected") throw new Error("任务已终止(" + st + ")");
+      if (statusEl) {
+        let t = "运行中…";
+        if (pr.percent != null) t = "运行中 " + pr.percent + "%";
+        if (pr.completed != null && pr.total) t += "（" + pr.completed + "/" + pr.total + (pr.current_stock ? "，当前 " + pr.current_stock : "") + "）";
+        statusEl.textContent = t;
+      }
+      await new Promise(res => setTimeout(res, 1200));
+    }
+    throw new Error("任务超时");
+  }
   window.mhRun = async function () {
     await mhInit();
     const date = $("mhDate").value || _localToday(), mode = $("mhMode").value;
@@ -321,12 +340,13 @@
     const hs = [...document.querySelectorAll("#mhHorizons input:checked")].map(x => x.value);
     if (!codes.length) { alert("请输入股票代码"); return; }
     if (!hs.length) { alert("请选择至少一个周期"); return; }
-    $("mhStatus").textContent = "运行中…";
+    $("mhStatus").textContent = "提交任务…";
+    $("mhResults").innerHTML = '<div class="loading"><span class="spinner"></span>排队/计算中…</div>';
     try {
-      const r = await pfetch(`${API}/multi-horizon`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbols: codes, base_date: date, horizons: hs, prediction_mode: mode }) }).then(x => x.json());
-      if (!r.ok) throw new Error(r.error || "失败");
-      $("mhStatus").textContent = "完成";
-      mhRender(r);
+      const r = await pfetch(`${API}/multi-horizon/task`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbols: codes, base_date: date, horizons: hs, prediction_mode: mode }) }).then(x => x.json());
+      if (!r.ok) throw new Error(r.error || "提交失败");
+      const result = await mhPollTask(r.task_id, $("mhStatus"));
+      mhRender(result);
     } catch (e) { $("mhStatus").textContent = "失败：" + e.message; $("mhResults").innerHTML = '<div class="err">' + esc(e.message) + "</div>"; }
   };
   window.mhSettle = async function () {

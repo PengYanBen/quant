@@ -63,7 +63,7 @@ def _dedup_key(kind, key_payload):
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _enqueue(kind, key_payload, fn, *args, **kwargs):
+def _enqueue(kind, key_payload, fn, *args, pass_tid=False, **kwargs):
     """提交后台任务：同参原子去重；超容量抛 QueueFull（不阻塞请求线程）。
 
     P2-05：去重检查、semaphore 占用、task 创建与登记在**同一临界区**内完成，
@@ -87,7 +87,7 @@ def _enqueue(kind, key_payload, fn, *args, **kwargs):
 
     def _wrapped():
         try:
-            _run_task(tid, fn, *args, **kwargs)
+            _run_task(tid, fn, *args, pass_tid=pass_tid, **kwargs)
         finally:
             with _active_lock:
                 _active.pop(key, None)
@@ -193,10 +193,10 @@ def run_prediction(codes, history_days=None, mc_sims=None) -> dict:
             "ok_count": sum(1 for r in results if not r.get("error")), "results": results}
 
 
-def _run_task(task_id, fn, *args, **kwargs):
+def _run_task(task_id, fn, *args, pass_tid=False, **kwargs):
     try:
         repository.update_task(task_id, status="running")
-        res = fn(*args, **kwargs)
+        res = fn(task_id, *args, **kwargs) if pass_tid else fn(*args, **kwargs)
         repository.update_task(task_id, status="done", result=res)
     except Exception as e:  # noqa
         repository.update_task(task_id, status="error", error=str(e))
@@ -242,3 +242,25 @@ def start_compare_task(code, days=None, refit_interval=None) -> str:
     from .backtest.compare import run_compare
     return _enqueue("compare", (str(code), days, refit_interval),
                     run_compare, code, days, refit_interval=refit_interval)
+
+
+def start_multi_horizon_task(codes, base_date=None, horizon_ids=None, mode=None) -> str:
+    """P2-05：多周期预测后台任务化（复用受限线程池 + 同参去重 + 进度回报）。
+
+    返回 task_id；任务进度写入 tasks.progress，可通过
+    GET /api/prediction/task/{tid} 或 GET /api/prediction/multi-horizon/task/{tid}
+    轮询（percent / completed / total / total_stocks / current_stock / stage）。
+    """
+    from . import multi_horizon
+    codes = [str(c).strip() for c in (codes or []) if str(c).strip()]
+    hid = list(horizon_ids or [])
+    mode_v = mode or multi_horizon.MODE_A
+
+    def _job(task_id):
+        return multi_horizon.run_multi_horizon(
+            codes, base_date=base_date, horizon_ids=(hid or None), mode=mode_v,
+            progress_cb=lambda p: repository.update_task_progress(task_id, p))
+
+    return _enqueue("multi_horizon",
+                    (",".join(sorted(codes)), str(base_date), ",".join(hid), str(mode_v)),
+                    _job, pass_tid=True)

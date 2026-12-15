@@ -28,7 +28,14 @@ def init_db():
             id TEXT PRIMARY KEY, code TEXT, asof TEXT, model TEXT, created REAL, payload TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS tasks(
             id TEXT PRIMARY KEY, type TEXT, status TEXT, created REAL, updated REAL,
-            error TEXT, result TEXT)""")
+            error TEXT, result TEXT, progress TEXT)""")
+        # P2-05：旧库增量迁移——补 tasks.progress 列（后台任务进度 JSON）
+        try:
+            _task_cols = {r[1] for r in c.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "progress" not in _task_cols:
+                c.execute("ALTER TABLE tasks ADD COLUMN progress TEXT")
+        except Exception:
+            pass
         c.execute("""CREATE TABLE IF NOT EXISTS backtests(
             id TEXT PRIMARY KEY, code TEXT, created REAL, status TEXT,
             params TEXT, metrics TEXT, error TEXT)""")
@@ -155,10 +162,22 @@ def update_task(tid, status=None, error=None, result=None):
                   (st, now, er, res, tid))
 
 
+def update_task_progress(tid, progress):
+    """P2-05：更新后台任务进度（JSON）。仅更新 progress/updated，不改 status/result。"""
+    _ensure()
+    now = time.time()
+    try:
+        blob = json.dumps(progress, ensure_ascii=False, default=str)
+    except Exception:
+        blob = "{}"
+    with _lock, _conn() as c:
+        c.execute("UPDATE tasks SET progress=?, updated=? WHERE id=?", (blob, now, tid))
+
+
 def get_task(tid):
     _ensure()
     with _lock, _conn() as c:
-        r = c.execute("SELECT id,type,status,created,updated,error,result FROM tasks WHERE id=?",
+        r = c.execute("SELECT id,type,status,created,updated,error,result,progress FROM tasks WHERE id=?",
                       (tid,)).fetchone()
     if not r:
         return None
@@ -168,8 +187,14 @@ def get_task(tid):
             result = json.loads(r[6])
         except Exception:
             result = r[6]
+    progress = None
+    if r[7]:
+        try:
+            progress = json.loads(r[7])
+        except Exception:
+            progress = None
     return {"id": r[0], "type": r[1], "status": r[2], "created": r[3],
-            "updated": r[4], "error": r[5], "result": result}
+            "updated": r[4], "error": r[5], "result": result, "progress": progress}
 
 
 def mark_stale_tasks():

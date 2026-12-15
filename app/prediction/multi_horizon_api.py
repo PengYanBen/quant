@@ -16,7 +16,7 @@ import re
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from . import config, horizons as horizons_mod, mh_repository, multi_horizon
+from . import config, horizons as horizons_mod, mh_repository, multi_horizon, repository, service
 
 router = APIRouter(tags=["prediction-mh"])
 _CODE_RE = re.compile(r"^\d{6}$")
@@ -69,42 +69,83 @@ def available_dates(code: str = "600000", start_date: str | None = None, end_dat
     return multi_horizon.available_dates_for(code, start_date=start_date, end_date=end_date)
 
 
-@router.post("/multi-horizon")
-async def multi_horizon_run(request: Request):
-    body = await _body(request)
+def _parse_run_params(body):
+    """解析并校验多周期运行参数；返回 (params_dict, error_response)。
+
+    params = {codes, base_date, mode, hcfgs}；校验失败时返回 (None, JSONResponse)。
+    同步端点 /multi-horizon 与后台任务端点 /multi-horizon/task 复用同一套校验。
+    """
     raw_codes = body.get("symbols") or body.get("codes")
     codes, err = _clean_codes(raw_codes)
     if err:
-        return JSONResponse(status_code=400, content={"ok": False, "error": err})
+        return None, JSONResponse(status_code=400, content={"ok": False, "error": err})
     base_date = body.get("base_date")
     if base_date not in (None, ""):
         base_date = str(base_date).strip()
         if not _DATE_RE.match(base_date):
-            return JSONResponse(status_code=400, content={"ok": False, "error": "base_date 需为 YYYY-MM-DD"})
+            return None, JSONResponse(status_code=400, content={"ok": False, "error": "base_date 需为 YYYY-MM-DD"})
         import pandas as pd
         try:
             _bd = pd.Timestamp(base_date)
         except Exception:
-            return JSONResponse(status_code=400, content={"ok": False, "error": "base_date 不是合法日期"})
+            return None, JSONResponse(status_code=400, content={"ok": False, "error": "base_date 不是合法日期"})
         if _bd > pd.Timestamp.today().normalize():
-            return JSONResponse(status_code=400, content={"ok": False, "error": "base_date 不能是未来日期"})
+            return None, JSONResponse(status_code=400, content={"ok": False, "error": "base_date 不能是未来日期"})
     mode = body.get("prediction_mode") or multi_horizon.MODE_A
     try:
         mode = multi_horizon.normalize_mode(mode)
     except ValueError as e:
-        return JSONResponse(status_code=400, content={"ok": False, "error": str(e)})
+        return None, JSONResponse(status_code=400, content={"ok": False, "error": str(e)})
     try:
         hcfgs = horizons_mod.resolve_horizons(body.get("horizons"))
     except ValueError as e:
-        return JSONResponse(status_code=400, content={"ok": False, "error": str(e)})
+        return None, JSONResponse(status_code=400, content={"ok": False, "error": str(e)})
+    return {"codes": codes, "base_date": (base_date or None), "mode": mode, "hcfgs": hcfgs}, None
+
+
+@router.post("/multi-horizon")
+async def multi_horizon_run(request: Request):
+    body = await _body(request)
+    params, err_resp = _parse_run_params(body)
+    if err_resp is not None:
+        return err_resp
     try:
         result = multi_horizon.run_multi_horizon(
-            codes, base_date=(base_date or None),
-            horizon_ids=[h["horizon_id"] for h in hcfgs], mode=mode)
+            params["codes"], base_date=params["base_date"],
+            horizon_ids=[h["horizon_id"] for h in params["hcfgs"]], mode=params["mode"])
     except Exception as e:  # noqa
         return JSONResponse(status_code=500, content={"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
     result["ok"] = True
     return result
+
+
+@router.post("/multi-horizon/task")
+async def multi_horizon_task(request: Request):
+    """P2-05：后台任务化执行多周期预测（不阻塞请求线程）。
+
+    立即返回 task_id；前端轮询 GET /multi-horizon/task/{task_id} 获取 status/progress/result。
+    复用受限线程池 + 同参任务去重；队列满返回 429。
+    """
+    body = await _body(request)
+    params, err_resp = _parse_run_params(body)
+    if err_resp is not None:
+        return err_resp
+    try:
+        tid = service.start_multi_horizon_task(
+            params["codes"], base_date=params["base_date"],
+            horizon_ids=[h["horizon_id"] for h in params["hcfgs"]], mode=params["mode"])
+    except service.QueueFull as e:
+        return JSONResponse(status_code=429, content={"ok": False, "error": str(e), "code": "queue_full"})
+    return {"ok": True, "task_id": tid}
+
+
+@router.get("/multi-horizon/task/{task_id}")
+def multi_horizon_task_status(task_id: str):
+    """P2-05：查询多周期后台任务状态/进度/结果。"""
+    t = repository.get_task(task_id)
+    if not t:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "task 不存在"})
+    return {"ok": True, **t}
 
 
 @router.post("/settle")

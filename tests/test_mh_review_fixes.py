@@ -217,3 +217,58 @@ class TestP107EvalModeIsolation:
         assert g["n"] == 1 and g["brier_direction"] is not None
         evAll = mh.evaluate_multi_horizon(horizon="T+5")
         assert evAll["by_horizon_mode"]["T+5::" + mh.MODE_A]["n"] == 1
+
+
+# ---------------- P2-05 多周期后台任务化 + 进度 ----------------
+class TestP205BackgroundTask:
+    def test_repository_progress_roundtrip(self, mh_db):
+        from app.prediction import repository
+        tid = repository.create_task("multi_horizon")
+        repository.update_task_progress(tid, {"percent": 42, "completed": 2, "total": 5})
+        t = repository.get_task(tid)
+        assert t["status"] == "pending"
+        assert t["progress"]["percent"] == 42
+        assert t["progress"]["total"] == 5
+
+    def test_run_multi_horizon_reports_progress(self, mh_db, monkeypatch):
+        from app.prediction import data_adapter, multi_horizon as mh
+        import app.services as services
+        df = _synth(400)
+        monkeypatch.setattr(data_adapter, "load_history", lambda code, **k: (df.copy(), _DQ()))
+        monkeypatch.setattr(services, "stock_name", lambda c: "X")
+        base = df["date"].iloc[-30].strftime("%Y-%m-%d")
+        seen = []
+        r = mh.run_multi_horizon(["600519"], base_date=base, horizon_ids=["T+1", "T+5"],
+                                 mode=mh.MODE_A, progress_cb=lambda p: seen.append(p))
+        assert r["results"]
+        assert seen, "应至少回调一次进度"
+        last = seen[-1]
+        assert last["stage"] == "done" and last["percent"] == 100
+        assert last["total"] == 2 and last["completed"] == 2
+        pcts = [p["percent"] for p in seen]
+        assert pcts == sorted(pcts), "进度百分比应单调不减"
+
+    def test_start_multi_horizon_task_plumbing(self, mh_db, monkeypatch):
+        import time
+        from app.prediction import repository, multi_horizon as mh, service
+
+        def _fake_run(codes, base_date=None, horizon_ids=None, mode=None, progress_cb=None):
+            if progress_cb:
+                progress_cb({"stage": "starting", "completed": 0, "total": 2, "percent": 0})
+                progress_cb({"stage": "computing", "completed": 1, "total": 2, "percent": 50})
+                progress_cb({"stage": "done", "completed": 2, "total": 2, "percent": 100})
+            return {"run_id": "run-x", "reused": False, "mode": mode,
+                    "horizons": horizon_ids or [], "results": [{"code": codes[0], "horizons": {}}]}
+
+        monkeypatch.setattr(mh, "run_multi_horizon", _fake_run)
+        tid = service.start_multi_horizon_task(["600519"], base_date=None,
+                                               horizon_ids=["T+1", "T+5"], mode=mh.MODE_A)
+        t = None
+        for _ in range(300):
+            t = repository.get_task(tid)
+            if t and t["status"] in ("done", "error"):
+                break
+            time.sleep(0.02)
+        assert t is not None and t["status"] == "done", t
+        assert t["result"]["run_id"] == "run-x"
+        assert t["progress"]["percent"] == 100
