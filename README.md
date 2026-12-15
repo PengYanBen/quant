@@ -15,8 +15,8 @@ pip install -r requirements.txt
 # 可选：按需配置（日志级别/日志保留时长/东财请求节流等），不配置则用默认值
 cp .env.example .env
 
-bash run.sh            # 默认 http://0.0.0.0:8080，端口占用会自动换端口
-# 或直接：python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8080
+bash run.sh            # 默认 http://127.0.0.1:8080（仅本机；端口占用会自动换端口）
+# 或（统一受控入口，内置监听地址安全校验）：python3 -m app.server --host 127.0.0.1 --port 8080
 ```
 
 浏览器打开 `http://<主机>:8080/` 即可。首次打开某个页面时，系统按需抓取并缓存数据，之后秒开。

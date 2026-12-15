@@ -1,13 +1,30 @@
 // Shared helpers for InStock frontend
 const API_BASE = "";
 
+// R5-P1-02：网页认证 —— 401 时提示输入令牌换取会话 Cookie（令牌不进前端源码），随后重试一次
+async function _authLogin(){
+  const t = window.prompt("该站点已启用访问认证，请输入访问令牌(API Token)：");
+  if(!t) throw new Error("未提供访问令牌");
+  const r = await fetch(API_BASE + "/api/auth/login", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    credentials:"same-origin", body: JSON.stringify({token:t})
+  });
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok || !j.ok) throw new Error(j.error||"登录失败");
+}
+async function authFetch(path, opts){
+  opts = opts || {}; opts.credentials = "same-origin";
+  let r = await fetch(API_BASE + path, opts);
+  if(r.status === 401){ await _authLogin(); r = await fetch(API_BASE + path, opts); }
+  return r;
+}
 async function api(path){
-  const r = await fetch(API_BASE + path);
+  const r = await authFetch(path);
   if(!r.ok) throw new Error("HTTP "+r.status);
   return await r.json();
 }
 async function post(path, body){
-  const r = await fetch(API_BASE + path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body||{})});
+  const r = await authFetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body||{})});
   return await r.json();
 }
 function toast(msg){

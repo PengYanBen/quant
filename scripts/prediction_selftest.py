@@ -319,10 +319,28 @@ def run():
     from app.prediction.calibration import conformal as _conf
     _q = _conf.conformal_qhat([(100 + (i % 5) * 2, 98, 102) for i in range(40)], alpha=0.2)
     check("P2-09 conformal_qhat 返回非负数", _q is not None and _q >= 0)
-    _wig = _conf.widen_targets({"close": {"p10": 98, "p90": 102, "interval_80": [98, 102]}},
-                               {"close": {"80": 2.0}})
+    # R5-P1-03：widen_targets 现为 fail-closed，需 rule+current_close+完整三目标；扩张后仍须满足涨跌停/一致性
+    from app.prediction import trading_rules as _trw
+    _cw = 100.0
+    _rulew = _trw.get_rule("600519", reference_price=_cw)
+    _full = {
+        "high": {"p10": 100, "p25": 101, "p50": 102, "p75": 103, "p90": 104},
+        "close": {"p10": 98, "p25": 99, "p50": 100, "p75": 101, "p90": 102},
+        "low": {"p10": 96, "p25": 97, "p50": 98, "p75": 99, "p90": 100},
+    }
+    _wig = _conf.widen_targets(_full, {"close": {"80": 2.0}}, current_close=_cw, rule=_rulew)
     check("P2-09 widen_targets 外扩区间",
           _wig["close"]["p10"] == 96 and _wig["close"]["p90"] == 104 and _wig["close"]["interval_80"] == [96, 104])
+    _band_ok_cal = all(90 - 1e-6 <= _wig[t][k] <= 110 + 1e-6
+                       for t in ("high", "low", "close") for k in ("p10", "p25", "p50", "p75", "p90"))
+    check("R5-P1-03 校准后仍在涨跌停带内且 LOW<=CLOSE<=HIGH",
+          _band_ok_cal and all(_wig["low"][k] <= _wig["close"][k] <= _wig["high"][k]
+                               for k in ("p10", "p25", "p50", "p75", "p90")))
+    try:
+        _conf.widen_targets(_full, {"close": {"80": 2.0}})  # 缺 rule/current_close 必须拒绝
+        check("R5-P1-03 缺规则必须拒绝校准", False, "未抛 CalibrationError")
+    except _conf.CalibrationError:
+        check("R5-P1-03 缺规则必须拒绝校准", True)
 
     from app.prediction.models.ensemble.ensemble import build_ensemble as _be
     _s = {"available": True,

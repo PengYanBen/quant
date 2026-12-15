@@ -3,6 +3,24 @@
   const API = "/api/prediction";
   let selected = [];
 
+  // R5-P1-02：认证感知 fetch —— 401 时提示输入令牌换取会话 Cookie，然后重试一次
+  async function _plogin() {
+    const t = window.prompt("该站点已启用访问认证，请输入访问令牌(API Token)：");
+    if (!t) throw new Error("未提供访问令牌");
+    const r = await fetch("/api/auth/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      credentials: "same-origin", body: JSON.stringify({ token: t }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) throw new Error(j.error || "登录失败");
+  }
+  async function pfetch(url, opts) {
+    opts = opts || {}; opts.credentials = "same-origin";
+    let r = await fetch(url, opts);
+    if (r.status === 401) { await _plogin(); r = await fetch(url, opts); }
+    return r;
+  }
+
   function $(id) { return document.getElementById(id); }
   function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
   function pct(x) { return (x == null) ? "-" : (x * 100).toFixed(1) + "%"; }
@@ -31,7 +49,7 @@
   async function pollTask(tid, statusEl) {
     const t0 = Date.now();
     while (Date.now() - t0 < 240000) {
-      const r = await fetch(`${API}/task/${tid}`).then(x => x.json());
+      const r = await pfetch(`${API}/task/${tid}`).then(x => x.json());
       if (r.status === "done") return r.result;
       if (r.status === "error") throw new Error(r.error || "任务失败");
       if (r.status === "interrupted" || r.status === "cancelled" || r.status === "rejected")
@@ -77,7 +95,7 @@
     $("predStatus").textContent = "提交任务…";
     $("predResults").innerHTML = '<div class="loading"><span class="spinner"></span>预测计算中…</div>';
     try {
-      const r = await fetch(`${API}/run`, {
+      const r = await pfetch(`${API}/run`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ codes: selected }),
       }).then(x => x.json());
@@ -91,19 +109,36 @@
     }
   };
 
+  function intervalLabel(it) {
+    if (it === "conformal_calibrated") return "共形校准";
+    if (it === "nominal_uncalibrated") return "名义(未校准)";
+    return "名义";
+  }
   function renderResults(result) {
     const rows = (result && result.results) || [];
     if (!rows.length) { $("predResults").innerHTML = '<div class="muted">无结果</div>'; return; }
     let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th>数据截止</th><th>今收</th>' +
-      '<th>收盘(P10/P50/P90·名义)</th><th>最高(P50)</th><th>最低(P50)</th><th>涨/跌/横</th><th>主模型</th><th>状态</th></tr></thead><tbody>';
+      '<th>名义收盘(P10/P50/P90)</th><th>校准后收盘(P10/P50/P90)</th><th>最高(P50)</th><th>最低(P50)</th><th>区间类型</th><th>涨/跌/横</th><th>主模型</th><th>状态</th></tr></thead><tbody>';
     rows.forEach(p => {
       const t = p.targets || {};
       const c = t.close || {}, hi = t.high || {}, lo = t.low || {}, pr = p.probabilities || {};
       const st = p.error ? `<span class="down">${esc(p.error)}</span>` : `<span class="up">OK</span>`;
       const pm = p.error ? '-' : esc(p.primary_model || 'statistical_baseline');
+      const ct = (p.calibrated_targets || {}).close || {};
+      const it = p.interval_type || 'nominal_p10_p90';
+      let calTxt;
+      if (it === 'conformal_calibrated' && ct.p10 != null) {
+        calTxt = `${num(ct.p10)} / <b>${num(ct.p50)}</b> / ${num(ct.p90)}`;
+      } else if (p.calibration_rejected_reason) {
+        calTxt = `<span class="down tiny">校准被拒：${esc(p.calibration_rejected_reason)}</span>`;
+      } else {
+        calTxt = '<span class="muted tiny">未校准</span>';
+      }
       h += `<tr><td>${esc(p.code)}</td><td>${esc(p.name)}</td><td>${esc(p.asof)}</td><td>${num(p.current_close)}</td>` +
         `<td>${num(c.p10)} / <b>${num(c.p50)}</b> / ${num(c.p90)}</td>` +
+        `<td>${calTxt}</td>` +
         `<td>${num(hi.p50)}</td><td>${num(lo.p50)}</td>` +
+        `<td>${esc(intervalLabel(it))}</td>` +
         `<td>${pct(pr.up)} / ${pct(pr.down)} / ${pct(pr.flat)}</td><td>${pm}</td><td>${st}</td></tr>`;
     });
     h += "</tbody></table></div>";
@@ -122,7 +157,7 @@
         `<td><b>${num(ens)}</b></td><td>${num(arima)}</td><td>${garch == null ? '-' : num(garch)}</td><td>${esc(hmm || '-')}</td></tr>`;
     });
     h += "</tbody></table></div>";
-    h += '<div class="muted tiny" style="margin-top:8px">当前主结果 = 统计基准（Monte Carlo 经验分布）；ML/融合未证明更优，仅作并列候选。区间为<b>名义 P10–P90</b>（未经共形校准），已做 LOW≤CLOSE≤HIGH 与涨跌停修正。融合是否更优见下方「对比回测」。</div>';
+    h += '<div class="muted tiny" style="margin-top:8px">当前主结果 = 统计基准（Monte Carlo 经验分布）；ML/融合未证明更优，仅作并列候选。区间类型逐票见上表：<b>共形校准</b> 表示已用历史残差校准（详见接口 calibration_applied）；<b>名义(未校准)</b> 表示无可用校准或校准被拒（原因见上表）。所有区间均已做 LOW≤CLOSE≤HIGH 与涨跌停修正。融合是否更优见下方「对比回测」。</div>';
     $("predResults").innerHTML = h;
     renderPredChart(rows);
   }
@@ -161,7 +196,7 @@
     $("cmpResults").innerHTML = '<div class="loading"><span class="spinner"></span>样本外多模型回测中…</div>';
     if (window._cmpChart) window._cmpChart.clear();
     try {
-      const r = await fetch(`${API}/backtest/run`, {
+      const r = await pfetch(`${API}/backtest/run`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ codes: [code], mode: "compare", days: days }),
       }).then(x => x.json());
@@ -220,7 +255,7 @@
   window.predLoadActuals = async function () {
     $("actStatus").textContent = "加载中…";
     try {
-      const r = await fetch(`${API}/actuals?limit=20`).then(x => x.json());
+      const r = await pfetch(`${API}/actuals?limit=20`).then(x => x.json());
       const arr = r.actuals || [];
       if (!arr.length) { $("actualsResults").innerHTML = '<div class="muted tiny">暂无可回填的预测（次日行情未出现或尚无预测记录）。</div>'; $("actStatus").textContent = ""; return; }
       let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>预测asof</th><th>实际日</th><th>实际收盘</th><th>预测P50</th><th>收盘误差</th><th>落入名义P10–P90</th></tr></thead><tbody>';

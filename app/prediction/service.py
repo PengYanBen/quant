@@ -7,6 +7,8 @@ base targets 仍取 statistical_mc（向后兼容），另附 models（各模型
 P2-01：显式标注 primary_model=statistical_baseline（当前默认主结果为统计基准；ML/融合未证明更优）。
 P2-03：受限线程池 + 有界任务队列(BoundedSemaphore) + 同参任务去重；队满抛 QueueFull（API 转 429）。
 """
+import hashlib
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -38,6 +40,29 @@ _active = {}            # 去重键 -> task_id
 _active_lock = threading.Lock()
 
 
+def _typed_arg(x):
+    if x is None:
+        return ["null"]
+    if isinstance(x, bool):
+        return ["bool", x]
+    if isinstance(x, int):
+        return ["int", x]
+    if isinstance(x, float):
+        return ["float", x]
+    if isinstance(x, str):
+        return ["str", x]
+    if isinstance(x, (list, tuple)):
+        return ["list", [_typed_arg(i) for i in x]]
+    return ["str", str(x)]
+
+
+def _dedup_key(kind, key_payload):
+    """R5-P2-08：规范化 JSON(kind+args，保留类型) -> SHA-256，规避字符串拼接碰撞。"""
+    payload = {"kind": str(kind), "args": [_typed_arg(a) for a in (key_payload or [])]}
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _enqueue(kind, key_payload, fn, *args, **kwargs):
     """提交后台任务：同参原子去重；超容量抛 QueueFull（不阻塞请求线程）。
 
@@ -46,7 +71,7 @@ def _enqueue(kind, key_payload, fn, *args, **kwargs):
     create_task / executor.submit 失败时均释放 semaphore 与去重占位，避免容量泄漏。
     锁内只做轻量 DB 写入（单条 INSERT），不执行长时间模型任务。
     """
-    key = kind + ":" + "|".join(str(x) for x in key_payload)
+    key = _dedup_key(kind, key_payload)
     with _active_lock:
         existing = _active.get(key)
         if existing is not None:
@@ -136,12 +161,19 @@ def predict_one(code: str, history_days=None, mc_sims=None) -> dict:
         _cal_map, _cal_meta, _cal_ok, _cal_reason = {}, {}, False, "calibration_error: %s" % type(_e).__name__
     if _cal_ok and _cal_map:
         from .calibration import conformal as _conf
-        base["calibrated_targets"] = _conf.widen_targets(
-            base.get("targets"), _cal_map, code=code,
-            current_close=base.get("current_close"),
-            trade_date=base.get("asof"), name=base.get("name"))
-        base["interval_type"] = "conformal_calibrated"
-        base["calibration_applied"] = _cal_meta
+        try:
+            base["calibrated_targets"] = _conf.widen_targets(
+                base.get("targets"), _cal_map, code=code,
+                current_close=base.get("current_close"),
+                trade_date=base.get("asof"), name=base.get("name"))
+            base["interval_type"] = "conformal_calibrated"
+            base["calibration_applied"] = _cal_meta
+        except Exception as _ce:  # R5-P1-03：校准失败 fail-closed，回退已验证名义区间并标原因
+            base["interval_type"] = "nominal_uncalibrated"
+            base["calibration_rejected_reason"] = "calibration_finalize_failed: %s: %s" % (
+                type(_ce).__name__, str(_ce)[:200])
+            if _cal_meta:
+                base["calibration_rejected_meta"] = _cal_meta
     else:
         if _cal_reason == "no_calibration":
             base["interval_type"] = "nominal_p10_p90"
@@ -172,7 +204,7 @@ def _run_task(task_id, fn, *args, **kwargs):
 
 def start_prediction_task(codes, history_days=None) -> str:
     codes = [str(c).strip() for c in (codes or []) if str(c).strip()]
-    return _enqueue("predict", (",".join(sorted(codes)), history_days or ""),
+    return _enqueue("predict", (",".join(sorted(codes)), history_days),
                     run_prediction, codes, history_days)
 
 
@@ -199,7 +231,7 @@ def start_train_task(codes) -> str:
 
 def start_backtest_task(code, days=None, include_ml=False) -> str:
     from .backtest.walk_forward import run_backtest
-    return _enqueue("backtest", (str(code), days or ""), run_backtest, code, days)
+    return _enqueue("backtest", (str(code), days), run_backtest, code, days)
 
 
 def start_compare_task(code, days=None, refit_interval=None) -> str:
@@ -208,5 +240,5 @@ def start_compare_task(code, days=None, refit_interval=None) -> str:
     P2-06：refit_interval 控制 ML 重训频率（1=daily_refit, >1=rolling_refit）。
     """
     from .backtest.compare import run_compare
-    return _enqueue("compare", (str(code), days or "", refit_interval or ""),
+    return _enqueue("compare", (str(code), days, refit_interval),
                     run_compare, code, days, refit_interval=refit_interval)

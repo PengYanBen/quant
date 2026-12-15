@@ -7,54 +7,81 @@ on:
     branches: [main]
 
 jobs:
-  syntax-and-selftest:
+  # ============================================================
+  # Core CI：仅主依赖（numpy/pandas/fastapi）。可选 ML 分支显式 SKIP。
+  # ============================================================
+  core-syntax-and-selftest:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
       - name: Install core deps
         run: |
           pip install fastapi uvicorn jinja2 pandas numpy requests akshare
-          pip install pytest
-
+          pip install pytest httpx
+      - name: Record versions
+        run: python -c "import sys,numpy,pandas;print('python',sys.version.split()[0]);print('numpy',numpy.__version__);print('pandas',pandas.__version__)"
       - name: Python syntax check (all .py files)
         run: |
           find app scripts -name "*.py" -exec python -c "import ast,sys; ast.parse(open(sys.argv[1],encoding='utf-8').read())" {} \;
-
-      - name: Run prediction selftest
+      - name: Run prediction selftest (core; optional ML SKIPs are explicit)
         env:
           PREDICTION_ENABLED: "1"
-        run: |
-          python scripts/prediction_selftest.py
-
+        run: python scripts/prediction_selftest.py
       - name: Node syntax check (JS files)
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - run: |
-          find web/static/js -name "*.js" -exec node --check {} \;
+      - run: find web/static/js -name "*.js" -exec node --check {} \;
 
-  pytest:
+  core-pytest:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
       - name: Install deps
-        run: |
-          pip install fastapi uvicorn jinja2 pandas numpy requests akshare pytest
+        run: pip install fastapi uvicorn jinja2 pandas numpy requests akshare pytest httpx
+      - name: Run fixture + auth + regression tests
+        env:
+          PREDICTION_ENABLED: "1"
+        run: python -m pytest tests/ -v
 
-      - name: Run fixture tests
+  # ============================================================
+  # ML Integration CI：安装 requirements-prediction.txt，跑通 ARIMA/GARCH/HMM/LGBM/XGB/融合/Compare。
+  # 要求预测自检零 SKIP（把未执行的模型测试显式暴露，绝不谎报为已通过）。
+  # ============================================================
+  ml-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install core + ML deps
+        run: |
+          pip install fastapi uvicorn jinja2 pandas numpy requests akshare pytest httpx
+          pip install -r requirements-prediction.txt
+      - name: Record ML versions
+        run: |
+          python -c "import sys,numpy,pandas;print('python',sys.version.split()[0]);print('numpy',numpy.__version__);print('pandas',pandas.__version__)"
+          python -c "import lightgbm,xgboost,statsmodels,arch,hmmlearn,sklearn;print('lightgbm',lightgbm.__version__,'xgboost',xgboost.__version__,'statsmodels',statsmodels.__version__,'arch',arch.__version__,'hmmlearn',hmmlearn.__version__,'sklearn',sklearn.__version__)"
+      - name: Prediction selftest WITH ML (must be zero SKIP)
         env:
           PREDICTION_ENABLED: "1"
         run: |
-          python -m pytest tests/ -v
+          set -e
+          python scripts/prediction_selftest.py | tee /tmp/selftest_ml.log
+          grep -q "FAIL=0" /tmp/selftest_ml.log
+          if grep -q "^SKIP" /tmp/selftest_ml.log; then
+            echo "::error::ML selftest still has SKIP items (optional deps should be installed):"
+            grep "^SKIP" /tmp/selftest_ml.log
+            exit 1
+          fi
+      - name: Full pytest WITH ML
+        env:
+          PREDICTION_ENABLED: "1"
+        run: python -m pytest tests/ -v

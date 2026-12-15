@@ -42,10 +42,15 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
     history_runs = []
     skipped_days = []
 
-    # P2-06：rolling_refit 状态
-    ml_models_cache = None     # {kind: models} 缓存
+    # P2-06 / R5-P2-03：rolling_refit 状态（含模型级训练状态，失败透明化）
+    ml_models_cache = {}       # {kind: models} 缓存
     trained_until = -1         # 缓存模型训练截止行索引
-    train_count = 0            # 实际训练次数
+    train_count = 0            # 实际训练批次次数
+    _ml_kinds = ("lightgbm", "xgboost")
+    model_train_state = {k: {"train_status": "not_trained", "trained_until": None,
+                             "stale_days": 0, "last_error": None} for k in _ml_kinds}
+    model_train_counts = {k: 0 for k in _ml_kinds}
+    last_ok_idx = {k: -1 for k in _ml_kinds}
 
     for t in range(start, n - 1):
         sub = d.iloc[:t + 1]
@@ -59,26 +64,37 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
             _uf = (getattr(_rule, "status_unknown_fields", "") or "").split(",")
             unknown_fields_seen.update(x for x in _uf if x)
 
-        # P2-06：rolling_refit —— 判断是否需要重训
-        need_train = (ml_models_cache is None) or (t - trained_until >= refit_interval)
+        # P2-06/R5-P2-03：rolling_refit —— 判断是否需要重训
+        need_train = (trained_until < 0) or (t - trained_until >= refit_interval)
         # 训练责任只属于 Compare：重训日前先训练一次，再把同一批模型用于当天和缓存。
         if need_train:
-            try:
-                from ..models.machine_learning import gbdt as _gbdt
-                new_cache = {}
-                for _kind in ("lightgbm", "xgboost"):
+            from ..models.machine_learning import gbdt as _gbdt
+            _any_new = False
+            for _kind in _ml_kinds:
+                _prev = (ml_models_cache or {}).get(_kind)
+                try:
                     _m = _gbdt.fit_models(sub, _kind)
-                    if _m is not None:
-                        new_cache[_kind] = _m
-                if new_cache:
-                    ml_models_cache = new_cache
-                    trained_until = t
-                    train_count += 1
-                elif ml_models_cache is None:
-                    ml_models_cache = {}
-            except Exception as e:
-                if ml_models_cache is None:
-                    ml_models_cache = {}
+                    _err = "fit_returned_none"
+                except Exception as _e:
+                    _m = None
+                    _err = "%s: %s" % (type(_e).__name__, str(_e)[:160])
+                if _m is not None:
+                    ml_models_cache[_kind] = _m
+                    last_ok_idx[_kind] = t
+                    model_train_state[_kind].update(
+                        train_status="success", trained_until=_dstr, stale_days=0, last_error=None)
+                    model_train_counts[_kind] += 1
+                    _any_new = True
+                else:
+                    # 训练失败：不得静默复用旧模型；有旧模型则标记 stale 并记录原因，无则 unavailable
+                    if _prev is not None:
+                        _sd = (t - last_ok_idx[_kind]) if last_ok_idx[_kind] >= 0 else None
+                        model_train_state[_kind].update(train_status="stale", stale_days=_sd, last_error=_err)
+                    else:
+                        model_train_state[_kind].update(train_status="unavailable", last_error=_err)
+            if _any_new:
+                trained_until = t
+                train_count += 1
 
         ml_models_arg = ml_models_cache if ml_models_cache is not None else {}
         try:
@@ -168,12 +184,28 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
     success_rate = succeeded_days / planned if planned else 0.0
     per_target_status = {tgt: ("done" if common_counts.get(tgt, 0) >= config.PREDICTION_MIN_BACKTEST_VALID else "incomplete") for tgt in _TARGETS}
     overall = "done"
-    
+
+    # R5-P2-03：模型级健康度 -> result_quality（模型缺失/训练失败不能无条件 complete）
+    _statuses = [st["train_status"] for st in model_train_state.values()]
+    _n_kinds = max(1, len(_ml_kinds))
+    _n_unavailable = sum(1 for s in _statuses if s == "unavailable")
+    _n_stale = sum(1 for s in _statuses if s == "stale")
+    if _n_unavailable >= _n_kinds:
+        model_quality = "degraded"          # 所有 ML 模型均不可用
+    elif _n_unavailable > 0 or _n_stale > 0:
+        model_quality = "partial"           # 部分模型缺失或正在使用过期模型
+    else:
+        model_quality = "complete"
+
     result_quality = "complete"
     if any(s == "incomplete" for s in per_target_status.values()):
         result_quality = "incomplete"
     elif success_rate < 0.80:
         result_quality = "incomplete"
+    elif model_quality == "degraded":
+        result_quality = "degraded"
+    elif model_quality == "partial":
+        result_quality = "partial"
     elif status_uncertain_days > 0:
         result_quality = "provisional"
 
@@ -207,7 +239,12 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
         "ml_strategy": strategy,
         "ml_refit_interval": refit_interval,
         "ml_train_count": train_count,
+        "ml_train_count_semantics": "训练批次数（每批训练 lightgbm+xgboost 两模型）",
         "ml_trained_until_idx": trained_until if trained_until >= 0 else None,
+        # R5-P2-03：模型级训练状态/陈旧度/失败原因透明化
+        "model_train_state": model_train_state,
+        "model_train_counts": model_train_counts,
+        "model_quality": model_quality,
     }
     metrics["_verdict"] = verdict
     metrics["_window"]["execution_status"] = overall

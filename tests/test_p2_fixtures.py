@@ -74,7 +74,7 @@ class TestP203MathFeaturesWindow:
         logret = np.diff(np.log(close))
         result = _fit_point(logret, window=100)
         assert isinstance(result, dict)
-        assert "mf_hmm_mapping_confidence" in result
+        assert "mf_hmm_mapping_similarity" in result
 
     def test_build_math_features_passes_window(self):
         from app.prediction.models import math_features
@@ -102,7 +102,7 @@ class TestP203MathFeaturesWindow:
         assert mdf is not None
         assert calls
         assert set(calls) <= {100}
-        assert "mf_hmm_mapping_confidence" in mdf.columns
+        assert "mf_hmm_mapping_similarity" in mdf.columns
 
 
 # ============================ P2-04：持久化指纹 ============================

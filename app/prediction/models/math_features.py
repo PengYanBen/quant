@@ -14,7 +14,7 @@ import pandas as pd
 
 MATH_FEATURE_COLUMNS = ["mf_arima_mu", "mf_garch_vol", "mf_egarch_vol",
                         "mf_hmm_p0", "mf_hmm_p1", "mf_hmm_p2",
-                        "mf_hmm_mapping_confidence"]
+                        "mf_hmm_mapping_similarity"]
 _NAN = {c: np.nan for c in MATH_FEATURE_COLUMNS}
 
 
@@ -80,23 +80,27 @@ def _fit_point(logret: np.ndarray, window: int = 250, previous_profile=None) -> 
             order = sorted(vol_by_state, key=lambda s: vol_by_state[s])
             if previous_profile:
                 import itertools
+                # R5-P2-04：对 mean/vol 标准化后再比较（避免原始日收益量级导致相似度虚高）
+                _vols = [profile[s]["vol"] for s in range(3)] + [previous_profile[i]["vol"] for i in range(3)]
+                _means = [profile[s]["mean"] for s in range(3)] + [previous_profile[i]["mean"] for i in range(3)]
+                _vs = float(np.std(_vols)) or (abs(float(np.mean(_vols))) * 0.01 + 1e-9)
+                _ms = float(np.std(_means)) or (abs(float(np.mean(_means))) * 0.01 + 1e-9)
                 best_order = None
                 best_cost = float("inf")
                 for candidate in itertools.permutations(range(3)):
-                    cost = sum(
-                        abs(profile[candidate[i]]["vol"] - previous_profile[i]["vol"])
-                        + abs(profile[candidate[i]]["mean"] - previous_profile[i]["mean"])
-                        for i in range(3)
-                    )
+                    cost = 0.0
+                    for i in range(3):
+                        dv = (profile[candidate[i]]["vol"] - previous_profile[i]["vol"]) / _vs
+                        dm = (profile[candidate[i]]["mean"] - previous_profile[i]["mean"]) / _ms
+                        cost += dv * dv + dm * dm
                     if cost < best_cost:
                         best_cost = cost
                         best_order = candidate
                 if best_order is not None:
                     order = list(best_order)
-            confidence = 1.0
-            if previous_profile:
-                confidence = float(np.clip(1.0 - best_cost / (1.0 + best_cost), 0.0, 1.0))
-            out["mf_hmm_mapping_confidence"] = confidence
+                # 归一化距离 -> 相似度分数（语义明确：值越小越不像，非“置信度”）
+                out["mf_hmm_mapping_similarity"] = float(1.0 / (1.0 + best_cost / 6.0))
+            # 首次拟合（无 previous_profile）：不输出相似度（保持 NaN），不臆造“置信度=1”
             p = hm.predict_proba(X)[-1]
             out["mf_hmm_p0"] = float(p[order[0]])
             out["mf_hmm_p1"] = float(p[order[1]])

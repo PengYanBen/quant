@@ -27,6 +27,8 @@ from .. import config
 
 _DEPS = ("lightgbm", "xgboost", "numpy", "pandas", "scikit-learn")
 _QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
+# R5-P2-01：模型输入列（须覆盖 feature_engineering 实际使用的全部列，含 pct_chg）
+MODEL_INPUT_COLUMNS = ("date", "open", "high", "low", "close", "volume", "amount", "pct_chg")
 _MANIFEST_VERSION = 2
 _LOCKS = threading.RLock()
 
@@ -88,6 +90,32 @@ def _deps_versions() -> dict:
     return out
 
 
+def _module_source_hash(mod) -> str:
+    try:
+        import inspect
+        return hashlib.sha256(inspect.getsource(mod).encode("utf-8")).hexdigest()[:16]
+    except Exception:
+        return "na"
+
+
+def _feature_impl_hashes() -> dict:
+    """R5-P2-02：把特征计算实现版本纳入指纹（改公式但不改列名也会触发重训）。"""
+    out = {"feature_implementation_hash": "na", "math_feature_implementation_hash": "na",
+           "feature_schema_version": "v1"}
+    try:
+        from .. import feature_engineering as fe
+        out["feature_schema_version"] = getattr(fe, "FEATURE_SCHEMA_VERSION", "v1")
+        out["feature_implementation_hash"] = _module_source_hash(fe)
+    except Exception:
+        pass
+    try:
+        from ..models import math_features as mf
+        out["math_feature_implementation_hash"] = _module_source_hash(mf)
+    except Exception:
+        pass
+    return out
+
+
 def _ml_hyperparams() -> dict:
     """与 gbdt._make_model 对应的关键超参；任一变化都会改变指纹 -> 触发重训。"""
     return {
@@ -101,14 +129,20 @@ def _ml_hyperparams() -> dict:
     }
 
 
-def _data_digest(df) -> str:
-    """对参与训练的标准化 K 线序列计算稳定 SHA-256 摘要。"""
+def _data_digest(df):
+    """对参与训练的全部模型输入列计算稳定 SHA-256 摘要（R5-P2-01）。
+
+    覆盖 feature_engineering 实际使用的全部列（含 pct_chg）。失败返回 None（fail-closed，
+    由 build_fingerprint 强制 cache miss），不再静默返回空字符串。
+    """
     if df is None:
-        return ""
+        return None
     try:
         d = df.copy().reset_index(drop=True)
         d = d.sort_values("date") if "date" in d.columns else d
-        cols = [c for c in ("date", "open", "high", "low", "close", "volume", "amount") if c in d.columns]
+        cols = [c for c in MODEL_INPUT_COLUMNS if c in d.columns]
+        if not any(c in cols for c in ("close", "open", "high", "low")):
+            return None
         norm = d[cols].copy()
         for c in cols:
             if c != "date":
@@ -116,7 +150,7 @@ def _data_digest(df) -> str:
         payload = norm.to_json(orient="records", date_format="iso")
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
     except Exception:
-        return ""
+        return None
 
 
 def pd_to_float(series):
@@ -137,11 +171,31 @@ def build_fingerprint(kind, *, data_asof=None, n_rows=None, source=None, adjust=
     except Exception:
         use_math = False
         cols = []
+    # R5-P2-01：data_digest fail-closed —— 摘要失败给唯一哨兵值，强制 cache miss（不静默复用）
+    if data_digest is not None:
+        _digest = str(data_digest)
+        _digest_status = "provided"
+    elif df is not None:
+        _computed = _data_digest(df)
+        if _computed is None:
+            import uuid as _uuid
+            _digest = "ERR:" + _uuid.uuid4().hex
+            _digest_status = "error"
+        else:
+            _digest = _computed
+            _digest_status = "ok"
+    else:
+        _digest = ""
+        _digest_status = "no_data"
+    _impl = _feature_impl_hashes()
     comp = {
         "manifest_version": _MANIFEST_VERSION,
         "kind": str(kind),
         "model_version": str(model_version or getattr(config, "PREDICTION_MODEL_VERSION", "v1")),
         "feature_columns": cols,
+        "feature_schema_version": _impl["feature_schema_version"],
+        "feature_implementation_hash": _impl["feature_implementation_hash"],
+        "math_feature_implementation_hash": _impl["math_feature_implementation_hash"],
         "use_math": use_math,
         "math_step": int(getattr(config, "PREDICTION_MATH_STEP", 20)),
         "math_window": int(getattr(config, "PREDICTION_MATH_WINDOW", 250)),
@@ -151,8 +205,9 @@ def build_fingerprint(kind, *, data_asof=None, n_rows=None, source=None, adjust=
         "data_asof": str(data_asof) if data_asof else None,
         "source": (None if source is None else str(source)),
         "adjust": (None if adjust is None else str(adjust)),
-        "data_digest": str(data_digest or _data_digest(df) or ""),
-        "data_columns": [c for c in ("date", "open", "high", "low", "close", "volume", "amount") if df is not None and c in df.columns],
+        "data_digest": _digest,
+        "data_digest_status": _digest_status,
+        "data_columns": [c for c in MODEL_INPUT_COLUMNS if df is not None and c in df.columns],
     }
     blob = json.dumps(comp, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest(), comp
@@ -201,6 +256,7 @@ def save_bundle(code, kind, fingerprint, data_asof, models, fingerprint_componen
                     "artifact_fingerprint": fingerprint,
                     "fingerprint_components": fingerprint_components or {},
                     "data_asof": str(data_asof) if data_asof else None,
+                    "data_digest_status": (fingerprint_components or {}).get("data_digest_status"),
                     "pickle_sha256": pkl_sha,
                     "deps": _deps_versions(), "created": time.time()}
             if extra:
@@ -252,6 +308,8 @@ def load_bundle(code, kind, fingerprint, data_asof=None, max_age_days=None):
         if "artifact_fingerprint" not in meta or "pickle_sha256" not in meta:
             return None
         if meta.get("artifact_fingerprint") != fingerprint:
+            return None
+        if meta.get("data_digest_status") == "error":
             return None
         if data_asof is not None and meta.get("data_asof") != str(data_asof):
             return None

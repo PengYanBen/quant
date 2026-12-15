@@ -26,14 +26,12 @@ else:
     _cors_origins = ["http://127.0.0.1:8080", "http://localhost:8080",
                      "http://127.0.0.1:8081", "http://localhost:8081"]
 
-_api_auth_enabled = os.getenv("API_AUTH_ENABLED", "0").strip().lower() in ("1", "true", "on", "yes")
-_api_auth_token = os.getenv("API_AUTH_TOKEN", "").strip()
-_host = os.getenv("HOST", "127.0.0.1").strip()
-_loopback_hosts = {"127.0.0.1", "localhost", "::1"}
-if _host and _host not in _loopback_hosts and (_api_auth_enabled is False):
-    raise RuntimeError("Refusing non-loopback HOST=%s without API_AUTH_ENABLED=1" % _host)
-if _api_auth_enabled and not _api_auth_token:
-    raise RuntimeError("API_AUTH_ENABLED=1 requires a non-empty API_AUTH_TOKEN")
+from . import auth as auth_mod
+# R5-P1-01：启动安全校验（防御性；正式启动请走 app/server.py 受控入口）。
+# 非 loopback 监听必须启用认证且 token 非空，否则拒绝导入/启动。
+_startup_ok, _startup_reason = auth_mod.validate_startup_config(os.getenv("HOST", "127.0.0.1"))
+if not _startup_ok:
+    raise RuntimeError(_startup_reason)
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -51,12 +49,52 @@ app.add_middleware(logging_setup.TraceMiddleware)
 
 @app.middleware("http")
 async def api_auth_middleware(request: Request, call_next):
-    if _api_auth_enabled and request.url.path.startswith("/api/"):
-        authorization = request.headers.get("Authorization", "")
-        scheme, _, supplied = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not supplied or not secrets.compare_digest(supplied, _api_auth_token):
+    # CORS 预检一律放行（不能被认证中间件提前拦截）
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    path = request.url.path
+    if auth_mod.auth_enabled() and path.startswith("/api/") and not auth_mod.is_exempt_path(path):
+        # R5-P1-02：写操作同源校验（CSRF 辅助，配合 SameSite=Strict Cookie）
+        if request.method in ("POST", "PUT", "DELETE", "PATCH") and not auth_mod.same_origin(request):
+            return JSONResponse(status_code=403, content={"ok": False, "error": "CSRF origin mismatch"})
+        # Bearer（外部 API）或 会话 Cookie（网页）任一通过即可
+        if not auth_mod.request_authenticated(request):
             return JSONResponse(status_code=401, content={"ok": False, "error": "Unauthorized"})
     return await call_next(request)
+
+
+# R5-P1-02：浏览器网页认证端点（用同一 token 换取会话 Cookie，token 不入前端源码）
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    enabled = auth_mod.auth_enabled()
+    return {"ok": True, "auth_required": enabled,
+            "authenticated": (not enabled) or auth_mod.request_authenticated(request)}
+
+
+@app.post("/api/auth/login")
+async def auth_login(request: Request):
+    if not auth_mod.auth_enabled():
+        return {"ok": True, "auth_required": False}
+    body = await _trade_body(request) or {}
+    if not auth_mod.check_token(str(body.get("token") or "")):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "令牌无效"})
+    sid = auth_mod.SESSIONS.create()
+    resp = JSONResponse(content={"ok": True, "auth_required": True})
+    resp.set_cookie(auth_mod.SESSION_COOKIE, sid, httponly=True, samesite="strict",
+                    secure=auth_mod.cookie_secure(), max_age=auth_mod.session_ttl(), path="/")
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    sid = request.cookies.get(auth_mod.SESSION_COOKIE)
+    if sid:
+        auth_mod.SESSIONS.revoke(sid)
+    resp = JSONResponse(content={"ok": True})
+    resp.delete_cookie(auth_mod.SESSION_COOKIE, path="/")
+    return resp
+
+
 app.mount("/static", StaticFiles(directory=str(WEB / "static")), name="static")
 templates = Jinja2Templates(directory=str(WEB / "templates"))
 

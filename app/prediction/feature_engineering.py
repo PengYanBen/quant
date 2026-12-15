@@ -9,6 +9,9 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+# R5-P2-02：特征 schema 版本（改特征公式/列语义时递增，纳入模型指纹）
+FEATURE_SCHEMA_VERSION = "v2"
+
 FEATURE_COLUMNS = [
     "ret1", "logret", "ma5", "ma10", "ma20", "ma60", "ema12", "ema26",
     "rsi14", "macd_dif", "macd_dea", "macd_hist", "kdj_k", "kdj_d", "kdj_j",
