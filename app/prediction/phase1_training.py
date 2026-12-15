@@ -1,15 +1,15 @@
-"""Phase 1 训练数据集构造器（Gate A · P0-01：逐样本匹配 + 强制 PIT）+ 第三轮 P0-01/Item2/P1-05。
+"""Phase 1 训练数据集构造器（Gate A + 第四轮 P0-01/P0-02/P1-01）。
 
 本模块是模型训练数据的**唯一正式入口**（repository/loader 层强制）。
 
-第三轮修复：
-- P0-01：训练入口必须拒绝空 cutoff；每条样本强制 PIT（cutoff 缺失、available_at 缺失、逐特征证据缺失
-  均拒绝）；每样本保存 PIT 证据。旧的标签级 ``build_training_samples`` 降级为 PREVIEW 预览 helper，
-  禁止用于正式训练（mode=STRICT 直接报错）。
-- Item2：``match_data_snapshot_for_label`` 不再「前缀取排序首条」。优先完整 content_hash；支持标签显式
-  绑定 source_data_snapshot_id；多候选时继续按 source/adjust 消歧；仍无法唯一确定则排除；校验
-  symbol/content_hash/source/adjust。
-- P1-05：逐样本校验把 prediction_cutoff 传入日历权威校验，要求日历版本 fetched_at<=cutoff。
+第四轮修复：
+- P0-01：原始行情快照进入 Strict PIT。逐样本校验 source_data_snapshot 的存在/内容完整/content_hash
+  重算一致/symbol·source·adjust·schema·adjust_factor_version 一致/实际可获得时间(fetched_at 或 vendor vintage)
+  <= prediction_cutoff；无法证明历史可获得性 → 拒绝。每样本保存 source_data_pit_evidence。
+- P0-02：正式训练全量分页读取标签（load_all_labels），校验数量一致、无重复/遗漏；不完整则 dataset_status=incomplete
+  且不返回 Strict PIT 合格集；返回 database_label_count/loaded_label_count/eligible/excluded/pagination_count/
+  dataset_complete/dataset_status/truncation_detected 审计。
+- P1-01：把 calendar_versions_by_id 传入 PIT，按 label.calendar_version_id 取不可变日历记录（旧标签无 id → 证据不足）。
 """
 from __future__ import annotations
 
@@ -42,7 +42,6 @@ def _default_feature_version() -> str:
 
 
 def _parse_pdv(price_data_version):
-    """解析 price_data_version：asof|source|adjust|content=<token>。返回 dict 或 None。"""
     if not price_data_version:
         return None
     parts = str(price_data_version).split("|")
@@ -57,10 +56,8 @@ def _parse_pdv(price_data_version):
     return {"asof": parts[0], "source": parts[1], "adjust": parts[2], "token": token}
 
 
-# ================= 逐样本匹配 =================
-
+# ================= 特征快照匹配 =================
 def match_snapshot_for_label(label, snapshots, expected_feature_version=None):
-    """为单条标签匹配它自己的特征快照。返回 (snapshot|None, errors)。匹配键：symbol+anchor+source_data_version。"""
     errors = []
     sym = str(label.get("symbol"))
     anchor = str(label.get("anchor_date"))
@@ -101,8 +98,8 @@ def match_snapshot_for_label(label, snapshots, expected_feature_version=None):
     return snap, []
 
 
+# ================= 行情快照匹配 =================
 def _verify_data_snapshot(ds, symbol, parsed) -> list:
-    """校验候选行情快照身份：symbol / content_hash / source / adjust。"""
     errs = []
     if str(ds.get("symbol")) != str(symbol):
         errs.append("source_data_snapshot_symbol_mismatch")
@@ -124,13 +121,11 @@ def _verify_data_snapshot(ds, symbol, parsed) -> list:
 
 
 def match_data_snapshot_for_label(label, data_snapshots):
-    """匹配原始行情快照（Item2）：唯一匹配/显式绑定；多候选歧义→排除；不做「前缀取首条」。"""
     sym = str(label.get("symbol"))
     parsed = _parse_pdv(label.get("price_data_version"))
     if not parsed:
         return None, ["label_data_version_missing"]
     token = parsed["token"]
-    # 1) 标签显式绑定 source_data_snapshot_id → 直接核验
     explicit = label.get("source_data_snapshot_id")
     if explicit:
         cand = [d for d in data_snapshots if str(d.get("snapshot_id")) == str(explicit)]
@@ -138,50 +133,98 @@ def match_data_snapshot_for_label(label, data_snapshots):
             return None, ["source_data_snapshot_not_found"]
         errs = _verify_data_snapshot(cand[0], sym, parsed)
         return (None, errs) if errs else (cand[0], [])
-    # 2) 按 symbol + 内容 hash 前缀匹配
     cand = [d for d in data_snapshots
             if str(d.get("symbol")) == sym and str(d.get("content_hash") or "").startswith(token)]
-    # 2a) 优先完整 content_hash 精确匹配
     if len(token) >= 64:
         cand = [d for d in cand if str(d.get("content_hash")) == token]
     if not cand:
         return None, ["source_data_snapshot_missing"]
-    # 2b) 多候选 → 继续按 source / adjust 消歧（前缀碰撞）
     if len(cand) > 1:
         cand = [d for d in cand if d.get("source") in (None, "") or str(d.get("source")) == str(parsed["source"])]
         cand = [d for d in cand if d.get("adjust") in (None, "") or str(d.get("adjust")) == str(parsed["adjust"])]
     if not cand:
         return None, ["source_data_snapshot_version_mismatch"]
     if len(cand) > 1:
-        # 仍无法唯一确定 → 拒绝（不猜、不取排序首条）
         return None, ["source_data_snapshot_ambiguous(%d)" % len(cand)]
     errs = _verify_data_snapshot(cand[0], sym, parsed)
     return (None, errs) if errs else (cand[0], [])
 
 
-def _pit_evidence(label, snapshot, data_snapshot, prediction_cutoff) -> dict:
-    avail_map = ((snapshot or {}).get("feature_quality") or {}).get("per_feature_available_at") or {}
-    return {
-        "prediction_cutoff": (None if prediction_cutoff is None else str(prediction_cutoff)),
-        "snapshot_available_at": (snapshot or {}).get("available_at"),
-        "label_available_at": label.get("label_available_at"),
-        "feature_available_evidence_count": len(avail_map),
-        "feature_value_count": len((snapshot or {}).get("feature_values") or {}),
-        "calendar_version": label.get("trading_calendar_version"),
-        "feature_snapshot_id": (snapshot or {}).get("snapshot_id"),
-        "source_data_snapshot_id": (data_snapshot or {}).get("snapshot_id"),
-        "source_data_version": label.get("price_data_version"),
-    }
+# ================= P0-01：原始行情快照 PIT =================
+def _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=True) -> dict:
+    """原始行情快照 Strict PIT。返回 {ok, reasons, status, available_at, data_asof, fetched_at}。"""
+    reasons = []
+    if ds is None:
+        return {"ok": False, "reasons": ["source_data_snapshot_missing"], "status": "missing",
+                "available_at": None, "data_asof": None, "fetched_at": None}
+    fetched_at = ds.get("fetched_at")
+    data_asof = ds.get("data_asof")
+    ch = ds.get("content_hash")
+    avail_at = None
+    # 可获得性：A 真实 fetched_at<=cutoff；B vendor 历史 PIT/vintage（需版本ID+发布时间）
+    if not pv._is_missing(fetched_at):
+        avail_at = fetched_at
+        try:
+            if pv._to_ts(fetched_at) > pv._to_ts(prediction_cutoff, default_end_of_day=True):
+                reasons.append("source_data_fetched_after_cutoff(fetched=%s > cutoff=%s)" % (fetched_at, prediction_cutoff))
+        except Exception:
+            reasons.append("source_data_fetched_at_parse_fail(%s)" % fetched_at)
+    else:
+        vp = ds.get("vendor_published_at"); vid = ds.get("data_vintage_id")
+        if vid and vp:
+            avail_at = vp
+            try:
+                if pv._to_ts(vp) > pv._to_ts(prediction_cutoff, default_end_of_day=True):
+                    reasons.append("source_data_vendor_published_after_cutoff")
+            except Exception:
+                reasons.append("source_data_vendor_time_parse_fail")
+        else:
+            reasons.append("source_data_fetched_at_missing")
+    if ch is None:
+        reasons.append("source_data_content_hash_missing")
+    if not ds.get("schema_version"):
+        reasons.append("source_data_schema_version_missing")
+    if not ds.get("adjust_factor_version"):
+        reasons.append("source_data_adjust_factor_version_missing")
+    if parsed:
+        if ds.get("source") not in (None, "") and parsed.get("source") not in (None, "") \
+                and str(ds.get("source")) != str(parsed["source"]):
+            reasons.append("source_data_source_mismatch")
+        if ds.get("adjust") not in (None, "") and parsed.get("adjust") not in (None, "") \
+                and str(ds.get("adjust")) != str(parsed["adjust"]):
+            reasons.append("source_data_adjust_mismatch")
+    # 内容完整 + content_hash 重算一致
+    cj = ds.get("content_json")
+    if not cj and ds.get("snapshot_id"):
+        try:
+            meta = phase1_store.get_data_snapshot_content(ds.get("snapshot_id"))
+            cj = (meta or {}).get("content_json")
+        except Exception:
+            cj = None
+    if not cj:
+        reasons.append("source_data_content_missing")
+    elif verify_content:
+        try:
+            from . import data_versioning as dv
+            rec_df = dv.df_from_content_json(cj)
+            if dv.content_hash(rec_df) != ch:
+                reasons.append("source_data_content_hash_mismatch")
+        except Exception:
+            reasons.append("source_data_content_hash_verify_failed")
+    ok = len(reasons) == 0
+    return {"ok": ok, "reasons": reasons, "status": "passed" if ok else "failed",
+            "available_at": avail_at, "data_asof": data_asof, "fetched_at": fetched_at}
 
 
+# ================= 逐样本特征/标签/日历 PIT =================
 def _validate_matched_sample(label, snapshot, data_snapshot, prediction_cutoff,
-                             expected_feature_version, calendar_info, calendar_versions) -> list:
-    """对已匹配的 (label, snapshot, data_snapshot) 执行逐样本 PIT 校验，返回错误列表。"""
+                             expected_feature_version, calendar_info, calendar_versions,
+                             calendar_versions_by_id=None) -> list:
     errors = []
     if label.get("label_status") != "mature":
         errors.append("label_not_mature(%s)" % label.get("label_status"))
     if snapshot is not None:
-        r = pv.validate_feature_snapshot_pit(snapshot, prediction_cutoff)  # cutoff/avail/逐特征证据 严格
+        r = pv.validate_feature_snapshot_pit(snapshot, prediction_cutoff)
         if not r["ok"]:
             errors.extend(r["reasons"])
         if expected_feature_version is not None:
@@ -193,9 +236,10 @@ def _validate_matched_sample(label, snapshot, data_snapshot, prediction_cutoff,
     r = pv.validate_label_availability([label], prediction_cutoff)
     if not r["ok"]:
         errors.extend(r["reasons"])
-    # P1-05：把 prediction_cutoff 传入日历权威校验（要求 fetched_at<=cutoff）
     r = pv.validate_calendar_authority([label], calendar_versions=calendar_versions,
-                                       calendar_info=calendar_info, prediction_cutoff=prediction_cutoff)
+                                       calendar_info=calendar_info, prediction_cutoff=prediction_cutoff,
+                                       calendar_versions_by_id=calendar_versions_by_id,
+                                       require_calendar_version_id=(calendar_versions_by_id is not None))
     if not r["ok"]:
         errors.extend(r["reasons"])
     r = pv.validate_data_version_evidence(label.get("price_data_version"))
@@ -204,12 +248,14 @@ def _validate_matched_sample(label, snapshot, data_snapshot, prediction_cutoff,
     return errors
 
 
-def _make_sample(label, snapshot, data_snapshot, prediction_cutoff, errors) -> dict:
+def _make_sample(label, snapshot, data_snapshot, prediction_cutoff, errors, sd_pit=None) -> dict:
     sym = label.get("symbol"); anchor = label.get("anchor_date"); horizon = label.get("horizon")
     fsid = (snapshot or {}).get("snapshot_id"); lid = label.get("label_id")
     dssid = (data_snapshot or {}).get("snapshot_id"); fv = (snapshot or {}).get("feature_version")
     lv = label.get("calculation_version"); sdv = label.get("price_data_version")
     sid = _det(["sample", sym, anchor, horizon, fsid, lid, dssid, str(prediction_cutoff), fv, sdv])
+    sd_pit = sd_pit or {}
+    avail_map = ((snapshot or {}).get("feature_quality") or {}).get("per_feature_available_at") or {}
     return {
         "sample_id": sid, "symbol": sym, "anchor_date": anchor, "horizon": horizon,
         "prediction_cutoff": str(prediction_cutoff),
@@ -217,9 +263,27 @@ def _make_sample(label, snapshot, data_snapshot, prediction_cutoff, errors) -> d
         "feature_version": fv, "label_version": lv, "source_data_version": sdv,
         "label_status": label.get("label_status"), "target_date": label.get("target_date"),
         "label_available_at": label.get("label_available_at"),
+        "calendar_version_id": label.get("calendar_version_id"),
+        # P0-01 原始行情 PIT 证据
+        "source_data_fetched_at": (data_snapshot or {}).get("fetched_at"),
+        "source_data_asof": (data_snapshot or {}).get("data_asof"),
+        "source_data_available_at": sd_pit.get("available_at"),
+        "source_data_pit_status": sd_pit.get("status", "unknown"),
+        "source_data_pit_evidence": sd_pit,
         "pit_validation_status": "passed" if not errors else "failed",
         "validation_errors": list(errors),
-        "pit_evidence": _pit_evidence(label, snapshot, data_snapshot, prediction_cutoff),
+        "pit_evidence": {
+            "prediction_cutoff": (None if prediction_cutoff is None else str(prediction_cutoff)),
+            "snapshot_available_at": (snapshot or {}).get("available_at"),
+            "label_available_at": label.get("label_available_at"),
+            "feature_available_evidence_count": len(avail_map),
+            "feature_value_count": len((snapshot or {}).get("feature_values") or {}),
+            "calendar_version": label.get("trading_calendar_version"),
+            "calendar_version_id": label.get("calendar_version_id"),
+            "feature_snapshot_id": fsid,
+            "source_data_snapshot_id": dssid,
+            "source_data_version": sdv,
+        },
     }
 
 
@@ -238,8 +302,10 @@ def _summarize(samples, excluded, input_count):
 
 def build_training_samples_matched(labels, snapshots, data_snapshots, *, prediction_cutoff,
                                     horizon=None, expected_feature_version=None,
-                                    calendar_info=None, calendar_versions=None) -> dict:
-    """逐样本匹配 + 强制 PIT 的纯函数入口。prediction_cutoff 缺失直接拒绝（抛 ValueError）。"""
+                                    calendar_info=None, calendar_versions=None,
+                                    calendar_versions_by_id=None, source_data_verify_content=True,
+                                    source_data_check=True) -> dict:
+    """逐样本匹配 + 强制 PIT（含原始行情快照 PIT）。prediction_cutoff 缺失直接拒绝。"""
     if prediction_cutoff is None or (isinstance(prediction_cutoff, str) and prediction_cutoff.strip() == ""):
         raise ValueError("prediction_cutoff 不能为空：正式训练必须提供训练截止时点")
     cand = list(labels or [])
@@ -249,11 +315,21 @@ def build_training_samples_matched(labels, snapshots, data_snapshots, *, predict
     for l in cand:
         snap, s_err = match_snapshot_for_label(l, snapshots, expected_feature_version)
         ds, d_err = match_data_snapshot_for_label(l, data_snapshots)
+        parsed = _parse_pdv(l.get("price_data_version"))
+        if source_data_check:
+            sd_pit = _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=source_data_verify_content)
+        else:
+            sd_pit = {"ok": True, "reasons": [], "status": "skipped",
+                      "available_at": (ds or {}).get("fetched_at"), "data_asof": (ds or {}).get("data_asof"),
+                      "fetched_at": (ds or {}).get("fetched_at")}
         errors = list(s_err) + list(d_err)
         if snap is not None and ds is not None:
-            errors += _validate_matched_sample(l, snap, ds, prediction_cutoff,
-                                               expected_feature_version, calendar_info, calendar_versions)
-        sample = _make_sample(l, snap, ds, prediction_cutoff, errors)
+            errors += _validate_matched_sample(l, snap, ds, prediction_cutoff, expected_feature_version,
+                                               calendar_info, calendar_versions, calendar_versions_by_id)
+        for r in sd_pit["reasons"]:
+            if r not in errors:
+                errors.append(r)
+        sample = _make_sample(l, snap, ds, prediction_cutoff, errors, sd_pit)
         (samples if not errors else excluded).append(sample)
     return {
         "ok": len(samples) > 0 and len(excluded) == 0,
@@ -266,30 +342,51 @@ def build_training_samples_matched(labels, snapshots, data_snapshots, *, predict
 
 def build_training_dataset_from_store(symbol, *, prediction_cutoff, horizon=None,
                                       expected_feature_version=None) -> dict:
-    """正式训练唯一入口（repository 层强制）。prediction_cutoff 缺失直接拒绝。"""
+    """正式训练唯一入口（repository 层强制）：全量分页读取标签，禁止静默截断（P0-02）。"""
     if prediction_cutoff is None or (isinstance(prediction_cutoff, str) and prediction_cutoff.strip() == ""):
         raise ValueError("prediction_cutoff 不能为空：正式训练必须提供训练截止时点")
-    labels = phase1_store.get_labels(symbol)
+    load = phase1_store.load_all_labels(symbol=symbol)
+    audit = {"database_label_count": load.get("database_label_count"),
+             "loaded_label_count": load.get("loaded_label_count"),
+             "pagination_count": load.get("pagination_count"),
+             "dataset_complete": load.get("dataset_complete"),
+             "dataset_status": load.get("dataset_status"),
+             "truncation_detected": load.get("truncation_detected")}
+    if not load.get("dataset_complete"):
+        return {"ok": False, "dataset_complete": False, "dataset_status": load.get("dataset_status"),
+                "samples": [], "excluded_samples": [],
+                "summary": {"total": load.get("loaded_label_count", 0), "eligible": 0, "excluded": 0,
+                            "excluded_by_reason": {}, "by_horizon": {}, "by_data_version": {}},
+                "sample_count": 0, "excluded_count": 0, "input_count": load.get("loaded_label_count", 0),
+                "eligible_sample_count": 0, "excluded_sample_count": 0,
+                "reason": "dataset_incomplete", **audit}
+    labels = load["labels"]
     snapshots = phase1_store.list_all_feature_snapshots(symbol=symbol)
     data_snapshots = phase1_store.list_all_data_snapshots(symbol=symbol)
     cal_info = _current_calendar_info()
     cal_versions = phase1_store.calendar_versions_map()
-    return build_training_samples_matched(
+    try:
+        cal_by_id = phase1_store.calendar_versions_by_id()
+    except Exception:
+        cal_by_id = {}
+    res = build_training_samples_matched(
         labels, snapshots, data_snapshots, prediction_cutoff=prediction_cutoff, horizon=horizon,
         expected_feature_version=expected_feature_version, calendar_info=cal_info,
-        calendar_versions=cal_versions)
+        calendar_versions=cal_versions, calendar_versions_by_id=cal_by_id, source_data_verify_content=True)
+    res.update(audit)
+    res["dataset_complete"] = True
+    res["dataset_status"] = "complete"
+    res["eligible_sample_count"] = res["sample_count"]
+    res["excluded_sample_count"] = res["excluded_count"]
+    return res
 
 
-# ================= 标签级纯函数（降级为 PREVIEW 预览 helper，禁止作为正式训练入口）=================
-
+# ================= 标签级纯函数（预览 helper，禁止作为正式训练入口）=================
 def build_training_samples(labels, *, prediction_cutoff, horizon=None,
                            expected_feature_version=None, snapshot=None,
                            calendar_info=None, calendar_versions=None,
                            price_data_version=None, mode=pv.PREVIEW_MODE) -> dict:
-    """标签级预览过滤（不涉及快照匹配）。**禁止**用于正式训练：mode=STRICT 直接报错。
-
-    正式训练必须使用 build_training_dataset_from_store / build_training_samples_matched（含快照匹配）。
-    """
+    """标签级预览过滤。**禁止**用于正式训练：mode=STRICT 直接报错。"""
     if mode == pv.STRICT_MODE:
         raise RuntimeError("build_training_samples 是标签级预览 helper，不能作为正式训练入口；"
                            "请使用 build_training_dataset_from_store（含逐样本快照匹配 + 强制 PIT）")
@@ -298,7 +395,6 @@ def build_training_samples(labels, *, prediction_cutoff, horizon=None,
     cand = list(labels or [])
     if horizon is not None:
         cand = [l for l in cand if str(l.get("horizon")).upper() == str(horizon).upper()]
-
     eligible, excluded = [], []
     for l in cand:
         reasons = []
@@ -328,7 +424,6 @@ def build_training_samples(labels, *, prediction_cutoff, horizon=None,
                              "label_available_at": l.get("label_available_at"), "reasons": reasons})
         else:
             eligible.append(l)
-
     return {"ok": len(eligible) > 0 and len(excluded) == 0, "sample_count": len(eligible),
             "input_count": len(cand), "excluded_count": len(excluded), "eligible_samples": eligible,
             "excluded": excluded, "prediction_cutoff": str(prediction_cutoff), "horizon": horizon,

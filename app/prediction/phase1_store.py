@@ -71,8 +71,9 @@ def init_phase1_tables() -> None:
             target_date TEXT, anchor_price REAL, target_price REAL,
             raw_return REAL, adjusted_return REAL, label_status TEXT, label_reason TEXT,
             label_available_at TEXT, trading_calendar_version TEXT, price_data_version TEXT,
-            calculation_version TEXT, created_at REAL,
+            calculation_version TEXT, created_at REAL, calendar_version_id TEXT,
             UNIQUE(symbol, anchor_date, horizon, price_data_version, calculation_version))""")
+        _ensure_columns(c, "multi_horizon_labels", [("calendar_version_id", "TEXT")])
         c.execute("""CREATE TABLE IF NOT EXISTS calendar_versions(
             version TEXT PRIMARY KEY, source TEXT, coverage_start TEXT, coverage_end TEXT,
             authoritative INTEGER, created REAL)""")
@@ -209,13 +210,13 @@ def _insert_label_row(c, l: dict):
     cur = c.execute(
         "INSERT OR IGNORE INTO multi_horizon_labels(label_id,symbol,anchor_date,horizon,target_date,"
         "anchor_price,target_price,raw_return,adjusted_return,label_status,label_reason,label_available_at,"
-        "trading_calendar_version,price_data_version,calculation_version,created_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "trading_calendar_version,price_data_version,calculation_version,created_at,calendar_version_id) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (lid, l["symbol"], l["anchor_date"], l["horizon"], l.get("target_date"),
          l.get("anchor_price"), l.get("target_price"), l.get("raw_return"), l.get("adjusted_return"),
          l.get("label_status"), l.get("label_reason"), l.get("label_available_at"),
          l.get("trading_calendar_version"), l.get("price_data_version"), l.get("calculation_version"),
-         l.get("created_at") or time.time()))
+         l.get("created_at") or time.time(), l.get("calendar_version_id")))
     inserted = (cur.rowcount == 1)
     if not inserted:
         row = c.execute("SELECT label_id FROM multi_horizon_labels WHERE symbol=? AND anchor_date=? AND horizon=? "
@@ -254,7 +255,7 @@ def save_labels(labels) -> dict:
 _LABEL_COLS = ["label_id", "symbol", "anchor_date", "horizon", "target_date", "anchor_price",
                "target_price", "raw_return", "adjusted_return", "label_status", "label_reason",
                "label_available_at", "trading_calendar_version", "price_data_version",
-               "calculation_version", "created_at"]
+               "calculation_version", "created_at", "calendar_version_id"]
 
 
 def get_labels(symbol, anchor_date=None, horizon=None, status=None, limit=2000) -> list:
@@ -387,11 +388,12 @@ def list_data_snapshots(symbol=None, limit=200) -> list:
         where = " WHERE symbol=?"; args = [str(symbol)]
     with _lock, _conn() as c:
         rows = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created,"
-                         "content_hash,row_count,date_min,date_max,schema_version,fetched_at "
+                         "content_hash,row_count,date_min,date_max,schema_version,fetched_at,adjust_factor_version "
                          "FROM data_snapshot_metadata" + where + " ORDER BY created DESC LIMIT ?",
                          args + [limit]).fetchall()
     cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
-            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at"]
+            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at",
+            "adjust_factor_version"]
     return [dict(zip(cols, r)) for r in rows]
 
 
@@ -442,10 +444,11 @@ def list_all_data_snapshots(symbol=None) -> list:
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
     with _lock, _conn() as c:
         rows = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created,"
-                         "content_hash,row_count,date_min,date_max,schema_version,fetched_at "
+                         "content_hash,row_count,date_min,date_max,schema_version,fetched_at,adjust_factor_version "
                          "FROM data_snapshot_metadata" + wsql + " ORDER BY snapshot_id", args).fetchall()
     cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
-            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at"]
+            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at",
+            "adjust_factor_version"]
     return [dict(zip(cols, r)) for r in rows]
 
 
@@ -453,12 +456,13 @@ def get_data_snapshot(snapshot_id):
     _ensure()
     with _lock, _conn() as c:
         r = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created,"
-                      "content_hash,row_count,date_min,date_max,schema_version,fetched_at "
+                      "content_hash,row_count,date_min,date_max,schema_version,fetched_at,adjust_factor_version "
                       "FROM data_snapshot_metadata WHERE snapshot_id=?", (snapshot_id,)).fetchone()
     if not r:
         return None
     cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
-            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at"]
+            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at",
+            "adjust_factor_version"]
     return dict(zip(cols, r))
 
 
@@ -470,13 +474,14 @@ def find_data_snapshot_by_content(symbol, content_hash) -> dict | None:
         return None
     with _lock, _conn() as c:
         rows = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created,"
-                         "content_hash,row_count,date_min,date_max,schema_version,fetched_at "
+                         "content_hash,row_count,date_min,date_max,schema_version,fetched_at,adjust_factor_version "
                          "FROM data_snapshot_metadata WHERE symbol=? AND content_hash LIKE ? "
                          "ORDER BY snapshot_id", (str(symbol), ch + "%")).fetchall()
     if not rows:
         return None
     cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
-            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at"]
+            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at",
+            "adjust_factor_version"]
     return dict(zip(cols, rows[0]))
 
 
@@ -535,3 +540,101 @@ def list_calendar_version_records() -> list:
     cols = ["calendar_version_id", "version", "source", "coverage_start", "coverage_end",
             "authoritative", "content_hash", "fetched_at", "created"]
     return [dict(zip(cols, r)) for r in rows]
+
+
+# ================= 第四轮 P0-02：完整标签读取（分页，无静默截断） =================
+def count_labels(symbol=None, status=None) -> int:
+    _ensure()
+    where, args = [], []
+    if symbol:
+        where.append("symbol=?"); args.append(str(symbol))
+    if status:
+        where.append("label_status=?"); args.append(str(status))
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    with _lock, _conn() as c:
+        return int(c.execute("SELECT COUNT(*) FROM multi_horizon_labels" + wsql, args).fetchone()[0])
+
+
+def get_labels_page(symbol=None, page=1, page_size=500, status=None) -> list:
+    """稳定排序（symbol, anchor_date, horizon, label_id）的分页读取。"""
+    _ensure()
+    page_size = max(1, int(page_size)); page = max(1, int(page))
+    where, args = [], []
+    if symbol:
+        where.append("symbol=?"); args.append(str(symbol))
+    if status:
+        where.append("label_status=?"); args.append(str(status))
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT %s FROM multi_horizon_labels%s "
+                         "ORDER BY symbol, anchor_date, horizon, label_id LIMIT ? OFFSET ?"
+                         % (",".join(_LABEL_COLS), wsql), args + [page_size, (page - 1) * page_size]).fetchall()
+    return [dict(zip(_LABEL_COLS, r)) for r in rows]
+
+
+def load_all_labels(symbol=None, page_size=500, *, _count_fn=None, _page_fn=None) -> dict:
+    """全量分页读取标签并校验完整性（无重复/无遗漏/数量与库一致）。
+
+    返回 {labels, database_label_count, loaded_label_count, pagination_count,
+          dataset_complete, dataset_status, truncation_detected, duplicate_detected, error}。
+    `_count_fn` / `_page_fn` 可注入用于模拟读取失败/中途新增/重复/遗漏。
+    """
+    count_fn = _count_fn or (lambda: count_labels(symbol=symbol))
+    page_fn = _page_fn or (lambda page, size: get_labels_page(symbol=symbol, page=page, page_size=size))
+    try:
+        db_count = int(count_fn())
+    except Exception as e:
+        return {"labels": [], "database_label_count": None, "loaded_label_count": 0,
+                "pagination_count": 0, "dataset_complete": False, "dataset_status": "count_failed",
+                "truncation_detected": True, "duplicate_detected": False,
+                "error": "count_failed:%s" % type(e).__name__}
+    labels, seen = [], set()
+    page = 1; pages = 0; dup = False
+    while True:
+        try:
+            chunk = page_fn(page, page_size)
+        except Exception as e:
+            return {"labels": labels, "database_label_count": db_count, "loaded_label_count": len(labels),
+                    "pagination_count": pages, "dataset_complete": False,
+                    "dataset_status": "page_read_failed", "truncation_detected": True,
+                    "duplicate_detected": dup, "error": "page_%d_failed:%s" % (page, type(e).__name__)}
+        pages += 1
+        if not chunk:
+            break
+        for r in chunk:
+            lid = r.get("label_id")
+            if lid in seen:
+                dup = True
+            else:
+                seen.add(lid); labels.append(r)
+        if len(chunk) < page_size:
+            break
+        if pages > 200000:
+            break
+        page += 1
+    loaded = len(labels)
+    try:
+        db_count_end = int(count_fn())
+    except Exception:
+        db_count_end = db_count
+    complete = (not dup) and loaded == db_count and db_count == db_count_end
+    return {"labels": labels, "database_label_count": db_count, "loaded_label_count": loaded,
+            "pagination_count": pages, "dataset_complete": complete,
+            "dataset_status": "complete" if complete else "incomplete",
+            "truncation_detected": (not complete), "duplicate_detected": dup, "error": None}
+
+
+# ================= 第四轮 P1-01：按 calendar_version_id 读取不可变记录 =================
+def calendar_versions_by_id() -> dict:
+    _ensure()
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT calendar_version_id,version,source,source_version,coverage_start,coverage_end,"
+                         "authoritative,content_hash,days_json,fetched_at,created "
+                         "FROM calendar_version_records").fetchall()
+    cols = ["calendar_version_id", "version", "source", "source_version", "coverage_start", "coverage_end",
+            "authoritative", "content_hash", "days_json", "fetched_at", "created"]
+    out = {}
+    for r in rows:
+        d = dict(zip(cols, r)); d["authoritative"] = int(d.get("authoritative") or 0)
+        out[str(d["calendar_version_id"])] = d
+    return out

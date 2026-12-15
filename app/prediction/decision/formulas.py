@@ -1,20 +1,21 @@
-"""买入决策「数学层」纯函数（Phase 1）+ 第三轮 P1-02 / P2-01 整改。
+"""买入决策「数学层」纯函数 + 第四轮 P0-03 / P1-02 整改。
 
 !!! 仅数学公式层：不读库、不预测、不落快照。
 
-第三轮修订：
-- P1-02：旧「比例成本」纯函数已迁出到 ``decision/legacy_costs.py``（生产不导入）。本模块只保留
-        订单级 ``TradingCostConfig`` 模型，所有计算（买入/卖出/止损/目标/情景/净收益/净 RR/buy_high）
-        统一使用它；每笔交易输出 ``cost_config_version``；未知真实费率时标记 ``estimate_only``。
-        订单输入强校验：小数股、负股、零股、NaN/Inf、负固定费、非法滑点/费率、非法证券类型 均拒绝。
-- P2-01：``solve_buy_range`` 不再靠「加大网格点数」。规则：
-        * 涨跌停带基于前收盘价 + 板块 + ST + 证券类型 + tick（不再统一用 p0*10% 充数）；
-        * 资金模式：按买入价反算整手数量并做可负担性收敛（不超支），输出可执行股数与剩余现金；
-        * 求解：净收益对买入价单调递减（买入价越低净收益越高）→ 给定价位由 tick 全序扫描（价格带内），
-          逐价用其价格相关股数评估全部约束，取最高可行价；因价格带窄、扫描为 tick 分辨率，不漏可行区间；
-        * 找到结果后**独立复算**全部约束（net_return/stop/rr/tick/整手/资金），置 solve_trace.verified。
+第四轮修订：
+- P0-03 订单规模与成本真实性分离：
+  * ``order_size_status`` ∈ {provided_shares, provided_capital, estimated_size, invalid_size}
+  * ``cost_status`` ∈ {broker_verified, user_configured, estimated_default, missing}
+  * ``executable`` 仅当「股数合法 + 资金足够 + 整手 + 真实成本已确认(broker_verified/user_configured)
+    + 成本版本有效 + 市场规则确认 + 涨跌停规则确认 + tick 对齐 + 全部成本按真实配置计算」时才为 True。
+    默认 TradingCostConfig 标记 estimated_default → 绝不可标记为 executable。
+  * 小数股/负/零/NaN/Inf 在 round_lot 之前拒绝，不静默截断。
+  * 每笔决策输出 cost_config_version/cost_status/commission/stamp_tax/transfer_fee/buy_slippage/sell_slippage/fixed_fee。
+- P1-02 求解器 fail-closed：
+  * 独立复算全部约束；``verified=False`` → 返回 feasible=False、buy_high=None、reason=solver_verification_failed。
+  * tick 数超过上限 → solver_status="resolution_limit_exceeded"，不静默降采样仍宣称最优。
 
-legacy 比例函数已迁移至 legacy_costs（见该模块说明）。
+legacy 比例函数在 decision/legacy_costs.py（生产不导入）。
 """
 from __future__ import annotations
 
@@ -23,11 +24,13 @@ from dataclasses import dataclass, asdict
 
 _ALLOWED_SECURITY_TYPES = {"stock", "etf", "lof", "fund", "bond", "reit", "index", "bse_stock"}
 _ALLOWED_MARKETS = {"cn_a_share", "sh", "sz", "bj", "cn"}
+_ALLOWED_COST_STATUS = {"broker_verified", "user_configured", "estimated_default", "missing"}
+_VERIFIED_COST_STATUS = {"broker_verified", "user_configured"}
 
 
 @dataclass
 class TradingCostConfig:
-    """可版本化的 A 股订单级交易成本/交易单位规则（P1-02）。仅估算假设，不代表真实券商费率。"""
+    """可版本化的 A 股订单级交易成本/交易单位规则。默认=估算假设（estimated_default）。"""
     commission_rate: float = 0.00025
     commission_min: float = 5.0
     stamp_tax_rate: float = 0.0005
@@ -43,6 +46,7 @@ class TradingCostConfig:
     market: str = "cn_a_share"
     version: str = "cn_a_share_v2"
     effective_date: str = "2026-01-01"
+    cost_status: str = "estimated_default"      # broker_verified / user_configured / estimated_default / missing
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -75,6 +79,24 @@ def validate_order(shares, price) -> list:
     return errors
 
 
+def validate_shares_for_order(shares, lot_size) -> tuple:
+    """在 round_lot 之前校验原始 shares（不静默截断/取整）。返回 (order_size_status, errors)。
+
+    provided_shares 表示原始股数合法且为整手；非整手→invalid_size（除非调用方显式要求取整）。
+    """
+    if _bad_number(shares):
+        return "invalid_size", ["invalid_shares"]
+    f = float(shares)
+    if f != int(f):
+        return "invalid_size", ["non_integer_shares"]
+    n = int(shares)
+    if n <= 0:
+        return "invalid_size", ["non_positive_shares"]
+    if lot_size and n % int(lot_size) != 0:
+        return "invalid_size", ["not_whole_lot(%d not multiple of %d)" % (n, int(lot_size))]
+    return "provided_shares", []
+
+
 def validate_cost_config(cfg: TradingCostConfig) -> list:
     errors = []
     for name in ("commission_rate", "stamp_tax_rate", "transfer_fee_rate",
@@ -96,6 +118,8 @@ def validate_cost_config(cfg: TradingCostConfig) -> list:
         errors.append("invalid_security_type(%s)" % cfg.security_type)
     if cfg.market not in _ALLOWED_MARKETS:
         errors.append("invalid_market(%s)" % cfg.market)
+    if cfg.cost_status not in _ALLOWED_COST_STATUS:
+        errors.append("invalid_cost_status(%s)" % cfg.cost_status)
     return errors
 
 
@@ -122,7 +146,7 @@ def align_tick(price, tick_size=0.01) -> float:
     return round(math.floor(float(price) / tick_size + 1e-9) * tick_size, 6)
 
 
-# ---------------- 订单级成本（P1-02，含 cost_config_version） ----------------
+# ---------------- 订单级成本 ----------------
 def order_buy_cost(shares, price, cfg: TradingCostConfig | None = None) -> dict:
     cfg = cfg or TradingCostConfig()
     errs = validate_order(shares, price)
@@ -138,7 +162,7 @@ def order_buy_cost(shares, price, cfg: TradingCostConfig | None = None) -> dict:
             "commission": round(commission, 4), "transfer": round(transfer, 4),
             "slippage": round(slippage, 4), "fixed": round(cfg.fixed_order_fee, 4),
             "fees": round(fees, 4), "total_cost": round(amount + fees, 4), "stamp_tax": 0.0,
-            "cost_config_version": cfg.version}
+            "cost_config_version": cfg.version, "cost_status": cfg.cost_status}
 
 
 def order_sell_proceeds(shares, price, cfg: TradingCostConfig | None = None) -> dict:
@@ -157,7 +181,8 @@ def order_sell_proceeds(shares, price, cfg: TradingCostConfig | None = None) -> 
             "commission": round(commission, 4), "stamp_tax": round(stamp, 4),
             "transfer": round(transfer, 4), "slippage": round(slippage, 4),
             "fixed": round(cfg.fixed_order_fee, 4), "fees": round(fees, 4),
-            "net_proceeds": round(amount - fees, 4), "cost_config_version": cfg.version}
+            "net_proceeds": round(amount - fees, 4), "cost_config_version": cfg.version,
+            "cost_status": cfg.cost_status}
 
 
 def order_net_pnl(shares, buy_price, sell_price, cfg: TradingCostConfig | None = None) -> dict:
@@ -174,7 +199,7 @@ def order_net_pnl(shares, buy_price, sell_price, cfg: TradingCostConfig | None =
             "gross_return": round(gross / base, 6) if base else None,
             "net_return": round(net / base, 6) if base else None,
             "cost_rate": round((b["fees"] + s["fees"]) / base, 6) if base else None,
-            "cost_config_version": cfg.version}
+            "cost_config_version": cfg.version, "cost_status": cfg.cost_status}
 
 
 def _order_net_return(shares, buy_price, sell_price, cfg):
@@ -196,7 +221,7 @@ def _order_net_rr(shares, buy_price, target_price, stop_price, cfg):
     return t["net_pnl"] / loss
 
 
-# ---------------- 分位数校验（P1-03） ----------------
+# ---------------- 分位数校验 ----------------
 def validate_quantiles(p10, p25, p50, p75, p90) -> dict:
     pairs = [("P10", p10), ("P25", p25), ("P50", p50), ("P75", p75), ("P90", p90)]
     missing = [name for name, v in pairs if _bad_number(v)]
@@ -288,7 +313,7 @@ def feasible_stop_order(shares, buy_price, user_max_loss_amt, vol_h, alpha=1.5, 
             "max_loss_amt": round(user_max_loss_amt, 4), "max_d_by_loss": round(max_d_by_loss, 5)}
 
 
-# ---------------- 涨跌停带（P2-01：前收/板块/ST/tick） ----------------
+# ---------------- 涨跌停带 ----------------
 def _limit_pct(board, is_st, cfg, security_type):
     b = str(board).lower() if board else ""
     if b in ("chinext", "gem", "star", "kcb"):
@@ -302,30 +327,41 @@ def _limit_pct(board, is_st, cfg, security_type):
     return base
 
 
-def _infeasible(reason, calc_mode=None, trace=None, price_limit_info=None, cfg=None):
-    return {"feasible": False, "buy_high": None, "buy_low": None, "stop_ref": None,
-            "entry_range_status": "insufficient_evidence", "calculation_mode": calc_mode,
-            "scenarios": None, "solve_trace": trace, "price_limit_info": price_limit_info,
-            "cost_config_version": (cfg.version if cfg else None), "reason": reason}
+def _infeasible(reason, calc_mode=None, trace=None, price_limit_info=None, cfg=None,
+                order_size_status=None, solver_status=None, extra=None):
+    d = {"feasible": False, "buy_high": None, "buy_low": None, "stop_ref": None,
+         "entry_range_status": "insufficient_evidence", "calculation_mode": calc_mode,
+         "executable": False, "scenarios": None, "solve_trace": trace,
+         "price_limit_info": price_limit_info, "cost_config_version": (cfg.version if cfg else None),
+         "cost_status": (cfg.cost_status if cfg else None),
+         "order_size_status": order_size_status, "solver_status": solver_status, "reason": reason}
+    if extra:
+        d.update(extra)
+    return d
+
+
+_MAX_TICK_STEPS = 60000
 
 
 def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=1.5,
                     gap_ratio=0.0, min_stop_dist=0.03, costs=None,
                     p25=None, p75=None, p90=None, *, capital=None, shares=None,
                     cfg: TradingCostConfig | None = None, entry_rule=None, prediction_meta=None,
-                    prev_close=None, board=None, is_st=False) -> dict:
-    """买入区间求解（P2-01）。约束：①订单级净收益>=r_min ②买入价∈[跌停, 现价] 且 tick 对齐
-    ③最大亏损<=dd_max_ratio*buy_cost ④净 RR>=rr_min ⑤止损距离>=min_stop_dist ⑥整手 ⑦资金不超支。
-    """
+                    prev_close=None, board=None, is_st=False, allow_lot_rounding=False) -> dict:
+    """买入区间求解（第四轮 P0-03 规模/成本真实性 + P1-02 fail-closed）。"""
     cfg = cfg or TradingCostConfig()
+    cost_status = cfg.cost_status
     for nm, v in (("p0", p0), ("p50", p50)):
         if _bad_number(v) or float(v) <= 0:
-            return _infeasible("invalid_input(%s)" % nm, cfg=cfg)
+            return _infeasible("invalid_input(%s)" % nm, cfg=cfg, order_size_status="invalid_size",
+                               solver_status="invalid_input")
     if not _bad_number(p10) and float(p10) <= 0:
-        return _infeasible("invalid_input(p10)", cfg=cfg)
+        return _infeasible("invalid_input(p10)", cfg=cfg, order_size_status="invalid_size",
+                           solver_status="invalid_input")
     cfg_errs = validate_cost_config(cfg)
     if cfg_errs:
-        return _infeasible("invalid_cost_config:%s" % ",".join(cfg_errs), cfg=cfg)
+        return _infeasible("invalid_cost_config:%s" % ",".join(cfg_errs), cfg=cfg,
+                           order_size_status="invalid_size", solver_status="invalid_config")
 
     p0 = float(p0); p50 = float(p50)
     tick = cfg.tick_size
@@ -340,27 +376,43 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
     lower = align_tick(max(lower_band, tick), tick)
     if lower <= 0:
         lower = tick
+    price_limit_confirmed = (ref_src == "prev_close")
     price_limit_info = {"prev_close": (None if _bad_number(prev_close) else float(prev_close)),
                         "limit_pct": limit_pct, "lower": round(lower, 4), "upper": round(upper, 4),
-                        "reference_price": round(ref, 4), "reference_source": ref_src}
+                        "reference_price": round(ref, 4), "reference_source": ref_src,
+                        "price_limit_rules_confirmed": price_limit_confirmed}
     trace = {"cap": round(cap, 6), "lower": round(lower, 6), "tick": tick, "steps": 0,
              "evaluated": 0, "found": False, "verified": False,
              "monotonic": "net_return_decreasing_in_buy_price"}
     if cap < lower:
-        return _infeasible("no_price_band: cap<lower", None, trace, price_limit_info, cfg)
+        return _infeasible("no_price_band: cap<lower", None, trace, price_limit_info, cfg,
+                           solver_status="no_price_band")
 
-    # 订单规模模式
+    # 订单规模：原始 shares 先校验（不静默截断/取整）
     fixed_shares = None
     cap_capital = None
     if shares is not None:
-        fixed_shares = round_lot(shares, cfg.lot_size)
-        if fixed_shares <= 0:
-            return _infeasible("invalid_shares(round_lot=0)", "executable", trace, price_limit_info, cfg)
+        oss, s_err = validate_shares_for_order(shares, cfg.lot_size)
+        if oss == "invalid_size":
+            if allow_lot_rounding and not any("non_integer" in e or "invalid_shares" in e
+                                              or "non_positive" in e for e in s_err):
+                fixed_shares = round_lot(shares, cfg.lot_size)
+                if fixed_shares <= 0:
+                    return _infeasible("invalid_shares(round_lot=0)", "executable", trace,
+                                       price_limit_info, cfg, order_size_status="invalid_size",
+                                       solver_status="invalid_size")
+                order_size_status = "provided_shares"
+            else:
+                return _infeasible("invalid_order_size:%s" % ",".join(s_err), "executable", trace,
+                                   price_limit_info, cfg, order_size_status="invalid_size",
+                                   solver_status="invalid_size")
+        else:
+            fixed_shares = int(shares); order_size_status = "provided_shares"
         calc_mode = "executable"
     elif capital is not None and not _bad_number(capital) and float(capital) > 0:
-        cap_capital = float(capital); calc_mode = "executable"
+        cap_capital = float(capital); order_size_status = "provided_capital"; calc_mode = "executable"
     else:
-        calc_mode = "estimate_only"
+        order_size_status = "estimated_size"; calc_mode = "estimate_only"
     est_notional = 100000.0
 
     def size_at(b):
@@ -376,11 +428,14 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
             return max(0, n)
         return round_lot(est_notional / b, cfg.lot_size)
 
-    # tick 全序扫描（价格带窄 → 不漏可行区间）
     raw_steps = int(round((cap - lower) / tick)) + 1 if tick > 0 else 1
-    max_steps = 60000
-    step = tick if raw_steps <= max_steps else (cap - lower) / max_steps
-    trace["steps"] = min(raw_steps, max_steps)
+    if raw_steps > _MAX_TICK_STEPS:
+        # 不静默降采样后仍宣称最优 → 显式 resolution_limit_exceeded
+        return _infeasible("resolution_limit_exceeded: 价格带 tick 数 %d > 上限 %d，拒绝宣称精确最优价"
+                           % (raw_steps, _MAX_TICK_STEPS), calc_mode, trace, price_limit_info, cfg,
+                           order_size_status=order_size_status, solver_status="resolution_limit_exceeded")
+    step = tick
+    trace["steps"] = raw_steps
     buy_high = None; chosen = None
     b = cap
     while b >= lower - 1e-9:
@@ -405,9 +460,10 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
         b -= step
     if buy_high is None:
         return _infeasible("no_feasible_buy_price: 无法同时满足净收益/最大亏损/净RR/最小止损/整手/tick/资金",
-                           calc_mode, trace, price_limit_info, cfg)
+                           calc_mode, trace, price_limit_info, cfg, order_size_status=order_size_status,
+                           solver_status="no_feasible_buy_price")
 
-    # 独立复算全部约束
+    # 独立复算全部约束（fail-closed）
     c = chosen; b = c["b"]; n = c["n"]
     bc2 = order_buy_cost(n, b, cfg)
     nr2 = _order_net_return(n, b, p50, cfg)
@@ -421,6 +477,10 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
         and n % cfg.lot_size == 0
         and (cap_capital is None or calc_mode != "executable" or bc2["total_cost"] <= cap_capital + 1e-9))
     trace["verified"] = verified
+    if not verified:
+        return _infeasible("solver_verification_failed: 独立复算未通过，拒绝返回可行买入价",
+                           calc_mode, trace, price_limit_info, cfg, order_size_status=order_size_status,
+                           solver_status="solver_verification_failed")
 
     if entry_rule and isinstance(entry_rule, dict) and not _bad_number(entry_rule.get("entry_lower_bound")):
         buy_low = round(min(buy_high, max(0.0, float(entry_rule["entry_lower_bound"]))), 4)
@@ -431,14 +491,30 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
     scenarios = _scenarios(buy_high, {"p10": p10, "p25": p25, "p50": p50, "p75": p75, "p90": p90},
                            n, cfg, prediction_meta=prediction_meta)
     remaining_cash = (cap_capital - bc2["total_cost"]) if (cap_capital is not None and calc_mode == "executable") else None
+    # executable：仅当真实成本已确认 + 规模合法 + 资金足够 + 规则确认 + 复算通过
+    executable = bool(
+        calc_mode == "executable"
+        and order_size_status in ("provided_shares", "provided_capital")
+        and cost_status in _VERIFIED_COST_STATUS
+        and price_limit_confirmed
+        and verified)
+    sell = order_sell_proceeds(n, p50, cfg)
     return {
         "feasible": True, "buy_high": buy_high, "buy_low": buy_low,
         "entry_range_status": entry_status, "entry_range_reason": entry_reason,
         "stop_ref": st2["stop_ref"], "net_return": round(nr2, 5),
         "net_rr": (round(rr2, 4) if rr2 is not None else None), "loss_amt": st2.get("loss_amt"),
-        "calculation_mode": calc_mode, "executable": (calc_mode == "executable"),
+        "calculation_mode": calc_mode, "executable": executable,
+        "order_size_status": order_size_status, "cost_status": cost_status,
+        "solver_status": "ok",
         "order_shares": n,
         "remaining_cash": (round(remaining_cash, 4) if remaining_cash is not None else None),
         "cost_config_version": cfg.version, "price_limit_info": price_limit_info,
+        "cost_breakdown": {
+            "commission_buy": bc2.get("commission"), "commission_sell": sell.get("commission"),
+            "stamp_tax": sell.get("stamp_tax"), "transfer_fee_buy": bc2.get("transfer"),
+            "transfer_fee_sell": sell.get("transfer"), "buy_slippage": bc2.get("slippage"),
+            "sell_slippage": sell.get("slippage"), "fixed_fee": bc2.get("fixed"),
+        },
         "scenarios": scenarios, "solve_trace": trace, "reason": entry_reason,
     }

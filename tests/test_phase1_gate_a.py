@@ -60,6 +60,7 @@ def mk_data(symbol, full_hash, snapshot_id=None):
 
 
 def _build(labels, snaps, datas, cutoff="2026-12-31", **kw):
+    kw.setdefault("source_data_check", False)   # 纯匹配测试不校验原始行情 PIT（由专门 P0-01 测试覆盖）
     return pt.build_training_samples_matched(
         labels, snaps, datas, prediction_cutoff=cutoff, calendar_info=CAL_INFO,
         calendar_versions=CAL_VERSIONS, **kw)
@@ -208,30 +209,38 @@ def db(tmp_path, monkeypatch):
 
 
 def test_case10_pagination_over_200_not_missed(db):
-    import pandas as pd
+    import pandas as pd, numpy as np
+    from app.prediction import trading_calendar as tcal, data_versioning as dv
     phase1_store = db
     symbol = "600519"
-    full, pdv = _ident("p10")
-    # 205 个不同 anchor 的快照（同 symbol、同数据版本）
-    anchors = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2020-01-01", periods=205)]
+    price_days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2020-01-01", periods=260)]
+    close = np.linspace(10, 20, len(price_days))
+    df = pd.DataFrame({"date": price_days, "open": close, "high": close * 1.01, "low": close * 0.99,
+                       "close": close, "volume": 1e6, "amount": close * 1e6, "pct_chg": 0.0})
+    df.attrs = {"source": "test", "adjust": "qfq", "data_asof": price_days[-1],
+                "adjust_factor_version": "af_v1", "fetched_at": "2020-06-01T00:00:00"}
+    fields = dv.data_snapshot_fields(df)
+    pdv = dv.price_data_version(df)
+    cal_id = tcal.calendar_info()["calendar_version_id"]
+    anchors = price_days[:205]
     for a in anchors:
         phase1_store.save_feature_snapshot(mk_snap(symbol, a, pdv))
-    # 落一条行情快照
-    phase1_store.save_data_snapshot_metadata(symbol, "test", "qfq", "2026-12-01", full,
-                                             content_hash=full, row_count=205,
-                                             date_min=anchors[0], date_max=anchors[-1],
-                                             schema_version="ohlcv_content_v1", fetched_at="2026-12-01")
-    # 标签指向「第 205 个」anchor（分页 page_size=200 时在第 2 页）
+    phase1_store.save_data_snapshot_metadata(
+        symbol, fields["source"], fields["adjust"], fields["data_asof"], fields["content_hash"],
+        content_hash=fields["content_hash"], row_count=fields["row_count"],
+        date_min=fields["date_min"], date_max=fields["date_max"], schema_version=fields["schema_version"],
+        fetched_at=fields["fetched_at"], content_json=fields["content_json"],
+        source_version=fields["source_version"], adjust_method=fields["adjust_method"],
+        adjust_factor_version=fields["adjust_factor_version"])
     target_anchor = anchors[-1]
-    phase1_store.save_labels([mk_label(symbol, target_anchor, pdv=pdv)])
-    # 全量快照查询应覆盖 >200
+    lbl = mk_label(symbol, target_anchor, pdv=pdv); lbl["calendar_version_id"] = cal_id
+    phase1_store.save_labels([lbl])
     assert len(phase1_store.list_all_feature_snapshots(symbol=symbol)) == 205
-    # 通过 dataset builder（内部用 list_all，无 200 上限）应能匹配到最后一条
-    res = pt.build_training_dataset_from_store(symbol, prediction_cutoff="2026-12-31")
+    res = pt.build_training_dataset_from_store(symbol, prediction_cutoff="2030-12-31")
     got_anchors = {s["anchor_date"] for s in res["samples"]}
     assert target_anchor in got_anchors
     assert res["summary"]["eligible"] >= 1
-    # 可追溯字段完整
+    assert res["dataset_complete"] is True
     s = res["samples"][0]
     for k in ["sample_id", "symbol", "anchor_date", "horizon", "prediction_cutoff",
               "feature_snapshot_id", "label_id", "source_data_snapshot_id", "feature_version",

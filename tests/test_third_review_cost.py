@@ -54,10 +54,17 @@ def test_legacy_isolated_from_formulas():
 
 
 def test_estimate_only_vs_executable():
+    # estimate 模式：不可执行
     r = F.solve_buy_range(**FEAS)
     assert r["calculation_mode"] == "estimate_only" and r["executable"] is False
+    # 提供资金 + 默认成本(estimated_default) → 仍不可执行（成本真实性未确认，P0-03）
     r2 = F.solve_buy_range(capital=100000, **FEAS)
-    assert r2["calculation_mode"] == "executable" and r2["executable"] is True
+    assert r2["calculation_mode"] == "executable" and r2["executable"] is False
+    assert r2["cost_status"] == "estimated_default"
+    # 只有「真实成本已确认 + 涨跌停规则已确认(有前收) + 资金模式」才 executable
+    cfg = F.TradingCostConfig(cost_status="broker_verified")
+    r3 = F.solve_buy_range(capital=100000, prev_close=100.0, board="main", cfg=cfg, **FEAS)
+    assert r3["executable"] is True and r3["cost_status"] == "broker_verified"
 
 
 def test_capital_not_overused_with_remaining_cash():

@@ -70,6 +70,8 @@ def compute_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
              else horizons_mod.list_horizons())
     today = pd.Timestamp(today).normalize() if today is not None else pd.Timestamp.today().normalize()
     cal_ver = _calendar_version(calendar_version)
+    cal_info = tcal.calendar_info()
+    cal_id = str(cal_info.get("calendar_version_id") or "")
     pdv = price_data_version(df)
 
     d = df.copy().reset_index(drop=True)
@@ -90,13 +92,13 @@ def compute_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
         if not tcal.is_trading_day(anchor):
             for hcfg in hcfgs:
                 out.append(_mk(symbol, anchor, hcfg, None, None, None, INVALID,
-                               "anchor_not_trading_day", cal_ver, pdv, calc_version))
+                               "anchor_not_trading_day", cal_ver, pdv, calc_version, cal_id))
             continue
         anchor_price = close_by_date.get(anchor)
         if anchor_price is None or anchor_price <= 0:
             for hcfg in hcfgs:
                 out.append(_mk(symbol, anchor, hcfg, None, None, None, INVALID,
-                               "anchor_bar_missing", cal_ver, pdv, calc_version))
+                               "anchor_bar_missing", cal_ver, pdv, calc_version, cal_id))
             continue
 
         for hcfg in hcfgs:
@@ -104,9 +106,9 @@ def compute_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
             target = tcal.next_trading_day(anchor, N)
             if target is None:
                 out.append(_mk(symbol, anchor, hcfg, None, anchor_price, None, INVALID,
-                               "calendar_coverage_insufficient", cal_ver, pdv, calc_version))
+                               "calendar_coverage_insufficient", cal_ver, pdv, calc_version, cal_id))
                 continue
-            rec = _mk(symbol, anchor, hcfg, target, anchor_price, None, None, None, cal_ver, pdv, calc_version)
+            rec = _mk(symbol, anchor, hcfg, target, anchor_price, None, None, None, cal_ver, pdv, calc_version, cal_id)
             if pd.Timestamp(target) > today:
                 rec.update(label_status=PENDING, label_reason="target_not_reached",
                            label_available_at=_close_ts(target))  # 预期可用时点（目标日收盘后）
@@ -130,7 +132,7 @@ def compute_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
 
 
 def _mk(symbol, anchor, hcfg, target, anchor_price, target_price, status, reason,
-        cal_ver, pdv, calc_version) -> dict:
+        cal_ver, pdv, calc_version, cal_id="") -> dict:
     hid = hcfg["horizon_id"]
     rec = {
         "label_id": _det(["mhl", symbol, anchor, hid, pdv, calc_version]),
@@ -139,6 +141,6 @@ def _mk(symbol, anchor, hcfg, target, anchor_price, target_price, status, reason
         "target_price": target_price, "raw_return": None, "adjusted_return": None,
         "label_status": status, "label_reason": reason, "label_available_at": None,
         "trading_calendar_version": cal_ver, "price_data_version": pdv,
-        "calculation_version": calc_version,
+        "calculation_version": calc_version, "calendar_version_id": cal_id,
     }
     return rec

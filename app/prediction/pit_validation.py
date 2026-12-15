@@ -152,18 +152,21 @@ def validate_label_availability(labels, prediction_cutoff) -> dict:
 
 
 def validate_calendar_authority(labels, calendar_versions=None, calendar_info=None,
-                                prediction_cutoff=None) -> dict:
-    """P1-1 + P1-05：日历权威、覆盖、且（给定 cutoff 时）fetched_at<=cutoff。
+                                prediction_cutoff=None, calendar_versions_by_id=None,
+                                require_calendar_version_id=False) -> dict:
+    """P1-1 + P1-05 + P1-01：日历权威/覆盖/可获得性；优先按 calendar_version_id 取不可变记录。
 
-    - calendar_info：当前生效日历元数据；非权威→拒绝。
-    - calendar_versions：{version: record}，闭环核验每条标签所用 calendar 版本存在/权威/覆盖 target_date。
-    - prediction_cutoff 提供时：要求该版本 fetched_at 存在且 <= cutoff（历史预测不得使用未来获取的日历；
-      fetched_at 缺失=无法证明可获得 → 拒绝）。
-    - fallback_weekday / unknown 版本一律拒绝。
+    - 标签带 calendar_version_id 且提供 calendar_versions_by_id → 按 id 精确取记录（P1-01）。
+    - require_calendar_version_id=True 时，标签无 calendar_version_id → 证据不足（旧标签不得自动绑定当前日历）。
+    - 否则回退按 trading_calendar_version 字符串查 calendar_versions（向后兼容）。
+    - prediction_cutoff 提供时要求该版本 fetched_at 存在且 <= cutoff。
     """
     reasons = []
     if calendar_info is not None and not calendar_info.get("authoritative", False):
         reasons.append("calendar_not_authoritative(source=%s)" % calendar_info.get("source"))
+    # 调用方未提供任何日历证据来源（既无 version map 也无 by_id）→ 不做日历校验（向后兼容）
+    if calendar_versions is None and calendar_versions_by_id is None:
+        return {"ok": len(reasons) == 0, "reasons": reasons}
     enforce_fa = not _is_missing(prediction_cutoff)
     cutoff_ts = None
     if enforce_fa:
@@ -173,36 +176,60 @@ def validate_calendar_authority(labels, calendar_versions=None, calendar_info=No
             enforce_fa = False
     for l in labels:
         ver = l.get("trading_calendar_version")
-        if not ver or str(ver) in ("unknown", "fallback_weekday"):
-            reasons.append("calendar_version_untrusted(%s): %s/%s" % (
-                ver, l.get("symbol"), l.get("anchor_date")))
-            continue
-        if calendar_versions is not None:
-            info = calendar_versions.get(str(ver))
+        cid = l.get("calendar_version_id")
+        info = None
+        label_ref = cid or ver
+        if cid and calendar_versions_by_id is not None:
+            info = calendar_versions_by_id.get(str(cid))
             if info is None:
-                reasons.append("calendar_version_missing(%s)" % ver)
+                reasons.append("calendar_version_id_missing(%s): %s/%s" % (cid, l.get("symbol"), l.get("anchor_date")))
                 continue
-            if info.get("coverage_start") in (None, "") or info.get("coverage_end") in (None, ""):
-                reasons.append("calendar_coverage_missing(%s)" % ver)
-            if not int(info.get("authoritative") or 0):
-                reasons.append("calendar_version_not_authoritative(%s)" % ver)
-            tgt = l.get("target_date")
-            cs, ce = info.get("coverage_start"), info.get("coverage_end")
-            if tgt and ((cs and str(tgt) < str(cs)) or (ce and str(tgt) > str(ce))):
-                reasons.append("calendar_coverage_insufficient(%s): target=%s range=[%s,%s]" % (
-                    ver, tgt, cs, ce))
-            # P1-05：可获得时点（fetched_at<=cutoff）
-            if enforce_fa:
-                fa = info.get("fetched_at")
-                if _is_missing(fa):
-                    reasons.append("calendar_fetched_at_missing(%s)" % ver)
-                else:
-                    try:
-                        if _to_ts(fa) > cutoff_ts:
-                            reasons.append("calendar_fetched_after_cutoff(%s): fetched=%s > cutoff=%s" % (
-                                ver, fa, prediction_cutoff))
-                    except Exception:
-                        reasons.append("calendar_fetched_at_parse_fail(%s)" % fa)
+        elif require_calendar_version_id and not cid:
+            reasons.append("calendar_version_id_missing(legacy_label): %s/%s" % (l.get("symbol"), l.get("anchor_date")))
+            continue
+        else:
+            if not ver or str(ver) in ("unknown", "fallback_weekday"):
+                reasons.append("calendar_version_untrusted(%s): %s/%s" % (ver, l.get("symbol"), l.get("anchor_date")))
+                continue
+            if calendar_versions is not None:
+                info = calendar_versions.get(str(ver))
+                if info is None:
+                    reasons.append("calendar_version_missing(%s)" % ver)
+                    continue
+            else:
+                reasons.append("calendar_evidence_insufficient(%s)" % ver)
+                continue
+        if info.get("coverage_start") in (None, "") or info.get("coverage_end") in (None, ""):
+            reasons.append("calendar_coverage_missing(%s)" % label_ref)
+        if not int(info.get("authoritative") or 0):
+            reasons.append("calendar_version_not_authoritative(%s)" % label_ref)
+        # P1-01：内容 hash 一致性（记录声明 content_hash 时，校验 days_json 重算一致）
+        dj = info.get("days_json")
+        if dj and info.get("content_hash"):
+            try:
+                import json as _j, hashlib as _hl
+                days = sorted(_j.loads(dj)) if isinstance(dj, str) else sorted(dj)
+                rec_h = _hl.sha256(_j.dumps(days, separators=(",", ":")).encode("utf-8")).hexdigest()
+                if rec_h != info.get("content_hash"):
+                    reasons.append("calendar_content_hash_mismatch(%s)" % label_ref)
+            except Exception:
+                reasons.append("calendar_content_hash_verify_fail(%s)" % label_ref)
+        tgt = l.get("target_date")
+        cs, ce = info.get("coverage_start"), info.get("coverage_end")
+        if tgt and ((cs and str(tgt) < str(cs)) or (ce and str(tgt) > str(ce))):
+            reasons.append("calendar_coverage_insufficient(%s): target=%s range=[%s,%s]" % (
+                label_ref, tgt, cs, ce))
+        if enforce_fa:
+            fa = info.get("fetched_at")
+            if _is_missing(fa):
+                reasons.append("calendar_fetched_at_missing(%s)" % label_ref)
+            else:
+                try:
+                    if _to_ts(fa) > cutoff_ts:
+                        reasons.append("calendar_fetched_after_cutoff(%s): fetched=%s > cutoff=%s" % (
+                            label_ref, fa, prediction_cutoff))
+                except Exception:
+                    reasons.append("calendar_fetched_at_parse_fail(%s)" % fa)
     return {"ok": len(reasons) == 0, "reasons": reasons}
 
 
@@ -241,7 +268,8 @@ def validate_data_version_evidence(price_data_version) -> dict:
 
 def strict_pit_eligible(mode, snapshot=None, labels=None, prediction_cutoff=None,
                         expected_feature_version=None, price_data_version=None,
-                        calendar_info=None, calendar_versions=None) -> dict:
+                        calendar_info=None, calendar_versions=None,
+                        calendar_versions_by_id=None, require_calendar_version_id=False) -> dict:
     """综合判定：严格模式必须满足全部证据；cutoff 缺失=不合格。"""
     reasons = []
     if mode != STRICT_MODE:
@@ -263,7 +291,9 @@ def strict_pit_eligible(mode, snapshot=None, labels=None, prediction_cutoff=None
         if calendar_info is not None or calendar_versions is not None:
             r = validate_calendar_authority(labels, calendar_versions=calendar_versions,
                                             calendar_info=calendar_info,
-                                            prediction_cutoff=prediction_cutoff)
+                                            prediction_cutoff=prediction_cutoff,
+                                            calendar_versions_by_id=calendar_versions_by_id,
+                                            require_calendar_version_id=require_calendar_version_id)
             if not r["ok"]:
                 reasons.extend(r["reasons"][:5])
     if snapshot is not None and expected_feature_version is not None:

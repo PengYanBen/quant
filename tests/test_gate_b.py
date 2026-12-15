@@ -89,10 +89,13 @@ def test_solve_executable_by_capital():
     assert r["remaining_cash"] >= -1e-6
 
 
-def test_solve_executable_by_shares_rounds_lot():
+def test_solve_shares_must_be_whole_lot():
+    # P0-03：非整手股数默认拒绝（不得静默取整改变订单数量）
     r = F.solve_buy_range(shares=250, **FEAS)
-    assert r["feasible"] and r["calculation_mode"] == "executable"
-    assert r["order_shares"] == 200                 # 250 → 整手 200
+    assert r["feasible"] is False and r["order_size_status"] == "invalid_size"
+    # 明确请求取整模式时才允许取整到 200
+    r2 = F.solve_buy_range(shares=250, allow_lot_rounding=True, **FEAS)
+    assert r2["feasible"] and r2["order_size_status"] == "provided_shares" and r2["order_shares"] == 200
 
 
 def test_solve_estimate_mode_when_no_capital_shares():
