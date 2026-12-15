@@ -324,36 +324,71 @@ def _sina_spot() -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def spot() -> pd.DataFrame:
-    """Full A-share snapshot in a single request."""
-    url = "https://push2.eastmoney.com/api/qt/clist/get"
-    params = {
-        "pn": 1, "pz": 6000, "po": 1, "np": 1, "fltt": 2, "invt": 2, "fid": "f3",
-        "fs": _SPOT_FS, "fields": ",".join(_SPOT_FIELDS.keys()),
-    }
-    # push2 clist 在部分网络环境不可达/限流：单次请求 + 快速失败，避免 _get_json 的多次重试退避阻塞数十秒；
-    # 交由上层（services.get_spot 断路器 + 缓存/UNIVERSE）优雅降级。
-    try:
-        _throttle()
-        r = _session.get(url, params=params, timeout=8)
-        r.raise_for_status()
-        js = r.json()
-    except Exception:
-        return _sina_spot()
-    data = js.get("data") or {}
-    diff = data.get("diff") or []
-    if isinstance(diff, dict):                       # sometimes keyed by index
-        diff = list(diff.values())
+def _spot_rows_to_df(diff) -> pd.DataFrame:
+    """把 push2 clist 的 diff 行转为标准 spot DataFrame（含数值化与去重）。"""
     df = pd.DataFrame(diff)
     if df.empty:
-        return _sina_spot()
+        return pd.DataFrame(columns=list(_SPOT_FIELDS.values()))
     df = df.rename(columns=_SPOT_FIELDS)
     df = df[[c for c in _SPOT_FIELDS.values() if c in df.columns]]
     for col in _SPOT_NUM:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
-    # '-' placeholders -> NaN handled by to_numeric(errors=coerce) after replace
+    if "code" in df.columns:
+        df = df.drop_duplicates(subset="code")
     return df.reset_index(drop=True)
+
+
+def spot() -> pd.DataFrame:
+    """全市场 A 股实时快照。
+
+    修复（数据准确性）：push2 clist 即使 pz 设很大，单页也最多返回 100 行
+    （响应里的 data.total 是真实总数，但 diff 只有首批 100 条，且默认按 pct_chg 降序）。
+    旧实现把「首批」当全市场，导致仪表盘「上涨/下跌/涨跌停家数」只统计了涨幅榜前 100
+    只，出现「100 只全上涨、0 只下跌」的错误。
+    现策略：
+      1) 先取第 1 页，读 data.total；
+      2) total <= 返回行数 => 一次已覆盖全市场，直接用 push2（字段最全）；
+      3) 否则说明被截断 => 改用 Sina 全市场快照 _sina_spot()（并发翻页抓全部 A 股）；
+      4) Sina 也失败时，退化为 push2 首批（尽力而为，绝不抛异常）。
+    """
+    url = "https://push2.eastmoney.com/api/qt/clist/get"
+    params = {
+        "pn": 1, "pz": 100, "po": 1, "np": 1, "fltt": 2, "invt": 2, "fid": "f3",
+        "fs": _SPOT_FS, "fields": ",".join(_SPOT_FIELDS.keys()),
+    }
+    first_df, total = None, None
+    try:
+        _throttle()
+        r = _session.get(url, params=params, timeout=8)
+        r.raise_for_status()
+        js = r.json()
+        data = js.get("data") or {}
+        total = data.get("total")
+        diff = data.get("diff") or []
+        if isinstance(diff, dict):                   # sometimes keyed by index
+            diff = list(diff.values())
+        if diff:
+            first_df = _spot_rows_to_df(diff)
+    except Exception:
+        first_df, total = None, None
+
+    # 一次即覆盖全市场：直接用 push2（保留 industry 等完整字段）
+    try:
+        if first_df is not None and len(first_df) and total is not None and int(total) <= len(first_df):
+            return first_df
+    except Exception:
+        pass
+
+    # 被截断 / 首批失败：用 Sina 全市场快照，保证全市场统计正确
+    sina = _sina_spot()
+    if sina is not None and len(sina):
+        return sina
+
+    # 兜底：push2 首批（若有），否则空表
+    if first_df is not None and len(first_df):
+        return first_df
+    return pd.DataFrame(columns=list(_SPOT_FIELDS.values()))
 
 
 def spot_by_code() -> dict:

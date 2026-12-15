@@ -331,6 +331,25 @@ def universe_list():
     return out
 
 
+def _limit_pct(code, name) -> float:
+    """按板块 + ST 估算个股当日涨跌停幅度（%）。
+
+    A 股各板块涨跌停规则不同：固定用 ±9.8% 会把创业板/科创板(±20%)、北交所(±30%)
+    的非涨跌停股票误计为涨跌停，也会漏掉 ST(±5%) 的涨跌停。这里按代码前缀 + 名称是否
+    含 ST 估算：
+      - 北交所：43/83/87/88 开头 或 920 开头 -> 30%
+      - 创业板：300/301/302；科创板：688/689 -> 20%（注册制，ST 亦为 20%）
+      - 主板：名称含 ST -> 5%，否则 10%
+    """
+    c = str(code).strip().zfill(6)
+    nm = str(name or "").upper()
+    if c[:3] == "920" or c[:1] in ("4", "8"):
+        return 30.0
+    if c[:3] in ("300", "301", "302", "688", "689"):
+        return 20.0
+    return 5.0 if "ST" in nm else 10.0
+
+
 def market_overview() -> dict:
     spot = get_spot()
     if len(spot) == 0:
@@ -338,8 +357,21 @@ def market_overview() -> dict:
     up = int((spot["pct_chg"] > 0).sum())
     down = int((spot["pct_chg"] < 0).sum())
     flat = int((spot["pct_chg"] == 0).sum())
-    limit_up = int((spot["pct_chg"] >= 9.8).sum())
-    limit_down = int((spot["pct_chg"] <= -9.8).sum())
+    # 涨跌停：按各板块实际涨跌停幅度判定（含 0.2% 四舍五入容差），而非固定 ±9.8%
+    limit_up = limit_down = 0
+    eps = 0.2
+    for code, name, p in zip(spot["code"], spot["name"], spot["pct_chg"]):
+        try:
+            p = float(p)
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(p):
+            continue
+        lim = _limit_pct(code, name) - eps
+        if p >= lim:
+            limit_up += 1
+        elif p <= -lim:
+            limit_down += 1
     top = spot.sort_values("pct_chg", ascending=False).head(10)
     top = top[["code", "name", "price", "pct_chg", "amount", "turnover"]].to_dict("records")
     top = [{k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in r.items()} for r in top]
