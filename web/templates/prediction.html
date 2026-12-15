@@ -32,6 +32,13 @@
     <button class="btn" onclick="mhSettle()">结算已到期</button>
     <span id="mhStatus" class="muted tiny"></span>
   </div>
+  <div id="mhProgressWrap" style="margin-top:10px">
+    <div style="height:8px;border-radius:6px;background:var(--line,#243040);overflow:hidden">
+      <div id="mhProgressBar" style="height:100%;width:0%;background:linear-gradient(90deg,#3b82f6,#22c55e);transition:width .3s"></div>
+    </div>
+    <div id="mhProgressText" class="muted tiny" style="margin-top:4px">就绪</div>
+  </div>
+  <div id="mhSummary" style="margin-top:10px;padding:10px 12px;border:1px dashed var(--line,#243040);border-radius:10px"><span class="muted tiny">执行摘要：运行后显示 成功/失败股票数、周期数、结果单元、耗时、严格PIT、来源</span></div>
   <div id="mhNote" class="muted tiny" style="margin-top:6px"></div>
   <div id="mhResults" style="margin-top:8px"><div class="muted tiny">选择日期/模式/周期后运行。T+1/T+3/T+5 默认展示；严格历史模拟仅用基准日之前已成熟样本，非未来函数。</div></div>
 </div>

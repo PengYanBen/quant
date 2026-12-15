@@ -320,18 +320,31 @@
       const r = await pfetch(`${API}/multi-horizon/task/${tid}`).then(x => x.json());
       if (!r.ok) throw new Error(r.error || "任务查询失败");
       const st = r.status, pr = r.progress || {};
-      if (st === "done") { if (statusEl) statusEl.textContent = "完成"; return r.result; }
+      if (st === "done") { if (statusEl) statusEl.textContent = "完成"; setMhProgress(100, pr); return r.result; }
       if (st === "error") throw new Error(r.error || "任务失败");
       if (st === "interrupted" || st === "cancelled" || st === "rejected") throw new Error("任务已终止(" + st + ")");
+      const pct = (pr.percent != null ? pr.percent : null);
+      setMhProgress(pct, pr);
       if (statusEl) {
         let t = "运行中…";
-        if (pr.percent != null) t = "运行中 " + pr.percent + "%";
+        if (pct != null) t = "运行中 " + pct + "%";
         if (pr.completed != null && pr.total) t += "（" + pr.completed + "/" + pr.total + (pr.current_stock ? "，当前 " + pr.current_stock : "") + "）";
         statusEl.textContent = t;
       }
       await new Promise(res => setTimeout(res, 1200));
     }
     throw new Error("任务超时");
+  }
+  function setMhProgress(pct, pr) {
+    const bar = $("mhProgressBar"), ptxt = $("mhProgressText");
+    if (bar && pct != null) bar.style.width = pct + "%";
+    if (ptxt) {
+      let t = (pct != null ? "进度 " + pct + "%" : "就绪");
+      if (pr && pr.completed != null && pr.total) t += "（" + pr.completed + "/" + pr.total + "）";
+      if (pr && pr.elapsed != null) t += " · 已耗时 " + pr.elapsed + "s";
+      if (pr && pr.current_stock) t += " · 当前 " + pr.current_stock + (pr.current_horizon ? " " + pr.current_horizon : "");
+      ptxt.textContent = t;
+    }
   }
   window.mhRun = async function () {
     await mhInit();
@@ -340,14 +353,24 @@
     const hs = [...document.querySelectorAll("#mhHorizons input:checked")].map(x => x.value);
     if (!codes.length) { alert("请输入股票代码"); return; }
     if (!hs.length) { alert("请选择至少一个周期"); return; }
+    window._mhT0 = Date.now();
+    const bar = $("mhProgressBar"), ptxt = $("mhProgressText"), sum = $("mhSummary");
+    if (bar) bar.style.width = "0%";
+    if (ptxt) ptxt.textContent = "提交任务…";
+    if (sum) sum.innerHTML = '<span class="muted tiny">运行中…</span>';
     $("mhStatus").textContent = "提交任务…";
     $("mhResults").innerHTML = '<div class="loading"><span class="spinner"></span>排队/计算中…</div>';
     try {
       const r = await pfetch(`${API}/multi-horizon/task`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbols: codes, base_date: date, horizons: hs, prediction_mode: mode }) }).then(x => x.json());
       if (!r.ok) throw new Error(r.error || "提交失败");
       const result = await mhPollTask(r.task_id, $("mhStatus"));
+      if (bar) bar.style.width = "100%";
       mhRender(result);
-    } catch (e) { $("mhStatus").textContent = "失败：" + e.message; $("mhResults").innerHTML = '<div class="err">' + esc(e.message) + "</div>"; }
+    } catch (e) {
+      $("mhStatus").textContent = "失败：" + e.message;
+      if (ptxt) ptxt.textContent = "失败：" + e.message;
+      $("mhResults").innerHTML = '<div class="err">' + esc(e.message) + "</div>";
+    }
   };
   window.mhSettle = async function () {
     $("mhStatus").textContent = "结算中…";
@@ -356,7 +379,23 @@
   };
   function mhRender(r) {
     const rows = r.results || [];
-    if (!rows.length) { $("mhResults").innerHTML = '<div class="muted">无结果</div>'; return; }
+    if (!rows.length) { $("mhResults").innerHTML = '<div class="muted">无结果</div>'; const s0 = $("mhSummary"); if (s0) s0.innerHTML = '<span class="muted tiny">无结果</span>'; return; }
+    const _okStocks = rows.filter(e => !e.error).length, _failStocks = rows.length - _okStocks;
+    let _cells = 0, _okCells = 0;
+    rows.forEach(e => Object.values(e.horizons || {}).forEach(x => { _cells += 1; if (x && x.model_status === "ok") _okCells += 1; }));
+    const _elapsed = window._mhT0 ? ((Date.now() - window._mhT0) / 1000).toFixed(1) : "-";
+    const _modeLabel = r.mode === "strict_point_in_time" ? "严格历史模拟" : "当前模型回看";
+    const _chip = (label, val, color) => `<span style="display:inline-block;padding:6px 10px;margin:0 8px 8px 0;border-radius:8px;background:var(--bg,#0f1622);border:1px solid var(--line,#243040)"><span class="muted tiny">${label}</span> <b style="color:${color || 'inherit'}">${val}</b></span>`;
+    const _sumEl = $("mhSummary");
+    if (_sumEl) _sumEl.innerHTML = '<div style="margin:2px 0 6px">' + [
+      _chip("股票(成功/总)", _okStocks + "/" + rows.length, _failStocks ? "#f59e0b" : "#22c55e"),
+      _chip("周期数", (r.horizons || []).length),
+      _chip("结果单元(ok/总)", _okCells + "/" + _cells, _okCells < _cells ? "#f59e0b" : "#22c55e"),
+      _chip("模式", _modeLabel),
+      _chip("严格PIT", r.is_strict_backtest ? "通过" : "否", r.is_strict_backtest ? "#22c55e" : "#94a3b8"),
+      _chip("耗时", _elapsed + "s"),
+      _chip("来源", r.reused ? "复用已有快照" : "新计算"),
+    ].join("") + "</div>";
     const strict = r.is_strict_backtest === true;
     $("mhNote").innerHTML = (r.mode === "strict_point_in_time")
       ? `<span style="color:${strict ? "#22c55e" : "#fbbf24"}">严格历史模拟${strict ? "（通过 PIT 校验）" : "（受限/未通过严格门禁，见各周期原因）"}；仅用基准日之前已成熟样本，非未来函数。</span>`
