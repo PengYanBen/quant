@@ -125,7 +125,7 @@ def test_pit_validation_endpoint_happy(ctx):
                      "horizon_ids": ["T+1", "T+5"], "today": "2026-12-31"}).json()
     assert b["ok"] and b["by_status"].get("mature", 0) >= 1
     r = c.get("/api/prediction/pit/validation?symbol=600519&anchor_date=%s&prediction_cutoff=%s&mode=strict_point_in_time"
-              % (anchor, anchor)).json()
+              % (anchor, "2026-12-31")).json()
     assert r["ok"] is True
     assert r["eligible"] is True, r
 

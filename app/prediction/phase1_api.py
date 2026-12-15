@@ -1,19 +1,31 @@
-"""Phase 1 API：Feature Snapshots / Multi-Horizon Labels / Data Quality / PIT 校验。
+"""Phase 1 API：Feature Snapshots / Multi-Horizon Labels / Data Quality / PIT 校验 / 训练样本。
 
 挂载方式：由 api.py 的 `router`（prefix=/api/prediction）`include_router` 本 router，
 因此最终路径为 /api/prediction/feature-snapshots 等（复用认证/feature-gate，符合现有架构）。
+
+审查报告修复：
+- P1-2：删除生产 API 的 `today` 入参（成熟度只依据系统时间 + 真实行情可用时间 + 数据版本）；
+        `today` 注入仅保留在 label_engine.compute_labels 供内部测试使用。
+- P1-1：标签构建时落库日历版本元数据，PIT 校验时闭环核验权威性/覆盖。
+- P0-2：数据快照落库 content_hash/row_count/日期范围/schema 等（经 data_versioning）。
+- P2-1：labels/build 返回 input/inserted/reused/rejected 计数（count 保留为已持久化条数，向后兼容）。
+- P2-2：feature_version 只允许为空（取当前 schema）或已注册版本，禁止随意贴版本号。
 
 错误码：400 输入错误；422 数据不足/未成熟；404 不存在；500 内部错误(已脱敏)。
 分页：page>=1, page_size 1..200。幂等：快照/标签按唯一键幂等。
 """
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import config, data_adapter, feature_snapshot, label_engine, phase1_store, pit_validation
+from . import (config, data_adapter, data_versioning as dv, feature_snapshot, label_engine,
+               phase1_store, phase1_training, pit_validation)
 from . import horizons as horizons_mod
+from . import trading_calendar as tcal
 
 router = APIRouter(tags=["prediction-phase1"])
 
@@ -30,6 +42,16 @@ def _load_df(symbol):
     return df, dq
 
 
+def _save_data_snapshot(df, symbol=""):
+    """P0-2：把行情内容级元数据落库（含 content_hash）。"""
+    fields = dv.data_snapshot_fields(df)
+    return phase1_store.save_data_snapshot_metadata(
+        str(symbol), fields["source"], fields["adjust"], fields["data_asof"],
+        fields["content_hash"], content_hash=fields["content_hash"], row_count=fields["row_count"],
+        date_min=fields["date_min"], date_max=fields["date_max"],
+        schema_version=fields["schema_version"], fetched_at=fields["fetched_at"])
+
+
 # ---------------- Feature Snapshots ----------------
 class FeatureSnapshotReq(BaseModel):
     symbol: str = Field(..., description="6 位股票代码")
@@ -39,9 +61,12 @@ class FeatureSnapshotReq(BaseModel):
 
 @router.post("/feature-snapshots")
 async def build_feature_snapshot(body: FeatureSnapshotReq):
-    import re
     if not re.match(r"^\d{6}$", body.symbol.strip()):
         return _err(400, "symbol 需为 6 位数字代码")
+    # P2-2：feature_version 只能为空或已注册版本
+    if body.feature_version is not None and body.feature_version not in feature_snapshot.registered_feature_versions():
+        return _err(400, "feature_version 未注册：%s（可选 %s）"
+                    % (body.feature_version, ",".join(sorted(feature_snapshot.registered_feature_versions()))))
     try:
         df, dq = _load_df(body.symbol)
         if df is None:
@@ -50,9 +75,12 @@ async def build_feature_snapshot(body: FeatureSnapshotReq):
         snap = feature_snapshot.build_snapshot(body.symbol, df, anchor_date=body.anchor_date,
                                                feature_version=body.feature_version)
         sid = phase1_store.save_feature_snapshot(snap)
+        fields = dv.data_snapshot_fields(df)
         phase1_store.save_data_snapshot_metadata(
-            body.symbol, getattr(dq, "source", None), getattr(dq, "adjust", None),
-            getattr(dq, "data_asof", None), snap.get("source_data_version"))
+            body.symbol, fields["source"], fields["adjust"], fields["data_asof"], fields["content_hash"],
+            content_hash=fields["content_hash"], row_count=fields["row_count"],
+            date_min=fields["date_min"], date_max=fields["date_max"],
+            schema_version=fields["schema_version"], fetched_at=fields["fetched_at"])
         return {"ok": True, "snapshot_id": sid, "snapshot": snap}
     except ValueError as e:
         return _err(400, str(e))
@@ -79,12 +107,11 @@ class LabelBuildReq(BaseModel):
     anchor_dates: list[str] | None = None
     horizon_ids: list[str] | None = None
     n_anchors: int = 15
-    today: str | None = None
+    # P1-2：生产 API 不再接受 today（成熟度由系统时间 + 真实行情 + 数据版本决定）
 
 
 @router.post("/labels/build")
 async def build_labels(body: LabelBuildReq):
-    import re
     if not re.match(r"^\d{6}$", body.symbol.strip()):
         return _err(400, "symbol 需为 6 位数字代码")
     try:
@@ -92,21 +119,24 @@ async def build_labels(body: LabelBuildReq):
         if df is None:
             return JSONResponse(status_code=422, content={
                 "ok": False, "error": "DATA_UNAVAILABLE", "detail": getattr(dq, "reason", "数据不可用")})
-        import pandas as pd
         d = df.copy().reset_index(drop=True)
-        d["date"] = pd.to_datetime(d["date"]).dt.strftime("%Y-%m-%d")
+        d["date"] = __import__("pandas").to_datetime(d["date"]).dt.strftime("%Y-%m-%d")
         anchors = body.anchor_dates
         if not anchors:
             n = max(1, min(int(body.n_anchors or 15), max(1, len(d) - 1)))
             anchors = d["date"].tolist()[-n:]
-        labels = label_engine.compute_labels(body.symbol, df, anchors, horizon_ids=body.horizon_ids,
-                                             today=body.today)
-        n_saved = phase1_store.save_labels(labels)
+        # P1-1：落库日历版本元数据，供后续 Strict PIT 闭环核验
+        phase1_store.save_calendar_version(tcal.calendar_info())
+        labels = label_engine.compute_labels(body.symbol, df, anchors, horizon_ids=body.horizon_ids)
+        # P0-2：落库数据快照元数据（内容级）
+        _save_data_snapshot(df, body.symbol)
+        counts = phase1_store.save_labels(labels)
         by_status = {}
         for l in labels:
             by_status[l["label_status"]] = by_status.get(l["label_status"], 0) + 1
-        return {"ok": True, "symbol": body.symbol, "count": n_saved,
-                "by_status": by_status, "labels": labels}
+        persisted = counts.get("inserted_count", 0) + counts.get("reused_count", 0)
+        return {"ok": True, "symbol": body.symbol,
+                "count": persisted, "counts": counts, "by_status": by_status, "labels": labels}
     except ValueError as e:
         return _err(400, str(e))
     except Exception as e:  # noqa
@@ -129,6 +159,33 @@ def labels_maturity(symbol: str | None = None):
 def labels_for_anchor(symbol: str, anchor_date: str):
     rows = phase1_store.get_labels(symbol, anchor_date=anchor_date)
     return {"ok": True, "symbol": symbol, "anchor_date": anchor_date, "count": len(rows), "labels": rows}
+
+
+# ---------------- Training Samples (P0-1 强制执行入口) ----------------
+class TrainingSamplesReq(BaseModel):
+    symbol: str
+    prediction_cutoff: str
+    horizon: str | None = None
+    expected_feature_version: str | None = None
+
+
+@router.post("/training-samples")
+async def training_samples(body: TrainingSamplesReq):
+    """返回在 prediction_cutoff 时点 PIT 合格的训练样本 + 逐条排除原因。
+
+    这是模型训练数据的统一入口：Phase 2 模型必须经此（或内部同等 builder）取样本，
+    不得自读 SQLite 后自行过滤，避免未来标签泄漏。
+    """
+    if not re.match(r"^\d{6}$", body.symbol.strip()):
+        return _err(400, "symbol 需为 6 位数字代码")
+    try:
+        res = phase1_training.build_training_dataset_from_store(
+            body.symbol, prediction_cutoff=body.prediction_cutoff, horizon=body.horizon,
+            expected_feature_version=body.expected_feature_version)
+        # 不回传完整 samples 明细以外的东西；保留可读结构
+        return {"ok": True, **res}
+    except Exception as e:  # noqa
+        return _err(500, "内部错误：%s" % type(e).__name__)
 
 
 # ---------------- Data Quality / PIT ----------------
@@ -154,8 +211,13 @@ def pit_validation_endpoint(symbol: str | None = None, anchor_date: str | None =
         return _err(400, "需提供 snapshot_id 或 symbol+anchor_date")
     cutoff = prediction_cutoff or anchor_date
     pdv = (labels[0].get("price_data_version") if labels else (snap.get("source_data_version") if snap else None))
+    # P1-1：闭环核验交易日历权威性/覆盖
+    cal_info = tcal.calendar_info()
+    cal_versions = phase1_store.calendar_versions_map()
     result = pit_validation.strict_pit_eligible(
         mode=mode, snapshot=snap, labels=labels, prediction_cutoff=cutoff,
-        expected_feature_version=expected_feature_version, price_data_version=pdv)
+        expected_feature_version=expected_feature_version, price_data_version=pdv,
+        calendar_info=cal_info, calendar_versions=cal_versions)
     return {"ok": True, "snapshot_id": (snap or {}).get("snapshot_id"),
-            "label_count": (len(labels) if labels else 0), **result}
+            "label_count": (len(labels) if labels else 0),
+            "prediction_cutoff": cutoff, **result}

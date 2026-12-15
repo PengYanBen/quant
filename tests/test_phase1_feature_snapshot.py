@@ -1,7 +1,7 @@
-"""Phase 1 · Feature Snapshot 测试（Task B + D1/D7/D9）。
+"""Phase 1 · Feature Snapshot 测试（Task B + D1/D7/D9）+ 审查报告 P0-2/P1-6。
 
-覆盖：快照字段/可用时间、逐特征可用时间、缺失去重、幂等、版本区分与历史不可变(D9)、
-特征版本一致性(D7)、PIT 未来特征拦截(D1)。
+覆盖：快照字段/可用时间（带时区时间戳）、逐特征可用时间、缺失去重、幂等、版本区分与历史不可变(D9)、
+特征版本一致性(D7)、PIT 未来特征拦截(D1)，以及内容级指纹(P0-2)。
 """
 import os
 import sys
@@ -45,13 +45,15 @@ def test_snapshot_fields_and_available_at():
     anchor = _days()[-10]
     snap = fsnap.build_snapshot("600519", df, anchor_date=anchor)
     assert snap["symbol"] == "600519" and snap["anchor_date"] == anchor
-    assert snap["available_at"] == anchor  # 当日收盘后可用
+    # P1-6：available_at 升级为「带时区时间戳（收盘后 15:00）」
+    assert snap["available_at"] == anchor + "T15:00:00+08:00"
+    assert snap["available_at_date"] == anchor
     assert snap["feature_version"] and snap["feature_schema_version"]
     assert snap["source_data_version"]
     assert isinstance(snap["feature_values"], dict) and len(snap["feature_values"]) > 10
     q = snap["feature_quality"]
     assert "per_feature_available_at" in q
-    assert all(v == anchor for v in q["per_feature_available_at"].values())
+    assert all(v == anchor + "T15:00:00+08:00" for v in q["per_feature_available_at"].values())
     assert q["n_features"] == len(snap["feature_values"])
     assert snap["missing_feature_count"] == q["missing_feature_count"]
 
@@ -87,7 +89,7 @@ def test_pit_feature_interception_D1():
     from app.prediction import feature_snapshot as fsnap, pit_validation as pv
     df = _df(); anchor = _days()[-10]
     snap = fsnap.build_snapshot("600519", df, anchor_date=anchor)
-    # 正常：cutoff >= anchor → 合格
+    # 正常：cutoff >= anchor（date-only 视为 EOD）→ 合格
     assert pv.validate_feature_snapshot_pit(snap, anchor)["ok"] is True
     # 构造未来特征：把某特征可用时间改到 cutoff 之后
     snap2 = dict(snap)
@@ -106,3 +108,40 @@ def test_feature_version_consistency_D7():
     snap = fsnap.build_snapshot("600519", df, anchor_date=anchor)
     assert pv.validate_feature_version_consistency(snap, snap["feature_version"])["ok"] is True
     assert pv.validate_feature_version_consistency(snap, "some_other_version")["ok"] is False
+
+
+def test_P0_2_content_hash_stability_and_revision():
+    """P0-2：内容级指纹——同内容→同 hash；任一历史 K 线修订→hash 变、版本变、快照 id 变。"""
+    from app.prediction import feature_snapshot as fsnap, data_versioning as dv
+    df = _df()
+    # 同内容重复计算 → 同 hash（稳定）
+    assert dv.content_hash(df) == dv.content_hash(df.copy())
+    v1 = dv.price_data_version(df)
+    # 修改一根历史 K 线收盘价（模拟供应商修订），asof/source/adjust 均不变
+    df2 = df.copy()
+    df2.attrs = dict(df.attrs)
+    idx = 10
+    df2.loc[idx, "close"] = float(df2.loc[idx, "close"]) + 1.0
+    v2 = dv.price_data_version(df2)
+    assert v1 != v2                                   # 内容变 → 版本变
+    # 数据快照元数据落库能区分（不同 content_hash → 不同 content 记录的快照 id）
+    anchor = _days()[-10]
+    s1 = fsnap.build_snapshot("600519", df, anchor_date=anchor)
+    s2 = fsnap.build_snapshot("600519", df2, anchor_date=anchor)
+    assert s1["source_data_version"] != s2["source_data_version"]
+    assert s1["snapshot_id"] != s2["snapshot_id"]      # 不覆盖旧版本
+
+
+def test_P0_2_data_snapshot_metadata_persists_content_hash(db):
+    """P0-2：data_snapshot_metadata 落库 content_hash/row_count/日期范围。"""
+    from app.prediction import config as pcfg, phase1_store, data_versioning as dv
+    df = _df()
+    fields = dv.data_snapshot_fields(df)
+    sid = phase1_store.save_data_snapshot_metadata(
+        "600519", fields["source"], fields["adjust"], fields["data_asof"], fields["content_hash"],
+        content_hash=fields["content_hash"], row_count=fields["row_count"],
+        date_min=fields["date_min"], date_max=fields["date_max"],
+        schema_version=fields["schema_version"], fetched_at=fields["fetched_at"])
+    rows = phase1_store.list_data_snapshots(symbol="600519")
+    assert rows and rows[0]["content_hash"] == fields["content_hash"]
+    assert rows[0]["row_count"] == len(df)

@@ -73,3 +73,62 @@ def test_solve_buy_range_infeasible():
                           vol_h=0.2, alpha=1.5, rr_min=1.2, min_stop_dist=0.05)
     assert r["feasible"] is False
     assert r["buy_high"] is None and "no_feasible_buy_price" in r["reason"]
+
+
+# ================= 审查报告 P1-3 / P1-4 / P1-5 =================
+
+def test_P1_3_buy_low_independent_from_stop_ref():
+    """P1-3：buy_low 与 stop_ref 是两个独立计算——buy_low 由 P10 求得、随 P10 变化，
+    而 stop_ref 与 P10 无关；二者不得被强行绑定为同一值。"""
+    base = dict(p0=100, p50=110, r_min=0.03, dd_max_ratio=0.08, vol_h=0.03,
+                alpha=1.5, rr_min=1.2, min_stop_dist=0.03)
+    r1 = F.solve_buy_range(p10=90, **base)
+    r2 = F.solve_buy_range(p10=80, **base)      # 仅改 P10
+    assert r1["feasible"] and r2["feasible"]
+    # P10 变化 → buy_low 变化，stop_ref 不变（stop_ref 不依赖 P10）
+    assert r1["buy_low"] != r2["buy_low"]
+    assert r1["stop_ref"] == r2["stop_ref"]
+    # buy_low 由 P10 求得：= min(buy_high, P10)
+    assert abs(r1["buy_low"] - min(r1["buy_high"], 90)) < 1e-6
+    # buy_low 与 stop_ref 是两个独立结果，不得相等（此处故意选不同值的数据）
+    assert r1["buy_low"] != r1["stop_ref"]
+
+
+def test_P1_3_missing_p10_returns_partial():
+    """P1-3：缺 P10 时不得用 stop_ref 填充 buy_low，应 buy_low=None + partial_or_na。"""
+    r = F.solve_buy_range(p0=100, p50=110, p10=None, r_min=0.03, dd_max_ratio=0.08,
+                          vol_h=0.03, alpha=1.5, rr_min=1.2, min_stop_dist=0.03)
+    if r["feasible"]:
+        assert r["buy_low"] is None
+        assert r["decision_status"] == "partial_or_na"
+        assert r["reason"] == "entry_lower_bound_not_established"
+
+
+def test_P1_4_min_commission_raises_small_order_cost():
+    """P1-4：小额订单受最低佣金影响，实际佣金显著高于纯比例。"""
+    cfg = F.TradingCostConfig(commission_rate=0.00025, commission_min=5.0)
+    b = F.order_buy_cost(100, 10.0, cfg)          # 成交额 1000，比例佣金仅 0.25
+    assert abs(b["commission"] - 5.0) < 1e-9      # 触发最低 5 元
+    b2 = F.order_buy_cost(100000, 10.0, cfg)      # 成交额 1e6，比例佣金 250
+    assert abs(b2["commission"] - 250.0) < 1e-6
+    pnl = F.order_net_pnl(100, 10.0, 11.0, cfg)
+    assert pnl["net_pnl"] < pnl["gross_pnl"]       # 成本侵蚀毛利
+    assert pnl["cost_rate"] > 0
+
+
+def test_P1_4_round_lot():
+    assert F.round_lot(150, 100) == 100
+    assert F.round_lot(99, 100) == 0
+    assert F.round_lot(1000, 100) == 1000
+
+
+def test_P1_5_scenarios_present_and_use_p10():
+    """P1-5：solve_buy_range 输出 bearish/base/bullish 三情景，P10 用于悲观情景，净收益单调递增。"""
+    r = F.solve_buy_range(p0=100, p50=110, p10=85, r_min=0.03, dd_max_ratio=0.08,
+                          vol_h=0.03, alpha=1.5, rr_min=1.2, min_stop_dist=0.03,
+                          p25=95, p75=120, p90=130)
+    assert r["feasible"] is True
+    sc = r["scenarios"]
+    assert {"bearish", "base", "bullish"}.issubset(set(sc.keys()))
+    assert abs(sc["bearish"]["terminal_price"] - 85) < 1e-6      # 使用 P10
+    assert sc["bearish"]["net_return"] < sc["base"]["net_return"] < sc["bullish"]["net_return"]

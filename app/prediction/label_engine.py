@@ -1,15 +1,13 @@
-"""六周期标签引擎（Phase 1 · Task A）。
+"""六周期标签引擎（Phase 1 · Task A）+ 审查报告 P0-2 / P1-6 修复。
 
 核心定义（严格按任务书 §3）：
 - return_h = target_price / anchor_price - 1
 - target_date 必须由**交易日历**确定（anchor_date 之后第 N 个交易日），不得用个股 DataFrame 行偏移。
 - 停牌/缺失行情/未成熟必须分状态标记：pending / mature / unavailable / invalid，不得当作零收益。
 
-状态含义：
-- pending      : 目标交易日尚未到达（target_date > today），标签尚不可训练。
-- mature       : 目标交易日已到达，且该股在目标日有有效收盘价，标签可用。
-- unavailable  : 目标交易日已到达，但该股目标日无行情（停牌/缺失/数据未更新/退市），不可训练。
-- invalid      : anchor 非法（非交易日/无 anchor 行情）或日历覆盖不足，无法定义标签。
+P0-2：price_data_version 现由 data_versioning 计算（来源元数据 + 内容级 SHA-256），
+      历史 K 线被修订即产生新版本，不会用 INSERT OR IGNORE 静默复用旧标签。
+P1-6：label_available_at 由「日期」升级为「带时区时间戳（目标日收盘后 15:00）」。
 
 本模块不写库；由 phase1_store 落库（幂等由唯一键保证）。
 """
@@ -22,8 +20,10 @@ import pandas as pd
 
 from . import horizons as horizons_mod
 from . import trading_calendar as tcal
+from . import data_versioning as dv
 
 CALC_VERSION = "label_v1"
+MARKET_CLOSE_SUFFIX = "T15:00:00+08:00"   # 日线收盘价在目标日 15:00 收盘后可用
 
 PENDING = "pending"
 MATURE = "mature"
@@ -37,10 +37,8 @@ def _det(parts) -> str:
 
 
 def price_data_version(df) -> str:
-    """行情数据版本：优先 attrs.data_asof，其次最后日期 + 来源 + 复权。"""
-    attrs = dict(getattr(df, "attrs", {}) or {})
-    asof = attrs.get("data_asof") or (str(df["date"].iloc[-1]) if len(df) else "na")
-    return "%s|%s|%s" % (asof, attrs.get("source", "unknown"), attrs.get("adjust", "unknown"))
+    """行情数据版本（含内容级指纹，P0-2）：source|adjust|data_asof + content hash。"""
+    return dv.price_data_version(df)
 
 
 def _calendar_version(explicit=None) -> str:
@@ -54,11 +52,18 @@ def _norm_date(x) -> str:
     return pd.Timestamp(x).strftime("%Y-%m-%d")
 
 
+def _close_ts(date_str) -> str:
+    """目标日收盘后可用时刻（带时区时间戳，P1-6）。"""
+    return "%s%s" % (date_str, MARKET_CLOSE_SUFFIX)
+
+
 def compute_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
                    calc_version=CALC_VERSION, calendar_version=None) -> list:
     """计算若干 anchor_date 的六周期标签。返回 label dict 列表（含状态与原因）。
 
     today 可注入用于测试（默认系统当天 normalize）。成熟判定 = target_date <= today 且目标日行情存在。
+    注意：today 只用于「当前是否成熟」判定；进入历史训练集还需 label_available_at <= prediction_cutoff
+    （由 pit_validation / phase1_training 再次过滤，防未来泄漏）。
     """
     symbol = str(symbol).strip()
     hcfgs = (horizons_mod.resolve_horizons(horizon_ids) if horizon_ids
@@ -104,7 +109,7 @@ def compute_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
             rec = _mk(symbol, anchor, hcfg, target, anchor_price, None, None, None, cal_ver, pdv, calc_version)
             if pd.Timestamp(target) > today:
                 rec.update(label_status=PENDING, label_reason="target_not_reached",
-                           label_available_at=target)  # 预期可用日（目标日收盘后）
+                           label_available_at=_close_ts(target))  # 预期可用时点（目标日收盘后）
             else:
                 tp = close_by_date.get(target)
                 if tp is None:
@@ -119,7 +124,7 @@ def compute_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
                     ret = tp / anchor_price - 1.0
                     rec.update(label_status=MATURE, label_reason="ok", target_price=round(tp, 4),
                                raw_return=round(ret, 6), adjusted_return=round(ret, 6),
-                               label_available_at=target)  # 日线收盘价在目标日收盘后可用
+                               label_available_at=_close_ts(target))  # 目标日收盘后可用
             out.append(rec)
     return out
 

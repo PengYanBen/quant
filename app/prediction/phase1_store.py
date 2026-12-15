@@ -1,11 +1,15 @@
 """Phase 1 存储层：feature_snapshots / multi_horizon_labels / calendar_versions / data_snapshot_metadata。
 
+审查报告修复：
+- P0-2：data_snapshot_metadata 增补 content_hash / row_count / date_min / date_max /
+        schema_version / fetched_at，并做增量列迁移（旧库 ALTER TABLE 补列）。
+        snapshot_id 引用 content_hash，内容修订即产生新记录，不覆盖旧版本。
+- P1-1：提供 calendar_versions_map()/get_calendar_version()，闭合「保存版本→Strict PIT 核验」链路。
+- P2-1：save_labels() 返回 input/inserted/reused/rejected 计数，不再把「尝试写入」当「新增」。
+
 设计要点：
 - 复用同一 SQLite 库 `config.PREDICTION_DB_PATH`（与 repository / mh_repository 共库）。
-- 增量、幂等建表（CREATE TABLE IF NOT EXISTS + 索引），不触碰旧表；可回滚（仅删本模块新建表，默认只删空表）。
-- 唯一键保证幂等：同一 (symbol, anchor_date, feature_version, source_data_version) 只存一份快照；
-  同一 (symbol, anchor_date, horizon, price_data_version, calculation_version) 只存一条标签。
-- 稳定主键：由唯一键 hash 生成，重复写入不冲突、可复现。
+- 增量、幂等建表（CREATE TABLE IF NOT EXISTS + 索引），不触碰旧表。
 """
 from __future__ import annotations
 
@@ -39,6 +43,21 @@ def _det_id(parts) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:20]
 
 
+def _existing_cols(c, table) -> set:
+    try:
+        return {r[1] for r in c.execute("PRAGMA table_info(%s)" % table).fetchall()}
+    except Exception:
+        return set()
+
+
+def _ensure_columns(c, table, coldefs) -> None:
+    """增量补列（幂等）：给旧库补上新增列。"""
+    have = _existing_cols(c, table)
+    for name, decl in coldefs:
+        if name not in have:
+            c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, name, decl))
+
+
 def init_phase1_tables() -> None:
     with _lock, _conn() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS feature_snapshots(
@@ -59,7 +78,14 @@ def init_phase1_tables() -> None:
             authoritative INTEGER, created REAL)""")
         c.execute("""CREATE TABLE IF NOT EXISTS data_snapshot_metadata(
             snapshot_id TEXT PRIMARY KEY, symbol TEXT, source TEXT, adjust TEXT,
-            data_asof TEXT, fingerprint TEXT, created REAL)""")
+            data_asof TEXT, fingerprint TEXT, created REAL,
+            content_hash TEXT, row_count INTEGER, date_min TEXT, date_max TEXT,
+            schema_version TEXT, fetched_at TEXT)""")
+        # P0-2 增量迁移：旧库补列
+        _ensure_columns(c, "data_snapshot_metadata", [
+            ("content_hash", "TEXT"), ("row_count", "INTEGER"), ("date_min", "TEXT"),
+            ("date_max", "TEXT"), ("schema_version", "TEXT"), ("fetched_at", "TEXT"),
+        ])
         c.execute("CREATE INDEX IF NOT EXISTS idx_fs_sym_date ON feature_snapshots(symbol, anchor_date)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_mhl_sym_date ON multi_horizon_labels(symbol, anchor_date)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_mhl_status ON multi_horizon_labels(label_status, horizon)")
@@ -168,33 +194,53 @@ def list_feature_snapshots(symbol=None, page=1, page_size=50) -> dict:
 
 
 # ---------------- multi-horizon labels ----------------
-def save_label(l: dict) -> str:
-    _ensure()
+def _insert_label_row(c, l: dict):
+    """插入单条标签，返回 (label_id, inserted_bool)。INSERT OR IGNORE 的 rowcount 判定新增。"""
     lid = l.get("label_id") or _det_id(
         ["mhl", l["symbol"], l["anchor_date"], l["horizon"], l["price_data_version"], l["calculation_version"]])
-    with _lock, _conn() as c:
-        c.execute(
-            "INSERT OR IGNORE INTO multi_horizon_labels(label_id,symbol,anchor_date,horizon,target_date,"
-            "anchor_price,target_price,raw_return,adjusted_return,label_status,label_reason,label_available_at,"
-            "trading_calendar_version,price_data_version,calculation_version,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (lid, l["symbol"], l["anchor_date"], l["horizon"], l.get("target_date"),
-             l.get("anchor_price"), l.get("target_price"), l.get("raw_return"), l.get("adjusted_return"),
-             l.get("label_status"), l.get("label_reason"), l.get("label_available_at"),
-             l.get("trading_calendar_version"), l.get("price_data_version"), l.get("calculation_version"),
-             l.get("created_at") or time.time()))
+    cur = c.execute(
+        "INSERT OR IGNORE INTO multi_horizon_labels(label_id,symbol,anchor_date,horizon,target_date,"
+        "anchor_price,target_price,raw_return,adjusted_return,label_status,label_reason,label_available_at,"
+        "trading_calendar_version,price_data_version,calculation_version,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (lid, l["symbol"], l["anchor_date"], l["horizon"], l.get("target_date"),
+         l.get("anchor_price"), l.get("target_price"), l.get("raw_return"), l.get("adjusted_return"),
+         l.get("label_status"), l.get("label_reason"), l.get("label_available_at"),
+         l.get("trading_calendar_version"), l.get("price_data_version"), l.get("calculation_version"),
+         l.get("created_at") or time.time()))
+    inserted = (cur.rowcount == 1)
+    if not inserted:
         row = c.execute("SELECT label_id FROM multi_horizon_labels WHERE symbol=? AND anchor_date=? AND horizon=? "
                         "AND price_data_version=? AND calculation_version=?",
                         (l["symbol"], l["anchor_date"], l["horizon"], l["price_data_version"],
                          l["calculation_version"])).fetchone()
-    return row[0] if row else lid
+        lid = row[0] if row else lid
+    return lid, inserted
 
 
-def save_labels(labels) -> int:
-    n = 0
-    for l in labels:
-        save_label(l); n += 1
-    return n
+def save_label(l: dict) -> str:
+    _ensure()
+    with _lock, _conn() as c:
+        lid, _ = _insert_label_row(c, l)
+    return lid
+
+
+def save_labels(labels) -> dict:
+    """批量写入。返回 P2-1 计数：input/inserted/reused/rejected（不再把尝试数当新增）。"""
+    _ensure()
+    counts = {"input_count": 0, "inserted_count": 0, "reused_count": 0, "rejected_count": 0}
+    with _lock, _conn() as c:
+        for l in labels:
+            counts["input_count"] += 1
+            try:
+                _, inserted = _insert_label_row(c, l)
+                if inserted:
+                    counts["inserted_count"] += 1
+                else:
+                    counts["reused_count"] += 1
+            except Exception:
+                counts["rejected_count"] += 1
+    return counts
 
 
 _LABEL_COLS = ["label_id", "symbol", "anchor_date", "horizon", "target_date", "anchor_price",
@@ -203,7 +249,7 @@ _LABEL_COLS = ["label_id", "symbol", "anchor_date", "horizon", "target_date", "a
                "calculation_version", "created_at"]
 
 
-def get_labels(symbol, anchor_date=None, horizon=None, status=None, limit=500) -> list:
+def get_labels(symbol, anchor_date=None, horizon=None, status=None, limit=2000) -> list:
     _ensure()
     where, args = ["symbol=?"], [str(symbol)]
     if anchor_date:
@@ -264,12 +310,32 @@ def save_calendar_version(info: dict) -> str:
     return ver
 
 
-def save_data_snapshot_metadata(symbol, source, adjust, data_asof, fingerprint) -> str:
+def calendar_versions_map() -> dict:
+    """P1-1：返回 {version: {source, coverage_start, coverage_end, authoritative}}。"""
     _ensure()
-    sid = _det_id(["dsm", symbol, source, adjust, data_asof, fingerprint])
     with _lock, _conn() as c:
-        c.execute("INSERT OR IGNORE INTO data_snapshot_metadata(snapshot_id,symbol,source,adjust,data_asof,fingerprint,created) "
-                  "VALUES(?,?,?,?,?,?,?)", (sid, symbol, source, adjust, data_asof, fingerprint, time.time()))
+        rows = c.execute("SELECT version,source,coverage_start,coverage_end,authoritative "
+                         "FROM calendar_versions").fetchall()
+    return {r[0]: {"version": r[0], "source": r[1], "coverage_start": r[2], "coverage_end": r[3],
+                   "authoritative": int(r[4] or 0)} for r in rows}
+
+
+def get_calendar_version(version):
+    return calendar_versions_map().get(str(version))
+
+
+def save_data_snapshot_metadata(symbol, source, adjust, data_asof, fingerprint, *,
+                                content_hash=None, row_count=None, date_min=None, date_max=None,
+                                schema_version=None, fetched_at=None) -> str:
+    """落库数据快照元数据（P0-2：含内容 hash；快照 id 引用 content_hash，内容修订即新增行）。"""
+    _ensure()
+    sid = _det_id(["dsm", symbol, source, adjust, data_asof, fingerprint, content_hash])
+    with _lock, _conn() as c:
+        c.execute("INSERT OR IGNORE INTO data_snapshot_metadata(snapshot_id,symbol,source,adjust,data_asof,"
+                  "fingerprint,created,content_hash,row_count,date_min,date_max,schema_version,fetched_at) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (sid, symbol, source, adjust, data_asof, fingerprint, time.time(),
+                   content_hash, row_count, date_min, date_max, schema_version, fetched_at))
     return sid
 
 
@@ -279,7 +345,10 @@ def list_data_snapshots(symbol=None, limit=200) -> list:
     if symbol:
         where = " WHERE symbol=?"; args = [str(symbol)]
     with _lock, _conn() as c:
-        rows = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created "
-                         "FROM data_snapshot_metadata" + where + " ORDER BY created DESC LIMIT ?", args + [limit]).fetchall()
-    cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created"]
+        rows = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created,"
+                         "content_hash,row_count,date_min,date_max,schema_version,fetched_at "
+                         "FROM data_snapshot_metadata" + where + " ORDER BY created DESC LIMIT ?",
+                         args + [limit]).fetchall()
+    cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
+            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at"]
     return [dict(zip(cols, r)) for r in rows]
