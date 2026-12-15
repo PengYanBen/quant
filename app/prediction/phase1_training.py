@@ -473,6 +473,7 @@ def build_training_dataset_from_store(symbol, *, prediction_cutoff, horizon=None
                             "excluded_by_reason": {}, "by_horizon": {}, "by_data_version": {}},
                 "sample_count": 0, "excluded_count": 0, "input_count": load.get("loaded_label_count", 0),
                 "eligible_sample_count": 0, "excluded_sample_count": 0,
+                "trainable": False, "strict_pit_eligible": False,
                 "reason": "dataset_incomplete", **audit}
     labels = load["labels"]
     snapshots = phase1_store.list_all_feature_snapshots(symbol=symbol)
@@ -493,7 +494,35 @@ def build_training_dataset_from_store(symbol, *, prediction_cutoff, horizon=None
     res["dataset_status"] = "complete"
     res["eligible_sample_count"] = res["sample_count"]
     res["excluded_sample_count"] = res["excluded_count"]
+    # 增量3：training_cutoff 存在 → Strict + Gate；否则 legacy（不可训练，仅供预览/兼容）
+    if not pv._is_missing(training_cutoff):
+        from . import strict_pit_gate as _gate
+        gate = _gate.strict_gate(res, mode=_gate.STRICT_PIT)
+        res["strict_gate"] = gate
+        res["trainable"] = bool(gate["gate_passed"])
+        res["strict_pit_eligible"] = bool(gate["gate_passed"])
+    else:
+        res["strict_gate"] = None
+        res["trainable"] = False
+        res["strict_pit_eligible"] = False
     return res
+
+
+def build_strict_dataset_from_store(symbol, *, training_cutoff, prediction_cutoff=None, horizon=None,
+                                    expected_feature_version=None, signal_time_rule="close") -> dict:
+    """**唯一正式 Strict 训练数据入口**（增量3）：强制 training_cutoff + 强制 Strict + Gate。
+
+    - training_cutoff 缺失/无效 → 直接 ValueError（不允许 legacy 回退）；
+    - 内部强制 source_data_check=True（不接受调用者关闭原始行情 PIT）；
+    - 生成 strict_gate 门禁证据；gate 未过 → trainable=False（模型入口 assert_training_dataset 会拒绝）。
+    """
+    if pv._is_missing(training_cutoff):
+        raise ValueError("training_cutoff 不能为空：正式 Strict 训练必须提供 training_cutoff")
+    pc = training_cutoff if pv._is_missing(prediction_cutoff) else prediction_cutoff
+    return build_training_dataset_from_store(
+        symbol, prediction_cutoff=pc, horizon=horizon,
+        expected_feature_version=expected_feature_version,
+        training_cutoff=training_cutoff, signal_time_rule=signal_time_rule)
 
 
 # ================= 标签级纯函数（预览 helper，禁止作为正式训练入口）=================
