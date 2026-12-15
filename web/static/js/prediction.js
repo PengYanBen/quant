@@ -1,16 +1,32 @@
-// Stage2 · T+1 次日价格预测前端（独立，不重写全站；含 ECharts 图表化）
+// 预测中心（P2-01 重构）：统一入口 + 六周期矩阵 + 数据可信度 + 历史追踪三标签页
+// 全部使用真实后端数据，无静态模拟。
 (function () {
+  "use strict";
   const API = "/api/prediction";
-  let selected = [];
+  let SEL = [];                 // 已选股票代码
+  let HZCFG = [];               // 周期配置（来自后端 /horizons）
+  let DEF = ["T+1", "T+3", "T+5"]; // 默认可见周期
+  let RESULT = null;            // 最近一次运行结果
+  let activeTab = "records";
 
-  // R5-P1-02：认证感知 fetch —— 401 时提示输入令牌换取会话 Cookie，然后重试一次
+  function $(id) { return document.getElementById(id); }
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+  function isNum(x) { return x != null && x !== "" && !Number.isNaN(Number(x)); }
+  function pct(x) { return isNum(x) ? (Number(x) * 100).toFixed(1) + "%" : "-"; }
+  function fmt2(x) { return isNum(x) ? Number(x).toFixed(2) : "-"; }
+  function signCls(x) { return isNum(x) ? (Number(x) > 0 ? "p-up" : (Number(x) < 0 ? "p-down" : "")) : ""; }
+  function hasEcharts() { return typeof echarts !== "undefined"; }
+  function modeLabel(m) { return m === "strict_point_in_time" ? "严格历史模拟" : "当前模型回看"; }
+  function badge(t, cls) { return '<span class="pc-badge ' + cls + '">' + esc(t) + '</span>'; }
+  function modeBadge(m) { return m === "strict_point_in_time" ? badge("严格历史模拟", "b-blue") : badge("当前模型回看", "b-warn"); }
+  function dqBadge(dq) { if (!dq) return badge("数据未知", "b-mut"); return dq.ok === true ? badge("数据正常", "b-ok") : badge("数据异常", "b-err"); }
+  function _localToday() { const d = new Date(), p = n => String(n).padStart(2, "0"); return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()); }
+  function fmtTime(ts) { if (!ts) return "-"; const d = new Date(ts * 1000), p = n => String(n).padStart(2, "0"); return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()); }
+
   async function _plogin() {
     const t = window.prompt("该站点已启用访问认证，请输入访问令牌(API Token)：");
     if (!t) throw new Error("未提供访问令牌");
-    const r = await fetch("/api/auth/login", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      credentials: "same-origin", body: JSON.stringify({ token: t }),
-    });
+    const r = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin", body: JSON.stringify({ token: t }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok || !j.ok) throw new Error(j.error || "登录失败");
   }
@@ -21,406 +37,346 @@
     return r;
   }
 
-  function $(id) { return document.getElementById(id); }
-  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
-  function pct(x) { return (x == null) ? "-" : (x * 100).toFixed(1) + "%"; }
-  function num(x) { return (x == null) ? "-" : Number(x).toLocaleString("zh-CN"); }
-  function mclose(m) { return (m && m.targets && m.targets.close) ? m.targets.close.p50 : null; }
-  function hasEcharts() { return typeof echarts !== "undefined"; }
+  // ===================== 初始化 =====================
+  document.addEventListener("DOMContentLoaded", pcInit);
+  async function pcInit() {
+    const d = $("pcDate"); if (d && !d.value) d.value = _localToday();
+    try {
+      const r = await pfetch(API + "/horizons").then(x => x.json());
+      HZCFG = r.horizons || []; DEF = (r.default_visible && r.default_visible.length) ? r.default_visible : DEF;
+      renderHorizons();
+    } catch (e) {
+      $("pcHorizons").innerHTML = '<span class="muted tiny">周期配置加载失败：' + esc(e.message) + '</span>';
+    }
+    try { const h = await pfetch(API + "/health").then(x => x.json()); if (h && h.max_stocks) $("pcLimitHint").textContent = "单次最多 " + h.max_stocks + " 只"; } catch (e) {}
+    pcModeNote();
+    renderChips();
+    pcLoadTab();
+  }
+  function renderHorizons() {
+    $("pcHorizons").innerHTML = HZCFG.map(function (h) {
+      return '<label><input type="checkbox" value="' + esc(h.horizon_id) + '" ' + (DEF.indexOf(h.horizon_id) >= 0 ? "checked" : "") + '> ' + esc(h.display_name || h.horizon_id) + '</label>';
+    }).join("") || '<span class="muted tiny">无可用周期</span>';
+  }
 
-  window.predAddCodes = function () {
-    const raw = ($("predCode").value || "").trim();
-    if (!raw) return;
-    raw.split(/[,，\s]+/).forEach(c => { c = c.trim(); if (c && selected.indexOf(c) < 0) selected.push(c); });
-    $("predCode").value = "";
-    renderSelected();
+  // ===================== 标的 =====================
+  window.pcAddCodes = function () {
+    const raw = ($("pcCodesInput").value || "").trim(); if (!raw) return;
+    raw.split(/[,，\s]+/).forEach(function (c) { c = c.trim(); if (/^\d{6}$/.test(c) && SEL.indexOf(c) < 0) SEL.push(c); });
+    $("pcCodesInput").value = ""; renderChips();
+  };
+  window.pcRemove = function (c) { SEL = SEL.filter(x => x !== c); renderChips(); };
+  function renderChips() {
+    const box = $("pcSelected");
+    if (!SEL.length) { box.innerHTML = '<span class="muted tiny">未选择标的</span>'; return; }
+    box.innerHTML = SEL.map(c => '<span class="pc-chip">' + esc(c) + ' <a onclick="pcRemove(\'' + esc(c) + '\')">✕</a></span>').join("");
+  }
+  function addMany(codes) { let n = 0; codes.forEach(function (c) { if (/^\d{6}$/.test(c) && SEL.indexOf(c) < 0) { SEL.push(c); n++; } }); renderChips(); return n; }
+  window.pcLoadPool = async function () {
+    try { const r = await pfetch("/api/universe").then(x => x.json()); const n = addMany((r.rows || []).map(x => String(x.code))); $("pcDateNote").textContent = "已载入核心自选池 " + n + " 只"; }
+    catch (e) { $("pcDateNote").textContent = "载入自选池失败：" + e.message; }
+  };
+  window.pcLoadGainers = async function () {
+    try { const r = await pfetch("/api/market/overview").then(x => x.json()); const n = addMany((r.top_gainers || []).map(x => String(x.code))); $("pcDateNote").textContent = "已载入今日涨幅榜 " + n + " 只"; }
+    catch (e) { $("pcDateNote").textContent = "载入涨幅榜失败：" + e.message; }
   };
 
-  function renderSelected() {
-    const box = $("predSelected");
-    if (!selected.length) { box.innerHTML = '<span class="muted tiny">未选择股票</span>'; return; }
-    box.innerHTML = selected.map(c =>
-      `<span class="chip" style="margin:3px">${esc(c)} <a href="#" onclick="window.predRemove('${esc(c)}');return false;" style="color:#ef4444">✕</a></span>`
-    ).join("");
-  }
-
-  window.predRemove = function (c) { selected = selected.filter(x => x !== c); renderSelected(); };
-
-  async function pollTask(tid, statusEl) {
-    const t0 = Date.now();
-    while (Date.now() - t0 < 240000) {
-      const r = await pfetch(`${API}/task/${tid}`).then(x => x.json());
-      if (r.status === "done") return r.result;
-      if (r.status === "error") throw new Error(r.error || "任务失败");
-      if (r.status === "interrupted" || r.status === "cancelled" || r.status === "rejected")
-        throw new Error("任务已终止(" + r.status + ")，请重新提交");
-      if (statusEl) statusEl.textContent = "运行中…(" + r.status + ")";
-      await new Promise(res => setTimeout(res, 1200));
-    }
-    throw new Error("任务超时");
-  }
-
-  // ---------------- 图表：预测区间 ----------------
-  function renderPredChart(rows) {
-    const el = $("predChart"); if (!el) return;
-    if (!hasEcharts()) { el.innerHTML = '<div class="muted tiny">图表库未加载</div>'; return; }
-    const ok = rows.filter(p => !p.error);
-    if (!ok.length) { if (window._predChart) window._predChart.clear(); return; }
-    const cats = ok.map(p => p.code);
-    const cur = ok.map(p => p.current_close);
-    const lo = ok.map(p => (p.targets.low || {}).p50);
-    const cl = ok.map(p => (p.targets.close || {}).p50);
-    const hi = ok.map(p => (p.targets.high || {}).p50);
-    if (!window._predChart) window._predChart = echarts.init(el, "dark");
-    window._predChart.setOption({
-      backgroundColor: "transparent",
-      tooltip: { trigger: "axis" },
-      legend: { data: ["今收", "预测最低P50", "预测收盘P50", "预测最高P50"], textStyle: { color: "#8b97a8" } },
-      grid: { left: 52, right: 20, top: 44, bottom: 30 },
-      xAxis: { type: "category", data: cats, axisLabel: { color: "#8b97a8" } },
-      yAxis: { type: "value", scale: true, axisLabel: { color: "#8b97a8" }, splitLine: { lineStyle: { color: "#1c2333" } } },
-      series: [
-        { name: "今收", type: "bar", data: cur, itemStyle: { color: "#8b97a8" } },
-        { name: "预测最低P50", type: "bar", data: lo, itemStyle: { color: "#22c55e" } },
-        { name: "预测收盘P50", type: "bar", data: cl, itemStyle: { color: "#eab308" } },
-        { name: "预测最高P50", type: "bar", data: hi, itemStyle: { color: "#ef4444" } }
-      ]
-    }, true);
-    window._predChart.resize();
-  }
-
-  // ---------------- 预测 ----------------
-  window.predRun = async function () {
-    if (!selected.length) { alert("请先添加股票代码"); return; }
-    $("predStatus").textContent = "提交任务…";
-    $("predResults").innerHTML = '<div class="loading"><span class="spinner"></span>预测计算中…</div>';
+  // ===================== 日期 / 模式 =====================
+  window.pcSetDate = async function (which) {
+    const code = SEL[0] || "600000";
     try {
-      const r = await pfetch(`${API}/run`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ codes: selected }),
-      }).then(x => x.json());
+      const r = await pfetch(API + "/available-dates?code=" + encodeURIComponent(code)).then(x => x.json());
+      if (r.ok && r.dates && r.dates.length) {
+        const ds = r.dates;
+        let v = ds[ds.length - 1];
+        if (which === "yesterday") v = ds.length >= 2 ? ds[ds.length - 2] : ds[ds.length - 1];
+        $("pcDate").value = v; $("pcDate").min = r.min_date || ""; $("pcDate").max = r.max_date || "";
+        const cal = r.calendar || {};
+        $("pcDateNote").textContent = "可用范围 " + r.min_date + "~" + r.max_date + "（最近交易日 " + r.latest + "）；交易日历 " + (cal.source || "未知") + (cal.authoritative ? "" : "（非权威，严格模式将拒绝）");
+      }
+    } catch (e) { $("pcDateNote").textContent = "读取可用日期失败：" + e.message; }
+  };
+  window.pcModeNote = function () {
+    const m = $("pcMode").value;
+    $("pcModeNote").textContent = m === "strict_point_in_time"
+      ? "严格历史模拟：仅使用基准日之前已成熟样本、按交易日历对齐，避免未来函数；若数据/日历/样本不满足 PIT 门禁，结果会标注「严格验证失败」而非通过。"
+      : "当前模型回看：使用截至最新的历史收益经验分布，可能包含基准日之后数据，非严格历史回测；概率为历史样本频率，非当前状态条件概率。";
+  };
+
+  // ===================== 运行 =====================
+  window.pcRun = async function () {
+    const codes = SEL.slice();
+    if (!codes.length) { alert("请先添加至少一个股票代码"); return; }
+    const hs = [].slice.call(document.querySelectorAll("#pcHorizons input:checked")).map(x => x.value);
+    if (!hs.length) { alert("请至少选择一个预测周期"); return; }
+    const date = $("pcDate").value || _localToday(), mode = $("pcMode").value;
+    window._pcT0 = Date.now();
+    $("pcRunBtn").disabled = true;
+    $("pcStatus").textContent = "提交任务…";
+    $("pcProgressBar").style.width = "0%"; $("pcProgressText").textContent = "提交任务…";
+    $("pcSummary").innerHTML = "";
+    $("pcResults").innerHTML = '<div class="muted tiny">计算中…</div>';
+    $("pcCharts").style.display = "none";
+    try {
+      const r = await pfetch(API + "/multi-horizon/task", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbols: codes, base_date: date, horizons: hs, prediction_mode: mode }) }).then(x => x.json());
       if (!r.ok) throw new Error(r.error || "提交失败");
-      const result = await pollTask(r.task_id, $("predStatus"));
-      $("predStatus").textContent = "完成";
+      const result = await pcPoll(r.task_id);
+      $("pcProgressBar").style.width = "100%";
+      renderSummary(result);
       renderResults(result);
     } catch (e) {
-      $("predStatus").textContent = "失败：" + e.message;
-      $("predResults").innerHTML = '<div class="err">' + esc(e.message) + "</div>";
-    }
+      $("pcStatus").textContent = "失败：" + e.message;
+      $("pcResults").innerHTML = '<div class="p-down">预测失败：' + esc(e.message) + '</div>';
+    } finally { $("pcRunBtn").disabled = false; }
   };
-
-  function intervalLabel(it) {
-    if (it === "conformal_calibrated") return "共形校准";
-    if (it === "nominal_uncalibrated") return "名义(未校准)";
-    return "名义";
-  }
-  function renderResults(result) {
-    const rows = (result && result.results) || [];
-    if (!rows.length) { $("predResults").innerHTML = '<div class="muted">无结果</div>'; return; }
-    let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th>数据截止</th><th>今收</th>' +
-      '<th>名义收盘(P10/P50/P90)</th><th>校准后收盘(P10/P50/P90)</th><th>最高(P50)</th><th>最低(P50)</th><th>区间类型</th><th>涨/跌/横</th><th>主模型</th><th>状态</th></tr></thead><tbody>';
-    rows.forEach(p => {
-      const t = p.targets || {};
-      const c = t.close || {}, hi = t.high || {}, lo = t.low || {}, pr = p.probabilities || {};
-      const st = p.error ? `<span class="down">${esc(p.error)}</span>` : `<span class="up">OK</span>`;
-      const pm = p.error ? '-' : esc(p.primary_model || 'statistical_baseline');
-      const ct = (p.calibrated_targets || {}).close || {};
-      const it = p.interval_type || 'nominal_p10_p90';
-      let calTxt;
-      if (it === 'conformal_calibrated' && ct.p10 != null) {
-        calTxt = `${num(ct.p10)} / <b>${num(ct.p50)}</b> / ${num(ct.p90)}`;
-      } else if (p.calibration_rejected_reason) {
-        calTxt = `<span class="down tiny">校准被拒：${esc(p.calibration_rejected_reason)}</span>`;
-      } else {
-        calTxt = '<span class="muted tiny">未校准</span>';
-      }
-      h += `<tr><td>${esc(p.code)}</td><td>${esc(p.name)}</td><td>${esc(p.asof)}</td><td>${num(p.current_close)}</td>` +
-        `<td>${num(c.p10)} / <b>${num(c.p50)}</b> / ${num(c.p90)}</td>` +
-        `<td>${calTxt}</td>` +
-        `<td>${num(hi.p50)}</td><td>${num(lo.p50)}</td>` +
-        `<td>${esc(intervalLabel(it))}</td>` +
-        `<td>${pct(pr.up)} / ${pct(pr.down)} / ${pct(pr.flat)}</td><td>${pm}</td><td>${st}</td></tr>`;
-    });
-    h += "</tbody></table></div>";
-
-    h += '<h4 style="margin-top:12px">模型竞技场（收盘 P50 / ARIMA 次日收盘 / 波动 / HMM 状态）</h4>';
-    h += '<div class="table-wrap"><table><thead><tr><th>代码</th><th>统计基准</th><th>LightGBM</th><th>XGBoost</th><th>融合</th><th>ARIMA</th><th>GARCH波动%</th><th>HMM</th></tr></thead><tbody>';
-    rows.forEach(p => {
-      if (p.error) { return; }
-      const mo = p.models || {};
-      const ens = p.ensemble_targets && p.ensemble_targets.close ? p.ensemble_targets.close.p50 : mclose(mo.ensemble);
-      const arima = (mo.arima && mo.arima.available) ? mo.arima.next_close : null;
-      const garch = (mo.garch && mo.garch.available) ? mo.garch.cond_vol_pct : null;
-      const hmm = (mo.hmm && mo.hmm.available) ? ('S' + mo.hmm.latest_state + '(隐状态)') : null;
-      h += `<tr><td>${esc(p.code)}</td><td>${num(mclose(mo.statistical_mc))}</td>` +
-        `<td>${num(mclose(mo.lightgbm))}</td><td>${num(mclose(mo.xgboost))}</td>` +
-        `<td><b>${num(ens)}</b></td><td>${num(arima)}</td><td>${garch == null ? '-' : num(garch)}</td><td>${esc(hmm || '-')}</td></tr>`;
-    });
-    h += "</tbody></table></div>";
-    h += '<div class="muted tiny" style="margin-top:8px">当前主结果 = 统计基准（Monte Carlo 经验分布）；ML/融合未证明更优，仅作并列候选。区间类型逐票见上表：<b>共形校准</b> 表示已用历史残差校准（详见接口 calibration_applied）；<b>名义(未校准)</b> 表示无可用校准或校准被拒（原因见上表）。所有区间均已做 LOW≤CLOSE≤HIGH 与涨跌停修正。融合是否更优见下方「对比回测」。</div>';
-    $("predResults").innerHTML = h;
-    renderPredChart(rows);
-  }
-
-  // ---------------- 图表：回测对比（各模型各目标 MAE） ----------------
-  function renderCmpChart(metrics) {
-    const el = $("cmpChart"); if (!el) return;
-    if (!hasEcharts()) { el.innerHTML = '<div class="muted tiny">图表库未加载</div>'; return; }
-    const models = ["statistical_mc", "atr_baseline", "naive", "lightgbm", "xgboost", "ensemble"];
-    const present = models.filter(m => metrics[m] && metrics[m].close);
-    if (!present.length) { if (window._cmpChart) window._cmpChart.clear(); return; }
-    const getMae = (m, t) => { try { return metrics[m][t].mae; } catch (e) { return null; } };
-    if (!window._cmpChart) window._cmpChart = echarts.init(el, "dark");
-    window._cmpChart.setOption({
-      backgroundColor: "transparent",
-      tooltip: { trigger: "axis" },
-      legend: { data: ["close MAE", "high MAE", "low MAE"], textStyle: { color: "#8b97a8" } },
-      grid: { left: 56, right: 20, top: 44, bottom: 54 },
-      xAxis: { type: "category", data: present, axisLabel: { color: "#8b97a8", rotate: 20 } },
-      yAxis: { type: "value", name: "MAE", scale: true, axisLabel: { color: "#8b97a8" }, splitLine: { lineStyle: { color: "#1c2333" } } },
-      series: [
-        { name: "close MAE", type: "bar", data: present.map(m => getMae(m, "close")), itemStyle: { color: "#eab308" } },
-        { name: "high MAE", type: "bar", data: present.map(m => getMae(m, "high")), itemStyle: { color: "#ef4444" } },
-        { name: "low MAE", type: "bar", data: present.map(m => getMae(m, "low")), itemStyle: { color: "#22c55e" } }
-      ]
-    }, true);
-    window._cmpChart.resize();
-  }
-
-  // ---------------- 对比回测 ----------------
-  window.predCompare = async function () {
-    const code = ($("cmpCode").value || "").trim();
-    if (!code) { alert("请输入要对比回测的代码"); return; }
-    const days = parseInt($("cmpDays").value || "30", 10);
-    $("cmpStatus").textContent = "提交任务…(训练ML较慢，请耐心)";
-    $("cmpResults").innerHTML = '<div class="loading"><span class="spinner"></span>样本外多模型回测中…</div>';
-    if (window._cmpChart) window._cmpChart.clear();
-    try {
-      const r = await pfetch(`${API}/backtest/run`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ codes: [code], mode: "compare", days: days }),
-      }).then(x => x.json());
-      if (!r.ok) throw new Error(r.error || "提交失败");
-      const result = await pollTask(r.task_id, $("cmpStatus"));
-      const _q = (result && result.result_quality) ||
-        (result && result.metrics && result.metrics._window && result.metrics._window.result_quality) || "complete";
-      $("cmpStatus").textContent = _q === "complete" ? "完成" : ("完成（结果 " + _q + "）");
-      renderCompare(result.metrics || {}, _q);
-    } catch (e) {
-      $("cmpStatus").textContent = "失败：" + e.message;
-      $("cmpResults").innerHTML = '<div class="err">' + esc(e.message) + "</div>";
-    }
-  };
-
-  function renderCompare(metrics, resultQuality) {
-    if (metrics.error) { $("cmpResults").innerHTML = '<div class="err">' + esc(metrics.error) + "</div>"; return; }
-    const v = metrics._verdict || {};
-    const w = metrics._window || {};
-    const quality = resultQuality || w.result_quality || "complete";
-    let banner = "";
-    if (quality !== "complete" || w.rule_status_incomplete) {
-      const unkDays = num(w.rule_status_uncertain_days);
-      const planned = num(w.planned_days);
-      const flds = (w.rule_status_unknown_fields && w.rule_status_unknown_fields.length)
-        ? w.rule_status_unknown_fields.join("、") : "ST/IPO/退市整理";
-      const note = esc(w.rule_status_note || "");
-      const color = quality === "incomplete" ? "#ef4444" : "#fbbf24";
-      banner = '<div style="border:1px solid ' + color + ';background:#2a2412;color:' + color +
-        ';padding:8px 12px;border-radius:8px;margin-bottom:8px">' +
-        '<b>⚠ 结果质量：' + esc(quality) + '（规则近似回测）</b> — 未知状态 ' + unkDays + '/' + planned +
-        ' 日；未知字段：' + esc(flds) + '。' +
-        '<div class="tiny" style="margin-top:4px;color:#d1d5db">' + note +
-        '。该结果仅按板块规则近似，不可作为完整交易制度验证。</div></div>';
-    }
-    let h = banner + '<div class="table-wrap"><table><thead><tr><th>目标</th><th>参照独立基准</th><th>共同有效日</th><th>融合 vs 参照</th><th>各模型 MAE(共同日)</th><th>描述性最佳</th></tr></thead><tbody>';
-    ["high", "low", "close"].forEach(t => {
-      const vv = v[t]; if (!vv) return;
-      const ref = vv.reference_independent || w.reference_model || "-";
-      const fb = vv.fusion_better === true ? '<span class="up">融合更优</span>'
-        : (vv.fusion_better === false ? '<span class="down">未更优(保留独立)</span>' : '<span class="muted">未定</span>');
-      const scores = Object.keys(vv.scores || {}).map(k => esc(k) + ':' + num(vv.scores[k])).join(' / ');
-      h += `<tr><td>${t}</td><td>${esc(ref)}</td><td>${num(vv.n_common)}</td><td>${fb}</td>` +
-        `<td class="muted tiny">${scores}</td><td>${esc(vv.best_model)}</td></tr>`;
-    });
-    h += "</tbody></table></div>";
-    ["high", "low", "close"].forEach(t => { if (v[t] && v[t].conclusion) h += `<div class="muted tiny" style="margin-top:4px">${t}: ${esc(v[t].conclusion)}</div>`; });
-    const cd = w.common_dates || {};
-    h += `<div class="muted tiny" style="margin-top:6px">计划 ${num(w.planned_days)} 日；共同有效日 high/low/close = ${num(cd.high)}/${num(cd.low)}/${num(cd.close)}；参照基准 ${esc(w.reference_model || '-')}；mc_sims ${num(w.mc_sims)}。</div>`;
-    h += '<div class="muted tiny" style="margin-top:2px">方法：融合的优劣以“预指定独立基准”为对照（避免在测试集上挑最佳→选择偏差）；“描述性最佳”仅作排名参考，不作统计证据。</div>';
-    $("cmpResults").innerHTML = h;
-    renderCmpChart(metrics);
-  }
-
-  // ---------------- actuals ----------------
-  window.predLoadActuals = async function () {
-    $("actStatus").textContent = "加载中…";
-    try {
-      const r = await pfetch(`${API}/actuals?limit=20`).then(x => x.json());
-      const arr = r.actuals || [];
-      if (!arr.length) { $("actualsResults").innerHTML = '<div class="muted tiny">暂无可回填的预测（次日行情未出现或尚无预测记录）。</div>'; $("actStatus").textContent = ""; return; }
-      let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>预测asof</th><th>实际日</th><th>实际收盘</th><th>预测P50</th><th>收盘误差</th><th>落入名义P10–P90</th></tr></thead><tbody>';
-      arr.forEach(a => {
-        const act = a.actual || {};
-        h += `<tr><td>${esc(a.code)}</td><td>${esc(a.asof)}</td><td>${esc(a.actual_date)}</td>` +
-          `<td>${num(act.close)}</td><td>${num(a.pred_close_p50)}</td><td>${num(a.close_abs_err)}</td>` +
-          `<td>${a.close_in_80 ? '<span class="up">是</span>' : '<span class="down">否</span>'}</td></tr>`;
-      });
-      h += "</tbody></table></div>";
-      h += '<div class="muted tiny" style="margin-top:6px">区间为<b>名义 P10–P90</b>（尚未经共形校准为实证 80% 覆盖）；命中率为历史经验统计，非无条件保证。</div>';
-      $("actualsResults").innerHTML = h;
-      $("actStatus").textContent = "共 " + arr.length + " 条";
-    } catch (e) {
-      $("actStatus").textContent = "失败：" + e.message;
-    }
-  };
-
-  // 自适应
-  window.addEventListener("resize", function () {
-    try { if (window._predChart) window._predChart.resize(); } catch (e) {}
-    try { if (window._cmpChart) window._cmpChart.resize(); } catch (e) {}
-  });
-
-  // ---------------- 多周期（Multi-Horizon PIT）----------------
-  let MH_CFG = null;
-  function _localToday() { const d = new Date(), p = n => String(n).padStart(2, "0"); return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()); }
-  async function mhInit() {
-    const d = $("mhDate"); if (d && !d.value) d.value = _localToday();
-    const box = $("mhHorizons");
-    if (box && !box.dataset.init) {
-      try {
-        const r = await pfetch(`${API}/horizons`).then(x => x.json());
-        MH_CFG = r;
-        const hs = r.horizons || [], dv = r.default_visible || [];
-        box.innerHTML = hs.map(h => `<label class="tiny" style="margin-right:12px"><input type="checkbox" value="${esc(h.horizon_id)}" ${dv.includes(h.horizon_id) ? "checked" : ""}> ${esc(h.display_name || h.horizon_id)}</label>`).join("");
-      } catch (e) {
-        const ALL = ["T+1","T+2","T+3","T+5","T+10","T+20"], DEF = ["T+1","T+3","T+5"];
-        box.innerHTML = ALL.map(h => `<label class="tiny" style="margin-right:12px"><input type="checkbox" value="${h}" ${DEF.includes(h) ? "checked" : ""}> ${h}</label>`).join("");
-      }
-      box.dataset.init = "1";
-    }
-    const c = $("mhCodes"); if (c && !c.dataset.lb) { c.addEventListener("change", mhLoadAvailable); c.dataset.lb = "1"; }
-  }
-  async function mhLoadAvailable() {
-    const code = ($("mhCodes").value || "").split(/[,，\s]+/).filter(Boolean)[0];
-    if (!code) return;
-    try {
-      const r = await pfetch(`${API}/available-dates?code=${encodeURIComponent(code)}`).then(x => x.json());
-      if (r.ok && r.dates && r.dates.length) {
-        const di = $("mhDate"); di.min = r.min_date; di.max = r.max_date;
-        if (!di.value || di.value < r.min_date || di.value > r.max_date) di.value = r.latest || _localToday();
-        const cal = r.calendar || {};
-        $("mhNote").innerHTML = `数据可用范围 ${esc(r.min_date)} ~ ${esc(r.max_date)}（最近交易日 ${esc(r.latest)}）；交易日历 ${esc(cal.source || "未知")}${cal.authoritative ? "" : "（非权威，严格模式将拒绝）"}。`;
-      }
-    } catch (e) { /* ignore */ }
-  }
-  function fmtRet(x) { return x == null ? "-" : (x * 100).toFixed(2) + "%"; }
-  async function mhPollTask(tid, statusEl) {
+  async function pcPoll(tid) {
     const t0 = Date.now();
     while (Date.now() - t0 < 300000) {
-      const r = await pfetch(`${API}/multi-horizon/task/${tid}`).then(x => x.json());
+      const r = await pfetch(API + "/multi-horizon/task/" + tid).then(x => x.json());
       if (!r.ok) throw new Error(r.error || "任务查询失败");
       const st = r.status, pr = r.progress || {};
-      if (st === "done") { if (statusEl) statusEl.textContent = "完成"; setMhProgress(100, pr); return r.result; }
+      if (st === "done") { $("pcStatus").textContent = "完成"; setProgress(100, pr); return r.result; }
       if (st === "error") throw new Error(r.error || "任务失败");
-      if (st === "interrupted" || st === "cancelled" || st === "rejected") throw new Error("任务已终止(" + st + ")");
-      const pct = (pr.percent != null ? pr.percent : null);
-      setMhProgress(pct, pr);
-      if (statusEl) {
-        let t = "运行中…";
-        if (pct != null) t = "运行中 " + pct + "%";
-        if (pr.completed != null && pr.total) t += "（" + pr.completed + "/" + pr.total + (pr.current_stock ? "，当前 " + pr.current_stock : "") + "）";
-        statusEl.textContent = t;
-      }
+      if (["interrupted", "cancelled", "rejected"].indexOf(st) >= 0) throw new Error("任务已终止(" + st + ")");
+      setProgress(pr.percent, pr);
+      $("pcStatus").textContent = "运行中 " + (pr.percent != null ? pr.percent + "%" : "…");
       await new Promise(res => setTimeout(res, 1200));
     }
     throw new Error("任务超时");
   }
-  function setMhProgress(pct, pr) {
-    const bar = $("mhProgressBar"), ptxt = $("mhProgressText");
-    if (bar && pct != null) bar.style.width = pct + "%";
-    if (ptxt) {
-      let t = (pct != null ? "进度 " + pct + "%" : "就绪");
-      if (pr && pr.completed != null && pr.total) t += "（" + pr.completed + "/" + pr.total + "）";
-      if (pr && pr.elapsed != null) t += " · 已耗时 " + pr.elapsed + "s";
-      if (pr && pr.current_stock) t += " · 当前 " + pr.current_stock + (pr.current_horizon ? " " + pr.current_horizon : "");
-      ptxt.textContent = t;
-    }
+  function setProgress(p, pr) {
+    if (p != null) $("pcProgressBar").style.width = p + "%";
+    let t = (p != null ? "进度 " + p + "%" : "就绪");
+    if (pr && pr.completed != null && pr.total) t += "（" + pr.completed + "/" + pr.total + "）";
+    if (pr && pr.elapsed != null) t += " · 已耗时 " + pr.elapsed + "s";
+    if (pr && pr.current_stock) t += " · 当前 " + pr.current_stock + (pr.current_horizon ? " " + pr.current_horizon : "");
+    $("pcProgressText").textContent = t;
   }
-  window.mhRun = async function () {
-    await mhInit();
-    const date = $("mhDate").value || _localToday(), mode = $("mhMode").value;
-    const codes = ($("mhCodes").value || "").trim().split(/[,，\s]+/).filter(Boolean);
-    const hs = [...document.querySelectorAll("#mhHorizons input:checked")].map(x => x.value);
-    if (!codes.length) { alert("请输入股票代码"); return; }
-    if (!hs.length) { alert("请选择至少一个周期"); return; }
-    window._mhT0 = Date.now();
-    const bar = $("mhProgressBar"), ptxt = $("mhProgressText"), sum = $("mhSummary");
-    if (bar) bar.style.width = "0%";
-    if (ptxt) ptxt.textContent = "提交任务…";
-    if (sum) sum.innerHTML = '<span class="muted tiny">运行中…</span>';
-    $("mhStatus").textContent = "提交任务…";
-    $("mhResults").innerHTML = '<div class="loading"><span class="spinner"></span>排队/计算中…</div>';
-    try {
-      const r = await pfetch(`${API}/multi-horizon/task`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbols: codes, base_date: date, horizons: hs, prediction_mode: mode }) }).then(x => x.json());
-      if (!r.ok) throw new Error(r.error || "提交失败");
-      const result = await mhPollTask(r.task_id, $("mhStatus"));
-      if (bar) bar.style.width = "100%";
-      mhRender(result);
-    } catch (e) {
-      $("mhStatus").textContent = "失败：" + e.message;
-      if (ptxt) ptxt.textContent = "失败：" + e.message;
-      $("mhResults").innerHTML = '<div class="err">' + esc(e.message) + "</div>";
-    }
-  };
-  window.mhSettle = async function () {
-    $("mhStatus").textContent = "结算中…";
-    try { const r = await pfetch(`${API}/settle`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(x => x.json()); $("mhStatus").textContent = "结算完成：settled=" + (r.settled || 0); }
-    catch (e) { $("mhStatus").textContent = "结算失败：" + e.message; }
-  };
-  function mhRender(r) {
-    const rows = r.results || [];
-    if (!rows.length) { $("mhResults").innerHTML = '<div class="muted">无结果</div>'; const s0 = $("mhSummary"); if (s0) s0.innerHTML = '<span class="muted tiny">无结果</span>'; return; }
-    const _okStocks = rows.filter(e => !e.error).length, _failStocks = rows.length - _okStocks;
-    let _cells = 0, _okCells = 0;
-    rows.forEach(e => Object.values(e.horizons || {}).forEach(x => { _cells += 1; if (x && x.model_status === "ok") _okCells += 1; }));
-    const _elapsed = window._mhT0 ? ((Date.now() - window._mhT0) / 1000).toFixed(1) : "-";
-    const _modeLabel = r.mode === "strict_point_in_time" ? "严格历史模拟" : "当前模型回看";
-    const _chip = (label, val, color) => `<span style="display:inline-block;padding:6px 10px;margin:0 8px 8px 0;border-radius:8px;background:var(--bg,#0f1622);border:1px solid var(--line,#243040)"><span class="muted tiny">${label}</span> <b style="color:${color || 'inherit'}">${val}</b></span>`;
-    const _sumEl = $("mhSummary");
-    if (_sumEl) _sumEl.innerHTML = '<div style="margin:2px 0 6px">' + [
-      _chip("股票(成功/总)", _okStocks + "/" + rows.length, _failStocks ? "#f59e0b" : "#22c55e"),
-      _chip("周期数", (r.horizons || []).length),
-      _chip("结果单元(ok/总)", _okCells + "/" + _cells, _okCells < _cells ? "#f59e0b" : "#22c55e"),
-      _chip("模式", _modeLabel),
-      _chip("严格PIT", r.is_strict_backtest ? "通过" : "否", r.is_strict_backtest ? "#22c55e" : "#94a3b8"),
-      _chip("耗时", _elapsed + "s"),
-      _chip("来源", r.reused ? "复用已有快照" : "新计算"),
-    ].join("") + "</div>";
-    const strict = r.is_strict_backtest === true;
-    $("mhNote").innerHTML = (r.mode === "strict_point_in_time")
-      ? `<span style="color:${strict ? "#22c55e" : "#fbbf24"}">严格历史模拟${strict ? "（通过 PIT 校验）" : "（受限/未通过严格门禁，见各周期原因）"}；仅用基准日之前已成熟样本，非未来函数。</span>`
-      : `<span style="color:#fbbf24">当前模型回看（非严格历史回测）：所用分布/模型可能含基准日之后数据，不代表当时真实可获得的预测。</span>`;
-    let h = '<div class="muted tiny" style="margin:4px 0">口径：历史基线收益P50 / 历史样本上涨频率(无条件，非当前状态条件概率) / 统计稳定度(启发式，非校准概率)；模型 historical_return_baseline。</div>';
-    h += '<div class="table-wrap"><table><thead><tr><th>代码</th><th>周期</th><th>基准日</th><th>目标日</th><th>历史基线收益P50</th><th>历史样本上涨频率</th><th>收益区间</th><th>统计稳定度</th><th>样本数</th><th>校准</th><th>严格</th></tr></thead><tbody>';
-    rows.forEach(p => {
-      if (p.error && !p.horizons) { h += `<tr><td>${esc(p.code)}</td><td colspan="10" class="down">${esc(p.error)}</td></tr>`; return; }
-      Object.keys(p.horizons || {}).forEach(hid => {
-        const x = p.horizons[hid] || {};
-        const cal = x.calibration_applied ? '<span class="up">校准</span>' : '<span class="muted">名义</span>';
-        const iv = (x.ret_lower == null ? "-" : `${fmtRet(x.ret_lower)} ~ ${fmtRet(x.ret_upper)}`);
-        let sc = x.is_strict_backtest ? '<span class="up">是</span>' : '<span class="muted">否</span>';
-        if (x.strict_eligibility_reasons && x.strict_eligibility_reasons.length) sc += ` <span class="tiny muted">(${esc(x.strict_eligibility_reasons.join(","))})</span>`;
-        h += `<tr><td>${esc(p.code)}</td><td>${esc(hid)}</td><td>${esc(x.base_date || "")}</td>` +
-          `<td>${esc(x.target_date || "-")}</td><td>${fmtRet(x.expected_return)}</td>` +
-          `<td>${x.prob_up == null ? "-" : (x.prob_up * 100).toFixed(1) + "%"}</td>` +
-          `<td>${iv}</td><td>${x.confidence_score == null ? "-" : x.confidence_score}</td>` +
-          `<td>${x.sample_count == null ? "-" : x.sample_count}</td><td>${cal}</td><td>${sc}</td></tr>`;
-      });
-    });
-    h += "</tbody></table></div>";
-    $("mhResults").innerHTML = h;
-  }
-  document.addEventListener("DOMContentLoaded", mhInit);
 
-  renderSelected();
+  // ===================== 结果渲染 =====================
+  function renderSummary(r) {
+    const rows = r.results || [];
+    const okStocks = rows.filter(e => !e.error).length, fail = rows.length - okStocks;
+    let cells = 0, okCells = 0;
+    rows.forEach(e => Object.keys(e.horizons || {}).forEach(k => { const x = e.horizons[k]; cells++; if (x && x.model_status === "ok") okCells++; }));
+    const elapsed = window._pcT0 ? ((Date.now() - window._pcT0) / 1000).toFixed(1) : "-";
+    const chip = (k, v, c) => '<span class="pc-chip"><span class="muted tiny">' + k + '</span> <b class="' + (c || "") + '">' + v + '</b></span>';
+    $("pcSummary").innerHTML = '<div style="display:flex;flex-wrap:wrap;gap:8px">' +
+      chip("股票(成功/总)", okStocks + "/" + rows.length, fail ? "p-down" : "p-up") +
+      chip("周期数", (r.horizons || []).length) +
+      chip("结果单元(ok/总)", okCells + "/" + cells, okCells < cells ? "p-down" : "p-up") +
+      chip("模式", modeLabel(r.mode)) +
+      chip("严格PIT", r.is_strict_backtest ? "通过" : "否", r.is_strict_backtest ? "p-up" : "muted") +
+      chip("耗时", elapsed + "s") +
+      chip("来源", r.reused ? "复用已有快照" : "新计算") +
+      '</div>';
+  }
+
+  function rowStatusBadge(x, mode) {
+    if (!x) return badge("无数据", "b-mut");
+    if (x.model_status === "insufficient_training_data") return badge("数据不足", "b-warn");
+    if (x.model_status === "error") return badge("模型降级", "b-err");
+    if (x.model_status === "ok") {
+      if (mode === "strict_point_in_time") return x.is_strict_backtest ? badge("严格PIT通过", "b-ok") : badge("严格验证失败", "b-err");
+      return badge("非严格回看", "b-warn");
+    }
+    return badge(x.model_status || "?", "b-mut");
+  }
+
+  function renderRow(hid, x) {
+    x = x || {};
+    const ok = x.model_status === "ok" && x.expected_return != null;
+    const extraCls = (DEF.indexOf(hid) < 0) ? " pc-extra" : "";
+    let c = '<td>' + esc(hid) + '</td><td>' + esc(x.target_date || "-") + '</td>';
+    if (ok) {
+      c += '<td class="num ' + signCls(x.expected_return) + '">' + pct(x.expected_return) + '</td>' +
+        '<td class="num">' + pct(x.prob_up) + '</td>' +
+        '<td class="num">' + pct(x.ret_lower) + ' ~ ' + pct(x.ret_upper) + '</td>' +
+        '<td class="num">' + fmt2(x.predicted_target_price) + '</td>' +
+        '<td class="num">' + pct(x.expected_mfe) + ' / ' + pct(x.expected_mae) + '</td>' +
+        '<td class="num">' + fmt2(x.confidence_score) + '</td>' +
+        '<td class="num">' + (x.sample_count != null ? x.sample_count : "-") + '</td>' +
+        '<td>' + (x.calibration_applied ? badge("已校准", "b-ok") : badge("未校准", "b-mut")) + '</td>' +
+        '<td>' + dqBadge(x.data_quality) + '</td>' +
+        '<td>' + rowStatusBadge(x, RESULT.mode) + '</td>';
+    } else {
+      const reason = x.error || x.model_status || "不可用";
+      c += '<td class="num">N/A</td><td class="num">N/A</td><td class="num">N/A</td><td class="num">N/A</td><td class="num">N/A</td><td class="num">N/A</td>' +
+        '<td class="num">' + (x.sample_count != null ? x.sample_count : "-") + '</td>' +
+        '<td>' + badge("未校准", "b-mut") + '</td><td>' + dqBadge(x.data_quality) + '</td>' +
+        '<td>' + rowStatusBadge(x, RESULT.mode) + ' <span class="muted tiny" title="' + esc(reason) + '">ⓘ</span></td>';
+    }
+    return '<tr class="' + extraCls + '">' + c + '</tr>';
+  }
+
+  function buildStockCard(entry) {
+    const keys = Object.keys(entry.horizons || {});
+    if (entry.error && !keys.length) {
+      return '<div class="pc-stock"><div class="pc-stock-h"><span class="nm">' + esc(entry.code) + '</span>' + badge("数据不可用", "b-err") + '</div><div class="p-down tiny">' + esc(entry.error || "") + '</div></div>';
+    }
+    const order = (RESULT.horizons && RESULT.horizons.length) ? RESULT.horizons : keys;
+    const f = entry.horizons[order[0]] || {};
+    let h = '<div class="pc-stock"><div class="pc-stock-h">' +
+      '<span class="nm">' + esc(entry.name || entry.code) + ' <span class="muted" style="font-weight:400">' + esc(entry.code) + '</span></span>' +
+      '<span class="muted tiny">基准日 ' + esc(entry.base_date || "-") + '</span>' +
+      '<span class="tiny">现价 ' + fmt2(f.current_close) + '</span>' +
+      modeBadge(RESULT.mode) + dqBadge(f.data_quality) + '</div>';
+    h += '<div class="pc-matrix-wrap"><table class="pc-table"><thead><tr>' +
+      '<th>周期</th><th>目标日</th><th class="num">预期收益P50</th><th class="num">上涨频率</th><th class="num">收益区间P10~P90</th>' +
+      '<th class="num">目标价P50</th><th class="num">风险 MFE/MAE</th><th class="num">稳定度</th><th class="num">样本数</th>' +
+      '<th>校准</th><th>数据质量</th><th>模型/模式状态</th></tr></thead><tbody>';
+    order.forEach(hid => { h += renderRow(hid, entry.horizons[hid]); });
+    h += '</tbody></table></div>';
+    const extras = order.filter(hid => DEF.indexOf(hid) < 0);
+    if (extras.length) h += '<div style="margin-top:8px"><button class="btn" onclick="pcToggleExtra(this)" data-open="0">展开全部周期（+' + extras.length + '）</button></div>';
+    h += '<div class="pc-note">统计基线 <b>historical_return_baseline</b> · 历史收益经验分布 · 数据截止 ' + esc(f.training_cutoff_date || "-") + ' · ' + (f.calibration_applied ? "区间已共形校准(样本外)" : "区间未校准(名义P10–P90)") + '。注意：上涨频率为<b>历史样本无条件频率</b>，非当前行情条件概率；稳定度为启发式<b>统计稳定度</b>，非校准置信度。</div>';
+    h += '</div>';
+    return h;
+  }
+
+  window.pcToggleExtra = function (btn) {
+    const open = btn.getAttribute("data-open") === "1";
+    const card = btn.closest(".pc-stock");
+    [].slice.call(card.querySelectorAll(".pc-extra")).forEach(tr => { tr.style.display = open ? "none" : "table-row"; });
+    btn.setAttribute("data-open", open ? "0" : "1");
+    btn.textContent = open ? "展开全部周期" : "收起";
+  };
+
+  function renderResults(r) {
+    RESULT = r;
+    const rows = r.results || [];
+    $("pcResultMeta").textContent = "模式：" + modeLabel(r.mode) + " · 基准日 " + (r.base_date || "-") + " · " + (r.reused ? "复用已有快照" : "新计算") + " · " + ((r.horizons || []).length) + " 个周期";
+    if (!rows.length) { $("pcResults").innerHTML = '<div class="muted tiny">无结果</div>'; $("pcCharts").style.display = "none"; return; }
+    $("pcResults").innerHTML = rows.map(buildStockCard).join("");
+    const okStocks = rows.filter(e => !e.error && e.horizons && Object.keys(e.horizons).length);
+    $("pcChartStock").innerHTML = okStocks.map(e => '<option value="' + esc(e.code) + '">' + esc((e.name || "") + " " + e.code) + '</option>').join("") || '<option value="">无可用标的</option>';
+    $("pcCharts").style.display = "block";
+    pcRenderCharts();
+  }
+
+  // ===================== 图表（真实数据） =====================
+  window.pcRenderCharts = function () {
+    const code = $("pcChartStock").value;
+    const rows = (RESULT && RESULT.results) || [];
+    const entry = rows.filter(e => String(e.code) === String(code))[0];
+    const els = ["pcChartRet", "pcChartProb", "pcChartRange"].map($);
+    if (!entry || !entry.horizons) { els.forEach(el => el.innerHTML = '<div class="muted tiny">无数据</div>'); return; }
+    if (!hasEcharts()) { els.forEach(el => el.innerHTML = '<div class="muted tiny">图表库未加载</div>'); return; }
+    const order = (RESULT.horizons && RESULT.horizons.length) ? RESULT.horizons : Object.keys(entry.horizons);
+    const cats = order, ret = [], prob = [], lo = [], span = [], p50 = [];
+    order.forEach(hid => {
+      const x = entry.horizons[hid] || {};
+      if (x.model_status === "ok" && x.expected_return != null) {
+        ret.push(+(x.expected_return * 100).toFixed(2)); prob.push(+(x.prob_up * 100).toFixed(1));
+        lo.push(+(x.ret_lower * 100).toFixed(2)); span.push(+((x.ret_upper - x.ret_lower) * 100).toFixed(2)); p50.push(+(x.expected_return * 100).toFixed(2));
+      } else { ret.push(null); prob.push(null); lo.push(null); span.push(null); p50.push(null); }
+    });
+    const ax = { color: "#8b97a8" }, grid = { left: 48, right: 16, top: 40, bottom: 28 }, titleColor = "#c9d1d9";
+    function init(el) { if (!el._c) el._c = echarts.init(el, "dark"); return el._c; }
+    init(els[0]).setOption({ backgroundColor: "transparent", title: { text: "预期收益率(%) · 按周期", left: "center", textStyle: { color: titleColor, fontSize: 12, fontWeight: "normal" } }, tooltip: { trigger: "axis" }, grid: grid, xAxis: { type: "category", data: cats, axisLabel: ax }, yAxis: { type: "value", axisLabel: ax, splitLine: { lineStyle: { color: "rgba(148,163,184,.15)" } } }, series: [{ type: "bar", data: ret.map(v => ({ value: v, itemStyle: { color: v == null ? "#475569" : (v >= 0 ? "#22c55e" : "#ef4444") } })) }] }, true);
+    init(els[1]).setOption({ backgroundColor: "transparent", title: { text: "历史样本上涨频率(%)", left: "center", textStyle: { color: titleColor, fontSize: 12, fontWeight: "normal" } }, tooltip: { trigger: "axis" }, grid: grid, xAxis: { type: "category", data: cats, axisLabel: ax }, yAxis: { type: "value", max: 100, axisLabel: ax, splitLine: { lineStyle: { color: "rgba(148,163,184,.15)" } } }, series: [{ type: "bar", data: prob, itemStyle: { color: "#3b82f6" } }] }, true);
+    init(els[2]).setOption({ backgroundColor: "transparent", title: { text: "收益区间(P10~P90) 与 P50", left: "center", textStyle: { color: titleColor, fontSize: 12, fontWeight: "normal" } }, tooltip: { trigger: "axis" }, legend: { data: ["区间下沿", "收益区间", "P50"], top: 20, textStyle: ax }, grid: grid, xAxis: { type: "category", data: cats, axisLabel: ax }, yAxis: { type: "value", axisLabel: ax, splitLine: { lineStyle: { color: "rgba(148,163,184,.15)" } } }, series: [
+      { name: "区间下沿", type: "bar", stack: "r", data: lo, itemStyle: { color: "transparent" }, silent: true },
+      { name: "收益区间", type: "bar", stack: "r", data: span, itemStyle: { color: "rgba(59,130,246,.55)" } },
+      { name: "P50", type: "line", data: p50, itemStyle: { color: "#eab308" }, lineStyle: { width: 1 }, symbol: "circle", symbolSize: 6 }
+    ] }, true);
+    els.forEach(el => { try { el._c.resize(); } catch (e) {} });
+  };
+
+  // ===================== 历史追踪 =====================
+  window.pcTab = function (name) {
+    activeTab = name;
+    [].slice.call(document.querySelectorAll(".pc-tab")).forEach(b => b.classList.toggle("active", b.getAttribute("data-tab") === name));
+    pcLoadTab();
+  };
+  window.pcLoadTab = async function () {
+    const body = $("pcTabBody"), status = $("pcTabStatus");
+    const sym = ($("pcFilterSymbol").value || "").trim(), mode = $("pcFilterMode").value || "";
+    status.textContent = "加载中…";
+    try {
+      if (activeTab === "records") await loadRecords(body, sym, mode);
+      else if (activeTab === "outcomes") await loadOutcomes(body, sym, mode);
+      else await loadEval(body, mode);
+      status.textContent = "";
+    } catch (e) { status.textContent = "加载失败：" + e.message; body.innerHTML = '<div class="p-down tiny">' + esc(e.message) + '</div>'; }
+  };
+
+  async function loadRecords(body, sym, mode) {
+    const q = new URLSearchParams({ page: "1", page_size: "200" });
+    if (sym) q.set("symbol", sym); if (mode) q.set("mode", mode);
+    const r = await pfetch(API + "/multi-horizon/records?" + q.toString()).then(x => x.json());
+    if (!r.ok) throw new Error(r.error || "查询失败");
+    const items = r.items || [];
+    if (!items.length) { body.innerHTML = '<div class="muted tiny">暂无预测记录。运行一次预测后会自动记录快照。</div>'; return; }
+    let h = '<div class="muted tiny" style="margin-bottom:6px">共 ' + r.total + ' 条（显示 ' + items.length + '）</div>';
+    h += '<div class="pc-matrix-wrap"><table class="pc-table"><thead><tr><th>记录时间</th><th>代码</th><th>名称</th><th>周期</th><th>基准日</th><th>目标日</th><th class="num">预期收益P50</th><th class="num">上涨频率</th><th>模式</th><th>状态</th></tr></thead><tbody>';
+    items.forEach(it => {
+      h += '<tr><td>' + esc(fmtTime(it.created)) + '</td><td>' + esc(it.symbol) + '</td><td>' + esc(it.name || "") + '</td><td>' + esc(it.horizon) + '</td><td>' + esc(it.base_date || "") + '</td><td>' + esc(it.target_date || "-") + '</td><td class="num ' + signCls(it.expected_return) + '">' + (it.expected_return != null ? pct(it.expected_return) : "N/A") + '</td><td class="num">' + (it.prob_up != null ? pct(it.prob_up) : "-") + '</td><td>' + modeBadge(it.prediction_mode) + '</td><td>' + (it.is_strict_backtest ? badge("严格通过", "b-ok") : badge(it.prediction_mode === "strict_point_in_time" ? "严格未通过" : "非严格", "b-warn")) + '</td></tr>';
+    });
+    h += '</tbody></table></div>';
+    body.innerHTML = h;
+  }
+
+  async function loadOutcomes(body, sym, mode) {
+    const q1 = new URLSearchParams({ limit: "300" }); if (sym) q1.set("symbol", sym); if (mode) q1.set("mode", mode);
+    const res = await Promise.all([
+      pfetch(API + "/outcomes?" + q1.toString()).then(x => x.json()),
+      pfetch(API + "/multi-horizon/pending?limit=300").then(x => x.json())
+    ]);
+    const outs = res[0].outcomes || [], pend = res[1].pending || [];
+    const seen = {}, list = [];
+    outs.forEach(o => { seen[o.prediction_id] = 1; list.push({ kind: "outcome", o: o }); });
+    pend.forEach(p => {
+      if (seen[p.prediction_id]) return;
+      if (sym && String(p.symbol) !== sym) return;
+      if (mode && p.prediction_mode !== mode) return;
+      list.push({ kind: "pending", p: p });
+    });
+    if (!list.length) { body.innerHTML = '<div class="muted tiny">暂无兑现记录。预测到期后点「结算已到期 → 兑现」生成真实兑现；未到期记录会以 Pending 显示。</div>'; return; }
+    const today = _localToday();
+    list.sort((a, b) => String((b.o || b.p).base_date).localeCompare(String((a.o || a.p).base_date)));
+    let h = '<div class="pc-matrix-wrap"><table class="pc-table"><thead><tr><th>代码</th><th>周期</th><th>基准日</th><th>目标日</th><th>状态</th><th class="num">预测收益</th><th class="num">实际收益</th><th class="num">预测误差</th><th>方向</th><th>模式</th><th>来源</th></tr></thead><tbody>';
+    list.forEach(v => {
+      if (v.kind === "outcome") {
+        const o = v.o, st = o.outcome_status; let sb, cls;
+        if (st === "settled") { sb = "已兑现"; cls = "b-ok"; }
+        else if (String(st).indexOf("retryable") === 0 || st === "no_data" || st === "missing_bar") { sb = "待数据(可重试)"; cls = "b-warn"; }
+        else { sb = st || "?"; cls = "b-mut"; }
+        h += '<tr><td>' + esc(o.symbol) + '</td><td>' + esc(o.horizon) + '</td><td>' + esc(o.base_date || "") + '</td><td>' + esc(o.target_date || "-") + '</td><td>' + badge(sb, cls) + '</td><td class="num">' + (o.pred_return != null ? pct(o.pred_return) : "-") + '</td><td class="num ' + signCls(o.actual_return) + '">' + (o.actual_return != null ? pct(o.actual_return) : "-") + '</td><td class="num">' + (o.pred_error != null ? pct(o.pred_error) : "-") + '</td><td>' + (o.direction_correct === true ? '<span class="p-up">✔</span>' : (o.direction_correct === false ? '<span class="p-down">✘</span>' : '-')) + '</td><td>' + modeBadge(o.prediction_mode) + '</td><td class="tiny">' + esc(o.data_source || "-") + '</td></tr>';
+      } else {
+        const p = v.p, due = p.target_date && p.target_date <= today;
+        h += '<tr><td>' + esc(p.symbol) + '</td><td>' + esc(p.horizon) + '</td><td>' + esc(p.base_date || "") + '</td><td>' + esc(p.target_date || "-") + '</td><td>' + badge(due ? "待结算" : "Pending(未到期)", due ? "b-warn" : "b-mut") + '</td><td class="num">' + (p.expected_return != null ? pct(p.expected_return) : "-") + '</td><td class="num">-</td><td class="num">-</td><td>-</td><td>' + modeBadge(p.prediction_mode) + '</td><td class="tiny">-</td></tr>';
+      }
+    });
+    h += '</tbody></table></div>';
+    body.innerHTML = h;
+  }
+
+  async function loadEval(body, mode) {
+    const q = new URLSearchParams(); if (mode) q.set("mode", mode);
+    const r = await pfetch(API + "/evaluation/multi-horizon?" + q.toString()).then(x => x.json());
+    const by = r.by_horizon_mode || {}, keys = Object.keys(by);
+    if (!keys.length) { body.innerHTML = '<div class="muted tiny">暂无已结算样本，无法评估。先运行预测并「结算已到期」积累真实兑现样本。</div>'; return; }
+    function hidNum(k) { const m = String(k).match(/T\+(\d+)/); return m ? parseInt(m[1]) : 999; }
+    keys.sort((a, b) => hidNum(a) - hidNum(b) || String(a).localeCompare(String(b)));
+    let h = '<div class="muted tiny" style="margin-bottom:6px">按「周期 × 预测模式」分别统计，模式 A/B 严格隔离；「净收益(含成本)」需真实回测引擎，当前未提供 → N/A。</div>';
+    h += '<div class="pc-matrix-wrap"><table class="pc-table"><thead><tr><th>周期</th><th>模式</th><th class="num">方向准确率</th><th class="num">MAE</th><th class="num">RMSE</th><th class="num">Brier</th><th class="num">实际平均收益</th><th class="num">净收益(含成本)</th><th class="num">样本数</th></tr></thead><tbody>';
+    keys.forEach(k => {
+      const g = by[k];
+      h += '<tr><td>' + esc(g.horizon) + '</td><td>' + modeBadge(g.prediction_mode) + '</td><td class="num">' + (g.direction_accuracy != null ? (g.direction_accuracy * 100).toFixed(1) + "%" : "-") + ' <span class="muted tiny">(' + (g.direction_samples || 0) + ')</span></td><td class="num">' + fmt2(g.mae) + '</td><td class="num">' + fmt2(g.rmse) + '</td><td class="num">' + (g.brier_direction != null ? Number(g.brier_direction).toFixed(3) : "N/A") + '</td><td class="num ' + signCls(g.avg_actual_return) + '">' + (g.avg_actual_return != null ? pct(g.avg_actual_return) : "-") + '</td><td class="num muted">N/A</td><td class="num">' + (g.n || 0) + '</td></tr>';
+    });
+    h += '</tbody></table></div>';
+    body.innerHTML = h;
+  }
+
+  window.pcSettle = async function () {
+    $("pcTabStatus").textContent = "结算中…";
+    try {
+      const r = await pfetch(API + "/settle", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(x => x.json());
+      $("pcTabStatus").textContent = "结算完成：settled=" + (r.settled || 0) + "，待结算=" + (r.pending_seen || 0);
+      activeTab = "outcomes";
+      [].slice.call(document.querySelectorAll(".pc-tab")).forEach(b => b.classList.toggle("active", b.getAttribute("data-tab") === "outcomes"));
+      pcLoadTab();
+    } catch (e) { $("pcTabStatus").textContent = "结算失败：" + e.message; }
+  };
 })();

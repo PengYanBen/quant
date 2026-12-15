@@ -178,3 +178,20 @@ def evaluation(horizon: str | None = None, mode: str | None = None,
                start_date: str | None = None, end_date: str | None = None):
     return multi_horizon.evaluate_multi_horizon(horizon=horizon, mode=mode,
                                                 start_date=start_date, end_date=end_date)
+
+
+@router.get("/multi-horizon/records")
+def mh_records(symbol: str | None = None, horizon: str | None = None, mode: str | None = None,
+               start_date: str | None = None, end_date: str | None = None,
+               page: int = 1, page_size: int = 100):
+    """预测记录：历史多周期预测快照（分页，按创建时间倒序）。"""
+    return {"ok": True, **mh_repository.list_mh_predictions(
+        symbol=symbol, horizon=horizon, mode=mode, start_date=start_date, end_date=end_date,
+        page=page, page_size=page_size)}
+
+
+@router.get("/multi-horizon/pending")
+def mh_pending(limit: int = 300):
+    """实际兑现·未到期/待重试：待结算预测（供前端展示 Pending / 可重试）。"""
+    rows = mh_repository.list_pending_predictions(limit=limit)
+    return {"ok": True, "count": len(rows), "pending": rows}
