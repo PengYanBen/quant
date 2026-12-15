@@ -236,7 +236,14 @@ def test_P0_03_capital_default_cost_not_executable():
 
 def test_P0_03_verified_cost_executable():
     cfg = F.TradingCostConfig(cost_status="broker_verified")
-    r = F.solve_buy_range(capital=100000, prev_close=100.0, board="main", cfg=cfg, **FEAS)
+    _mre = F.MarketRuleEvidence(exchange="SSE", board="main", security_type="stock",
+                                price_limit_rule_version="v1", effective_date="2026-01-01", data_source="manual")
+    _ce = F.TradingCostEvidence(broker_or_account_source="test", commission_rate=0.00025, commission_min=5.0,
+                                stamp_tax_rate=0.0005, transfer_fee_rate=0.00001, config_version="v1",
+                                effective_date="2026-01-01", confirmed_status="broker_verified")
+    r = F.solve_buy_range(capital=100000, prev_close=100.0, board="main", cfg=cfg,
+                          market_rule_evidence=_mre, cost_evidence=_ce,
+                          entry_rule={"entry_lower_bound": 85}, **FEAS)
     assert r["executable"] is True and r["cost_status"] == "broker_verified"
 
 

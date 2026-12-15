@@ -181,6 +181,22 @@ def validate_pit_eligibility(mode, dq, sample_count, min_samples, target_date):
 # ---------------------------------------------------------------
 # 单周期预测
 # ---------------------------------------------------------------
+def _strict_vintage_evidence(dq):
+    """P0-02：真实历史 Vintage 证据是否齐全。历史日期截断 != 真实 Vintage PIT。
+
+    必须能证明：不可变行情快照 ID、完整内容 Hash、fetched_at<=cutoff、复权因子版本、
+    供应商 Vintage ID/发布时间、日历版本。当前 data_adapter.load_history 仅返回"当前前复权行情"，
+    不含不可变历史快照/Vintage → 一律 blocked（is_strict_backtest=False）。
+    """
+    reasons = []
+    for a in ("data_snapshot_id", "content_hash", "fetched_at", "adjust_factor_version", "calendar_version_id"):
+        if getattr(dq, a, None) in (None, ""):
+            reasons.append("missing_%s" % a)
+    if not reasons:
+        return True, []
+    return False, ["historical_vintage_evidence_missing"] + reasons
+
+
 def compute_horizon_prediction(df, code, name, base_index, hcfg, mode, dq):
     N = int(hcfg["trading_days"])
     hid = hcfg["horizon_id"]
@@ -218,11 +234,13 @@ def compute_horizon_prediction(df, code, name, base_index, hcfg, mode, dq):
     else:
         res["future_leakage_guard"] = "current_model_distribution_includes_post_base_data(非严格)"
 
+    _vint_ok, _vint_reasons = _strict_vintage_evidence(dq)
     if sample_count < min_samples:
         elig_ok, elig_reasons = validate_pit_eligibility(mode, dq, sample_count, min_samples, target_date)
         res.update({
             "model_status": "insufficient_training_data",
-            "is_strict_backtest": False, "strict_eligibility_reasons": elig_reasons,
+            "is_strict_backtest": False, "strict_status": "blocked",
+            "strict_blocked_reasons": (elig_reasons or _vint_reasons), "strict_eligibility_reasons": elig_reasons,
             "expected_return": None, "predicted_target_price": None,
             "ret_lower": None, "ret_upper": None, "price_lower": None, "price_upper": None,
             "prob_up": None, "prob_down": None, "prob_flat": None,
@@ -259,7 +277,10 @@ def compute_horizon_prediction(df, code, name, base_index, hcfg, mode, dq):
     elig_ok, elig_reasons = validate_pit_eligibility(mode, dq, sample_count, min_samples, target_date)
     res.update({
         "model_status": "ok",
-        "is_strict_backtest": bool(elig_ok), "strict_eligibility_reasons": elig_reasons,
+        "is_strict_backtest": bool(elig_ok and _vint_ok),
+        "strict_status": ("ok" if (elig_ok and _vint_ok) else "blocked"),
+        "strict_blocked_reasons": ([] if (elig_ok and _vint_ok) else (list(elig_reasons) + ([] if _vint_ok else list(_vint_reasons)))),
+        "strict_eligibility_reasons": elig_reasons,
         "expected_return": round(expected_return, 5),
         "predicted_target_price": round(target_price, 3),
         "ret_lower": round(ret_lower, 5), "ret_upper": round(ret_upper, 5),

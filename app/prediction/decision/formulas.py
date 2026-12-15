@@ -52,6 +52,68 @@ class TradingCostConfig:
         return asdict(self)
 
 
+@dataclass
+class MarketRuleEvidence:
+    """P0-03：市场交易规则证据（真实、可追溯，非仅状态字符串）。"""
+    exchange: str = ""
+    board: str = ""
+    security_type: str = "stock"
+    st_status: str = ""
+    listing_date: str = ""
+    price_limit_rule_version: str = ""
+    effective_date: str = ""
+    data_source: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class TradingCostEvidence:
+    """P0-03：券商/用户交易成本证据（真实费率来源，而非仅 cost_status 字符串）。"""
+    broker_or_account_source: str = ""
+    commission_rate: float | None = None
+    commission_min: float | None = None
+    stamp_tax_rate: float | None = None
+    transfer_fee_rate: float | None = None
+    buy_slippage_rate: float | None = None
+    sell_slippage_rate: float | None = None
+    config_version: str = ""
+    effective_date: str = ""
+    confirmed_status: str = ""   # broker_verified / user_confirmed
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _ev_dict(ev):
+    if ev is None:
+        return {}
+    if hasattr(ev, "to_dict"):
+        return ev.to_dict()
+    return ev if isinstance(ev, dict) else {}
+
+
+def market_rule_confirmed(ev) -> bool:
+    """市场规则证据齐全（交易所/板块/涨跌停规则版本/生效日/来源）。"""
+    d = _ev_dict(ev)
+    return all(str(d.get(k) or "").strip() for k in
+               ("exchange", "board", "price_limit_rule_version", "effective_date", "data_source"))
+
+
+def cost_evidence_confirmed(ev) -> bool:
+    """交易成本证据齐全（真实费率来源 + 确认状态 + 版本 + 费率）。"""
+    d = _ev_dict(ev)
+    if str(d.get("confirmed_status") or "") not in ("broker_verified", "user_confirmed"):
+        return False
+    if not str(d.get("config_version") or "").strip():
+        return False
+    for k in ("commission_rate", "stamp_tax_rate", "transfer_fee_rate"):
+        if d.get(k) is None or _bad_number(d.get(k)):
+            return False
+    return True
+
+
 # ---------------- 校验 ----------------
 def _bad_number(x) -> bool:
     if x is None:
@@ -347,7 +409,8 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
                     gap_ratio=0.0, min_stop_dist=0.03, costs=None,
                     p25=None, p75=None, p90=None, *, capital=None, shares=None,
                     cfg: TradingCostConfig | None = None, entry_rule=None, prediction_meta=None,
-                    prev_close=None, board=None, is_st=False, allow_lot_rounding=False) -> dict:
+                    prev_close=None, board=None, is_st=False, allow_lot_rounding=False,
+                    market_rule_evidence=None, cost_evidence=None) -> dict:
     """买入区间求解（第四轮 P0-03 规模/成本真实性 + P1-02 fail-closed）。"""
     cfg = cfg or TradingCostConfig()
     cost_status = cfg.cost_status
@@ -376,10 +439,13 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
     lower = align_tick(max(lower_band, tick), tick)
     if lower <= 0:
         lower = tick
-    price_limit_confirmed = (ref_src == "prev_close")
+    _market_rule_confirmed = market_rule_confirmed(market_rule_evidence)
+    _cost_evidence_confirmed = cost_evidence_confirmed(cost_evidence)
+    price_limit_confirmed = (ref_src == "prev_close") and _market_rule_confirmed
     price_limit_info = {"prev_close": (None if _bad_number(prev_close) else float(prev_close)),
                         "limit_pct": limit_pct, "lower": round(lower, 4), "upper": round(upper, 4),
                         "reference_price": round(ref, 4), "reference_source": ref_src,
+                        "market_rule_confirmed": _market_rule_confirmed,
                         "price_limit_rules_confirmed": price_limit_confirmed}
     trace = {"cap": round(cap, 6), "lower": round(lower, 6), "tick": tick, "steps": 0,
              "evaluated": 0, "found": False, "verified": False,
@@ -492,11 +558,28 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
                            n, cfg, prediction_meta=prediction_meta)
     remaining_cash = (cap_capital - bc2["total_cost"]) if (cap_capital is not None and calc_mode == "executable") else None
     # executable：仅当真实成本已确认 + 规模合法 + 资金足够 + 规则确认 + 复算通过
+    _exe_reasons = []
+    if calc_mode != "executable":
+        _exe_reasons.append("not_executable_order_size")
+    if order_size_status not in ("provided_shares", "provided_capital"):
+        _exe_reasons.append("order_size_not_provided")
+    if cost_status not in _VERIFIED_COST_STATUS:
+        _exe_reasons.append("cost_status_not_verified(%s)" % cost_status)
+    if not _market_rule_confirmed:
+        _exe_reasons.append("market_rule_evidence_missing")
+    if not _cost_evidence_confirmed:
+        _exe_reasons.append("trading_cost_evidence_missing")
+    if buy_low is None:
+        _exe_reasons.append("entry_lower_bound_not_established")
+    if not verified:
+        _exe_reasons.append("solver_verification_failed")
     executable = bool(
         calc_mode == "executable"
         and order_size_status in ("provided_shares", "provided_capital")
         and cost_status in _VERIFIED_COST_STATUS
         and price_limit_confirmed
+        and _cost_evidence_confirmed
+        and buy_low is not None
         and verified)
     sell = order_sell_proceeds(n, p50, cfg)
     return {
@@ -505,6 +588,10 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
         "stop_ref": st2["stop_ref"], "net_return": round(nr2, 5),
         "net_rr": (round(rr2, 4) if rr2 is not None else None), "loss_amt": st2.get("loss_amt"),
         "calculation_mode": calc_mode, "executable": executable,
+        "decision_ready": executable,
+        "market_rule_confirmed": _market_rule_confirmed,
+        "cost_evidence_confirmed": _cost_evidence_confirmed,
+        "executable_reasons": _exe_reasons,
         "order_size_status": order_size_status, "cost_status": cost_status,
         "solver_status": "ok",
         "order_shares": n,

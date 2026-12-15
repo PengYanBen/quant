@@ -447,3 +447,61 @@ def test_p1_01_same_source_version_diff_content_distinct(tmp_path, monkeypatch):
         assert c1 in m and c2 in m  # 两版本均保留
     finally:
         phase1_store._inited[0] = False
+
+
+# ================= P0-03（增量5）：买入决策市场规则 + 交易成本证据门禁 =================
+def _p03_feas():
+    return dict(p0=100, p50=110, p10=90, p25=95, p75=120, p90=130, r_min=0.03,
+                dd_max_ratio=0.08, vol_h=0.03, alpha=1.5, rr_min=1.2, min_stop_dist=0.03)
+
+
+def _p03_mre():
+    from app.prediction.decision import formulas as F
+    return F.MarketRuleEvidence(exchange="SSE", board="main", security_type="stock",
+                                price_limit_rule_version="v1", effective_date="2026-01-01", data_source="manual")
+
+
+def _p03_ce(status="broker_verified"):
+    from app.prediction.decision import formulas as F
+    return F.TradingCostEvidence(broker_or_account_source="t", commission_rate=0.00025, commission_min=5.0,
+                                 stamp_tax_rate=0.0005, transfer_fee_rate=0.00001, config_version="v1",
+                                 effective_date="2026-01-01", confirmed_status=status)
+
+
+def test_p0_03_status_string_without_evidence_not_executable():
+    from app.prediction.decision import formulas as F
+    cfg = F.TradingCostConfig(cost_status="broker_verified")
+    r = F.solve_buy_range(capital=100000, prev_close=100.0, board="main", cfg=cfg,
+                          entry_rule={"entry_lower_bound": 85}, **_p03_feas())
+    assert r["executable"] is False
+    assert "market_rule_evidence_missing" in r["executable_reasons"]
+    assert "trading_cost_evidence_missing" in r["executable_reasons"]
+
+
+def test_p0_03_full_evidence_executable():
+    from app.prediction.decision import formulas as F
+    cfg = F.TradingCostConfig(cost_status="broker_verified")
+    r = F.solve_buy_range(capital=100000, prev_close=100.0, board="main", cfg=cfg,
+                          market_rule_evidence=_p03_mre(), cost_evidence=_p03_ce(),
+                          entry_rule={"entry_lower_bound": 85}, **_p03_feas())
+    assert r["executable"] is True and r["decision_ready"] is True
+
+
+def test_p0_03_entry_missing_not_executable_but_buy_high_returned():
+    from app.prediction.decision import formulas as F
+    cfg = F.TradingCostConfig(cost_status="broker_verified")
+    r = F.solve_buy_range(capital=100000, prev_close=100.0, board="main", cfg=cfg,
+                          market_rule_evidence=_p03_mre(), cost_evidence=_p03_ce(), **_p03_feas())
+    assert r["feasible"] is True and r["buy_high"] is not None
+    assert r["executable"] is False
+    assert "entry_lower_bound_not_established" in r["executable_reasons"]
+
+
+def test_p0_03_cost_evidence_unconfirmed_not_executable():
+    from app.prediction.decision import formulas as F
+    cfg = F.TradingCostConfig(cost_status="broker_verified")
+    r = F.solve_buy_range(capital=100000, prev_close=100.0, board="main", cfg=cfg,
+                          market_rule_evidence=_p03_mre(), cost_evidence=_p03_ce(status="estimated_default"),
+                          entry_rule={"entry_lower_bound": 85}, **_p03_feas())
+    assert r["executable"] is False
+    assert "trading_cost_evidence_missing" in r["executable_reasons"]

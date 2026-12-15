@@ -63,7 +63,15 @@ def test_estimate_only_vs_executable():
     assert r2["cost_status"] == "estimated_default"
     # 只有「真实成本已确认 + 涨跌停规则已确认(有前收) + 资金模式」才 executable
     cfg = F.TradingCostConfig(cost_status="broker_verified")
-    r3 = F.solve_buy_range(capital=100000, prev_close=100.0, board="main", cfg=cfg, **FEAS)
+    # P0-03（增量5）：executable 需真实 MarketRuleEvidence + TradingCostEvidence + 已建立买入下界
+    _mre = F.MarketRuleEvidence(exchange="SSE", board="main", security_type="stock",
+                                price_limit_rule_version="v1", effective_date="2026-01-01", data_source="manual")
+    _ce = F.TradingCostEvidence(broker_or_account_source="test", commission_rate=0.00025, commission_min=5.0,
+                                stamp_tax_rate=0.0005, transfer_fee_rate=0.00001, config_version="v1",
+                                effective_date="2026-01-01", confirmed_status="broker_verified")
+    r3 = F.solve_buy_range(capital=100000, prev_close=100.0, board="main", cfg=cfg,
+                           market_rule_evidence=_mre, cost_evidence=_ce,
+                           entry_rule={"entry_lower_bound": 85}, **FEAS)
     assert r3["executable"] is True and r3["cost_status"] == "broker_verified"
 
 

@@ -123,7 +123,10 @@ class TestEngine:
         ra = mh.compute_horizon_prediction(df, "600519", "X", bi, hc, mh.MODE_A, dq)
         rb = mh.compute_horizon_prediction(df, "600519", "X", bi, hc, mh.MODE_B, dq)
         assert rb["sample_count"] < ra["sample_count"]
-        assert rb["is_strict_backtest"] is True
+        # P0-02（增量5）：MODE_B 仅为"历史日期截断模拟"，无真实 Vintage 快照证据 → 不得宣称 strict
+        assert rb["is_strict_backtest"] is False
+        assert rb.get("strict_status") == "blocked"
+        assert "historical_vintage_evidence_missing" in rb.get("strict_blocked_reasons", [])
         assert ra["is_strict_backtest"] is False
         assert rb["model_status"] == "ok"
 
