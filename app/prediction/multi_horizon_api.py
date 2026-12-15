@@ -82,7 +82,11 @@ async def multi_horizon_run(request: Request):
         if not _DATE_RE.match(base_date):
             return JSONResponse(status_code=400, content={"ok": False, "error": "base_date 需为 YYYY-MM-DD"})
         import pandas as pd
-        if pd.Timestamp(base_date) > pd.Timestamp.today().normalize():
+        try:
+            _bd = pd.Timestamp(base_date)
+        except Exception:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "base_date 不是合法日期"})
+        if _bd > pd.Timestamp.today().normalize():
             return JSONResponse(status_code=400, content={"ok": False, "error": "base_date 不能是未来日期"})
     mode = body.get("prediction_mode") or multi_horizon.MODE_A
     try:
@@ -121,12 +125,15 @@ async def settle(request: Request):
 
 @router.get("/outcomes")
 def outcomes(horizon: str | None = None, symbol: str | None = None, status: str | None = None,
-             start_date: str | None = None, end_date: str | None = None, limit: int = 200):
-    rows = mh_repository.list_outcomes(symbol=symbol, horizon=horizon, status=status,
+             mode: str | None = None, start_date: str | None = None, end_date: str | None = None,
+             limit: int = 200):
+    rows = mh_repository.list_outcomes(symbol=symbol, horizon=horizon, status=status, mode=mode,
                                        start_date=start_date, end_date=end_date, limit=limit)
     return {"ok": True, "count": len(rows), "outcomes": rows}
 
 
 @router.get("/evaluation/multi-horizon")
-def evaluation(horizon: str | None = None, start_date: str | None = None, end_date: str | None = None):
-    return multi_horizon.evaluate_multi_horizon(horizon=horizon, start_date=start_date, end_date=end_date)
+def evaluation(horizon: str | None = None, mode: str | None = None,
+               start_date: str | None = None, end_date: str | None = None):
+    return multi_horizon.evaluate_multi_horizon(horizon=horizon, mode=mode,
+                                                start_date=start_date, end_date=end_date)

@@ -1,6 +1,8 @@
 # MULTI_HORIZON_IMPLEMENTATION_REPORT · 多周期预测实施报告
 
-- 基准 commit：`e3f021370be93a91313eda3d1eaa051c0eab4dd5`（main）
+- 首版实现前基准 commit：`e3f021370be93a91313eda3d1eaa051c0eab4dd5`（main）
+- 多周期首次提交：`993bd83512dc198c583d8bbda543581e038b5141`（main）
+- 审查整改（多周期 round）：见 `docs/stage2/code-review-remediation-report-multihorizon.md`
 - 日期：2026-12-15
 - 分支：`main`
 
@@ -99,3 +101,18 @@ README.md                     新增多周期功能与文档入口
 - 评估页增加 Brier/校准曲线/六周期对比图；前端图表。
 - 接入 PIT 基本面/新闻数据源以支持"含基本面的严格历史回测"。
 - 幸存者偏差修正（历史成分/退市股）。
+
+
+---
+
+## 15. 多周期代码审查整改后状态（2026-12-15）
+
+针对 `docs/stage2/quant_code_review_2026-12-15_multihorizon.md`（审查基准 `993bd8…`）的 P1/P2 问题已整改，详见 `docs/stage2/code-review-remediation-report-multihorizon.md`。要点：
+
+- **本地/CI 区分记录**：本地已安装 `requirements-prediction.txt`（scipy/sklearn/statsmodels/arch/hmmlearn/lightgbm/xgboost），`prediction_selftest` = **PASS=81 / FAIL=0 / SKIP=0**；全量 pytest = **82 passed**（含多周期审查回归）。
+- **交易日历**：改用 AKShare 正式名称 `calendar_trade_date_hist_sina`（旧名已移除），日历来源/覆盖/权威性写入快照；fallback 日历不再能通过严格 PIT。
+- **标签期限**：前向标签改为按交易日历目标日与个股 K 线按日期 join（停牌/缺 K 线剔除），与目标日/兑现日统一定义。
+- **概率口径**：模型如实命名 `historical_return_baseline`，`prob_up`=历史样本上涨频率、`confidence`=统计稳定度启发式，前端标签同步。
+- **严格 PIT**：新增 `validate_pit_eligibility`，空结果/error/fallback 日历不得 `is_strict_backtest=True`。
+- **兑现/评估**：兑现区分可重试/终态（临时缺数据不永久排除、校验 dq.ok）；评估按 `prediction_mode` 强制隔离 + Brier。
+- **未完成（P2）**：P2-01 预测页整体工作流重构、P2-05 多周期后台任务化（当前同步执行）——为较大工程，列为后续。

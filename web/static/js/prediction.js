@@ -281,27 +281,49 @@
   });
 
   // ---------------- 多周期（Multi-Horizon PIT）----------------
-  const MH_ALL = ["T+1", "T+2", "T+3", "T+5", "T+10", "T+20"];
-  const MH_DEFAULT = ["T+1", "T+3", "T+5"];
-  function mhInit() {
-    const box = $("mhHorizons"); if (!box) return;
-    if (!box.dataset.init) {
-      box.innerHTML = MH_ALL.map(h => `<label class="tiny" style="margin-right:12px"><input type="checkbox" value="${h}" ${MH_DEFAULT.includes(h) ? "checked" : ""}> ${h}</label>`).join("");
+  let MH_CFG = null;
+  function _localToday() { const d = new Date(), p = n => String(n).padStart(2, "0"); return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()); }
+  async function mhInit() {
+    const d = $("mhDate"); if (d && !d.value) d.value = _localToday();
+    const box = $("mhHorizons");
+    if (box && !box.dataset.init) {
+      try {
+        const r = await pfetch(`${API}/horizons`).then(x => x.json());
+        MH_CFG = r;
+        const hs = r.horizons || [], dv = r.default_visible || [];
+        box.innerHTML = hs.map(h => `<label class="tiny" style="margin-right:12px"><input type="checkbox" value="${esc(h.horizon_id)}" ${dv.includes(h.horizon_id) ? "checked" : ""}> ${esc(h.display_name || h.horizon_id)}</label>`).join("");
+      } catch (e) {
+        const ALL = ["T+1","T+2","T+3","T+5","T+10","T+20"], DEF = ["T+1","T+3","T+5"];
+        box.innerHTML = ALL.map(h => `<label class="tiny" style="margin-right:12px"><input type="checkbox" value="${h}" ${DEF.includes(h) ? "checked" : ""}> ${h}</label>`).join("");
+      }
       box.dataset.init = "1";
     }
-    const d = $("mhDate"); if (d && !d.value) { const t = new Date(); d.value = t.toISOString().slice(0, 10); }
+    const c = $("mhCodes"); if (c && !c.dataset.lb) { c.addEventListener("change", mhLoadAvailable); c.dataset.lb = "1"; }
+  }
+  async function mhLoadAvailable() {
+    const code = ($("mhCodes").value || "").split(/[,，\s]+/).filter(Boolean)[0];
+    if (!code) return;
+    try {
+      const r = await pfetch(`${API}/available-dates?code=${encodeURIComponent(code)}`).then(x => x.json());
+      if (r.ok && r.dates && r.dates.length) {
+        const di = $("mhDate"); di.min = r.min_date; di.max = r.max_date;
+        if (!di.value || di.value < r.min_date || di.value > r.max_date) di.value = r.latest || _localToday();
+        const cal = r.calendar || {};
+        $("mhNote").innerHTML = `数据可用范围 ${esc(r.min_date)} ~ ${esc(r.max_date)}（最近交易日 ${esc(r.latest)}）；交易日历 ${esc(cal.source || "未知")}${cal.authoritative ? "" : "（非权威，严格模式将拒绝）"}。`;
+      }
+    } catch (e) { /* ignore */ }
   }
   function fmtRet(x) { return x == null ? "-" : (x * 100).toFixed(2) + "%"; }
   window.mhRun = async function () {
-    mhInit();
-    const date = $("mhDate").value, mode = $("mhMode").value;
+    await mhInit();
+    const date = $("mhDate").value || _localToday(), mode = $("mhMode").value;
     const codes = ($("mhCodes").value || "").trim().split(/[,，\s]+/).filter(Boolean);
     const hs = [...document.querySelectorAll("#mhHorizons input:checked")].map(x => x.value);
     if (!codes.length) { alert("请输入股票代码"); return; }
     if (!hs.length) { alert("请选择至少一个周期"); return; }
     $("mhStatus").textContent = "运行中…";
     try {
-      const r = await pfetch(`${API}/multi-horizon`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbols: codes, base_date: date || undefined, horizons: hs, prediction_mode: mode }) }).then(x => x.json());
+      const r = await pfetch(`${API}/multi-horizon`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbols: codes, base_date: date, horizons: hs, prediction_mode: mode }) }).then(x => x.json());
       if (!r.ok) throw new Error(r.error || "失败");
       $("mhStatus").textContent = "完成";
       mhRender(r);
@@ -317,20 +339,23 @@
     if (!rows.length) { $("mhResults").innerHTML = '<div class="muted">无结果</div>'; return; }
     const strict = r.is_strict_backtest === true;
     $("mhNote").innerHTML = (r.mode === "strict_point_in_time")
-      ? `<span style="color:${strict ? "#22c55e" : "#fbbf24"}">严格历史模拟${strict ? "（通过 PIT 校验）" : "（受限：数据时点/成熟度不完全，仅价格类）"}；仅用基准日之前已成熟样本，非未来函数。</span>`
+      ? `<span style="color:${strict ? "#22c55e" : "#fbbf24"}">严格历史模拟${strict ? "（通过 PIT 校验）" : "（受限/未通过严格门禁，见各周期原因）"}；仅用基准日之前已成熟样本，非未来函数。</span>`
       : `<span style="color:#fbbf24">当前模型回看（非严格历史回测）：所用分布/模型可能含基准日之后数据，不代表当时真实可获得的预测。</span>`;
-    let h = '<div class="table-wrap"><table><thead><tr><th>代码</th><th>名称</th><th>基准日</th><th>周期</th><th>目标日</th><th>预期收益</th><th>上涨概率</th><th>区间(收益)</th><th>置信度</th><th>模型/校准</th><th>严格</th></tr></thead><tbody>';
+    let h = '<div class="muted tiny" style="margin:4px 0">口径：历史基线收益P50 / 历史样本上涨频率(无条件，非当前状态条件概率) / 统计稳定度(启发式，非校准概率)；模型 historical_return_baseline。</div>';
+    h += '<div class="table-wrap"><table><thead><tr><th>代码</th><th>周期</th><th>基准日</th><th>目标日</th><th>历史基线收益P50</th><th>历史样本上涨频率</th><th>收益区间</th><th>统计稳定度</th><th>样本数</th><th>校准</th><th>严格</th></tr></thead><tbody>';
     rows.forEach(p => {
-      if (p.error && !Object.keys(p.horizons || {}).length && !p.horizons) { h += `<tr><td>${esc(p.code)}</td><td colspan="10" class="down">${esc(p.error)}</td></tr>`; return; }
+      if (p.error && !p.horizons) { h += `<tr><td>${esc(p.code)}</td><td colspan="10" class="down">${esc(p.error)}</td></tr>`; return; }
       Object.keys(p.horizons || {}).forEach(hid => {
         const x = p.horizons[hid] || {};
-        const st = x.model_status === "ok" ? "" : `<span class="down tiny">${esc(x.model_status || "")}</span>`;
         const cal = x.calibration_applied ? '<span class="up">校准</span>' : '<span class="muted">名义</span>';
         const iv = (x.ret_lower == null ? "-" : `${fmtRet(x.ret_lower)} ~ ${fmtRet(x.ret_upper)}`);
-        h += `<tr><td>${esc(p.code)}</td><td>${esc(p.name || "")}</td><td>${esc(x.base_date || "")}</td><td>${esc(hid)}</td>` +
-          `<td>${esc(x.target_date || "-")}</td><td>${fmtRet(x.expected_return)}</td><td>${x.prob_up == null ? "-" : (x.prob_up * 100).toFixed(1) + "%"}</td>` +
-          `<td>${iv}</td><td>${x.confidence_score == null ? "-" : x.confidence_score}</td><td>${cal} ${st}</td>` +
-          `<td>${x.is_strict_backtest ? '<span class="up">是</span>' : '<span class="muted">否</span>'}</td></tr>`;
+        let sc = x.is_strict_backtest ? '<span class="up">是</span>' : '<span class="muted">否</span>';
+        if (x.strict_eligibility_reasons && x.strict_eligibility_reasons.length) sc += ` <span class="tiny muted">(${esc(x.strict_eligibility_reasons.join(","))})</span>`;
+        h += `<tr><td>${esc(p.code)}</td><td>${esc(hid)}</td><td>${esc(x.base_date || "")}</td>` +
+          `<td>${esc(x.target_date || "-")}</td><td>${fmtRet(x.expected_return)}</td>` +
+          `<td>${x.prob_up == null ? "-" : (x.prob_up * 100).toFixed(1) + "%"}</td>` +
+          `<td>${iv}</td><td>${x.confidence_score == null ? "-" : x.confidence_score}</td>` +
+          `<td>${x.sample_count == null ? "-" : x.sample_count}</td><td>${cal}</td><td>${sc}</td></tr>`;
       });
     });
     h += "</tbody></table></div>";
