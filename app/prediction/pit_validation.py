@@ -153,7 +153,7 @@ def validate_label_availability(labels, prediction_cutoff) -> dict:
 
 def validate_calendar_authority(labels, calendar_versions=None, calendar_info=None,
                                 prediction_cutoff=None, calendar_versions_by_id=None,
-                                require_calendar_version_id=False) -> dict:
+                                require_calendar_version_id=False, require_full_content_identity=False) -> dict:
     """P1-1 + P1-05 + P1-01：日历权威/覆盖/可获得性；优先按 calendar_version_id 取不可变记录。
 
     - 标签带 calendar_version_id 且提供 calendar_versions_by_id → 按 id 精确取记录（P1-01）。
@@ -214,6 +214,21 @@ def validate_calendar_authority(labels, calendar_versions=None, calendar_info=No
                     reasons.append("calendar_content_hash_mismatch(%s)" % label_ref)
             except Exception:
                 reasons.append("calendar_content_hash_verify_fail(%s)" % label_ref)
+        # P1-01（增量2）：严格模式要求 days_json+content_hash+id 齐全，且 id↔内容 hash 绑定
+        if require_full_content_identity:
+            if _is_missing(dj):
+                reasons.append("calendar_days_json_missing(%s)" % label_ref)
+            if _is_missing(info.get("content_hash")):
+                reasons.append("calendar_content_hash_missing(%s)" % label_ref)
+            if not _is_missing(dj) and not _is_missing(info.get("content_hash")):
+                try:
+                    import json as _j2, hashlib as _hl2
+                    _days2 = sorted(_j2.loads(dj)) if isinstance(dj, str) else sorted(dj)
+                    _rh2 = _hl2.sha256(_j2.dumps(_days2, separators=(",", ":")).encode("utf-8")).hexdigest()
+                    if str(cid) != "cal-" + _rh2[:16]:
+                        reasons.append("calendar_version_id_hash_binding_mismatch(%s)" % label_ref)
+                except Exception:
+                    reasons.append("calendar_identity_verify_fail(%s)" % label_ref)
         tgt = l.get("target_date")
         cs, ce = info.get("coverage_start"), info.get("coverage_end")
         if tgt and ((cs and str(tgt) < str(cs)) or (ce and str(tgt) > str(ce))):

@@ -214,7 +214,27 @@ def _verify_vendor_vintage(ds, prediction_at, lookup=None) -> dict:
             "available_at": rec.get("vendor_published_at")}
 
 
-def _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=True, vendor_evidence_lookup=None) -> dict:
+def _sample_prediction_at(anchor_date, rule="close") -> str:
+    """增量2 P0-01：由 anchor_date + 信号生成规则推导每条样本的预测时点（Asia/Shanghai）。
+
+    不使用午夜；收盘信号取 15:00，开盘信号 09:30，或显式 "HH:MM"。返回带 +08:00 的时间串。
+    """
+    day = str(anchor_date).strip()
+    if "T" in day:
+        day = day.split("T")[0]
+    elif " " in day:
+        day = day.split(" ")[0]
+    r = str(rule or "close").lower()
+    if r == "open":
+        hhmm = "09:30:00"
+    elif ":" in r:
+        hhmm = r if r.count(":") == 2 else (r + ":00")
+    else:
+        hhmm = "15:00:00"
+    return "%sT%s+08:00" % (day, hhmm)
+
+
+def _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=True, vendor_evidence_lookup=None, prediction_at=None) -> dict:
     """原始行情快照 Strict PIT。返回 {ok, reasons, status, available_at, data_asof, fetched_at}。"""
     reasons = []
     if ds is None:
@@ -224,16 +244,20 @@ def _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=True
     data_asof = ds.get("data_asof")
     ch = ds.get("content_hash")
     avail_at = None
-    # 可获得性：A 真实 fetched_at<=cutoff；B vendor 历史 PIT/vintage（需版本ID+发布时间）
+    # P0-01：原始行情可获得时间与「样本预测时点」比较（strict 时用 prediction_at，否则回退 cutoff）
+    cmp_cutoff = prediction_at if prediction_at is not None else prediction_cutoff
     if not pv._is_missing(fetched_at):
         avail_at = fetched_at
         try:
-            if pv._to_ts(fetched_at) > pv._to_ts(prediction_cutoff, default_end_of_day=True):
-                reasons.append("source_data_fetched_after_cutoff(fetched=%s > cutoff=%s)" % (fetched_at, prediction_cutoff))
+            if pv._to_ts(fetched_at) > pv._to_ts(cmp_cutoff, default_end_of_day=True):
+                if prediction_at is not None:
+                    reasons.append("source_data_fetched_after_sample_prediction_at(fetched=%s > sample_prediction_at=%s)" % (fetched_at, cmp_cutoff))
+                else:
+                    reasons.append("source_data_fetched_after_cutoff(fetched=%s > cutoff=%s)" % (fetched_at, cmp_cutoff))
         except Exception:
             reasons.append("source_data_fetched_at_parse_fail(%s)" % fetched_at)
     else:
-        vr = _verify_vendor_vintage(ds, prediction_cutoff, lookup=vendor_evidence_lookup)
+        vr = _verify_vendor_vintage(ds, cmp_cutoff, lookup=vendor_evidence_lookup)
         avail_at = vr.get("available_at")
         reasons.extend(vr["reasons"])
     if ch is None:
@@ -275,12 +299,15 @@ def _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=True
 # ================= 逐样本特征/标签/日历 PIT =================
 def _validate_matched_sample(label, snapshot, data_snapshot, prediction_cutoff,
                              expected_feature_version, calendar_info, calendar_versions,
-                             calendar_versions_by_id=None) -> list:
+                             calendar_versions_by_id=None, sample_prediction_at=None, training_cutoff=None) -> list:
     errors = []
+    # P0-01：特征/日历按 sample_prediction_at 校验；标签成熟按 training_cutoff 校验（未提供则回退原 cutoff）
+    feat_cutoff = sample_prediction_at if sample_prediction_at is not None else prediction_cutoff
+    label_cutoff = training_cutoff if training_cutoff is not None else prediction_cutoff
     if label.get("label_status") != "mature":
         errors.append("label_not_mature(%s)" % label.get("label_status"))
     if snapshot is not None:
-        r = pv.validate_feature_snapshot_pit(snapshot, prediction_cutoff)
+        r = pv.validate_feature_snapshot_pit(snapshot, feat_cutoff)
         if not r["ok"]:
             errors.extend(r["reasons"])
         if expected_feature_version is not None:
@@ -289,13 +316,24 @@ def _validate_matched_sample(label, snapshot, data_snapshot, prediction_cutoff,
                 errors.append("feature_version_mismatch")
         if not snapshot.get("feature_values"):
             errors.append("feature_fields_missing")
-    r = pv.validate_label_availability([label], prediction_cutoff)
+    if sample_prediction_at is not None:
+        tgt = label.get("target_date")
+        if pv._is_missing(tgt):
+            errors.append("target_date_missing")
+        else:
+            try:
+                if pv._to_ts(tgt) <= pv._to_ts(sample_prediction_at):
+                    errors.append("target_date_not_after_sample_prediction_at(target=%s <= %s)" % (tgt, sample_prediction_at))
+            except Exception:
+                errors.append("target_date_parse_fail(%s)" % tgt)
+    r = pv.validate_label_availability([label], label_cutoff)
     if not r["ok"]:
         errors.extend(r["reasons"])
     r = pv.validate_calendar_authority([label], calendar_versions=calendar_versions,
-                                       calendar_info=calendar_info, prediction_cutoff=prediction_cutoff,
+                                       calendar_info=calendar_info, prediction_cutoff=feat_cutoff,
                                        calendar_versions_by_id=calendar_versions_by_id,
-                                       require_calendar_version_id=(calendar_versions_by_id is not None))
+                                       require_calendar_version_id=(calendar_versions_by_id is not None),
+                                       require_full_content_identity=(sample_prediction_at is not None))
     if not r["ok"]:
         errors.extend(r["reasons"])
     r = pv.validate_data_version_evidence(label.get("price_data_version"))
@@ -304,7 +342,7 @@ def _validate_matched_sample(label, snapshot, data_snapshot, prediction_cutoff,
     return errors
 
 
-def _make_sample(label, snapshot, data_snapshot, prediction_cutoff, errors, sd_pit=None) -> dict:
+def _make_sample(label, snapshot, data_snapshot, prediction_cutoff, errors, sd_pit=None, sample_prediction_at=None, training_cutoff=None, calendar_fetched_at=None) -> dict:
     sym = label.get("symbol"); anchor = label.get("anchor_date"); horizon = label.get("horizon")
     fsid = (snapshot or {}).get("snapshot_id"); lid = label.get("label_id")
     dssid = (data_snapshot or {}).get("snapshot_id"); fv = (snapshot or {}).get("feature_version")
@@ -315,6 +353,11 @@ def _make_sample(label, snapshot, data_snapshot, prediction_cutoff, errors, sd_p
     return {
         "sample_id": sid, "symbol": sym, "anchor_date": anchor, "horizon": horizon,
         "prediction_cutoff": str(prediction_cutoff),
+        "sample_prediction_at": sample_prediction_at,
+        "training_cutoff": (None if training_cutoff is None else str(training_cutoff)),
+        "feature_snapshot_available_at": (snapshot or {}).get("available_at"),
+        "per_feature_available_at_evidence": avail_map,
+        "calendar_fetched_at": calendar_fetched_at,
         "feature_snapshot_id": fsid, "label_id": lid, "source_data_snapshot_id": dssid,
         "feature_version": fv, "label_version": lv, "source_data_version": sdv,
         "label_status": label.get("label_status"), "target_date": label.get("target_date"),
@@ -360,20 +403,24 @@ def build_training_samples_matched(labels, snapshots, data_snapshots, *, predict
                                     horizon=None, expected_feature_version=None,
                                     calendar_info=None, calendar_versions=None,
                                     calendar_versions_by_id=None, source_data_verify_content=True,
-                                    source_data_check=True, vendor_evidence_lookup=None) -> dict:
+                                    source_data_check=True, vendor_evidence_lookup=None,
+                                    training_cutoff=None, signal_time_rule="close") -> dict:
     """逐样本匹配 + 强制 PIT（含原始行情快照 PIT）。prediction_cutoff 缺失直接拒绝。"""
     if prediction_cutoff is None or (isinstance(prediction_cutoff, str) and prediction_cutoff.strip() == ""):
         raise ValueError("prediction_cutoff 不能为空：正式训练必须提供训练截止时点")
     cand = list(labels or [])
     if horizon is not None:
         cand = [l for l in cand if str(l.get("horizon")).upper() == str(horizon).upper()]
+    strict = training_cutoff is not None
     samples, excluded = [], []
     for l in cand:
         snap, s_err = match_snapshot_for_label(l, snapshots, expected_feature_version)
         ds, d_err = match_data_snapshot_for_label(l, data_snapshots)
         parsed = _parse_pdv(l.get("price_data_version"))
+        sp_at = _sample_prediction_at(l.get("anchor_date"), signal_time_rule) if strict else None
         if source_data_check:
-            sd_pit = _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=source_data_verify_content, vendor_evidence_lookup=vendor_evidence_lookup)
+            sd_pit = _validate_source_data_pit(ds, parsed, prediction_cutoff, verify_content=source_data_verify_content,
+                                               vendor_evidence_lookup=vendor_evidence_lookup, prediction_at=sp_at)
         else:
             sd_pit = {"ok": True, "reasons": [], "status": "skipped",
                       "available_at": (ds or {}).get("fetched_at"), "data_asof": (ds or {}).get("data_asof"),
@@ -381,11 +428,18 @@ def build_training_samples_matched(labels, snapshots, data_snapshots, *, predict
         errors = list(s_err) + list(d_err)
         if snap is not None and ds is not None:
             errors += _validate_matched_sample(l, snap, ds, prediction_cutoff, expected_feature_version,
-                                               calendar_info, calendar_versions, calendar_versions_by_id)
+                                               calendar_info, calendar_versions, calendar_versions_by_id,
+                                               sample_prediction_at=sp_at, training_cutoff=training_cutoff)
         for r in sd_pit["reasons"]:
             if r not in errors:
                 errors.append(r)
-        sample = _make_sample(l, snap, ds, prediction_cutoff, errors, sd_pit)
+        cal_fa = None
+        if calendar_versions_by_id and l.get("calendar_version_id"):
+            _rec = calendar_versions_by_id.get(str(l.get("calendar_version_id")))
+            if _rec:
+                cal_fa = _rec.get("fetched_at")
+        sample = _make_sample(l, snap, ds, prediction_cutoff, errors, sd_pit,
+                              sample_prediction_at=sp_at, training_cutoff=training_cutoff, calendar_fetched_at=cal_fa)
         (samples if not errors else excluded).append(sample)
     return {
         "ok": len(samples) > 0 and len(excluded) == 0,
@@ -393,11 +447,15 @@ def build_training_samples_matched(labels, snapshots, data_snapshots, *, predict
         "expected_feature_version": expected_feature_version,
         "samples": samples, "excluded_samples": excluded, "summary": _summarize(samples, excluded, len(cand)),
         "sample_count": len(samples), "excluded_count": len(excluded), "input_count": len(cand),
+        "pit_mode": "strict_point_in_time" if strict else "legacy_single_cutoff",
+        "training_cutoff": (None if training_cutoff is None else str(training_cutoff)),
+        "strict_pit_eligible": bool(strict),
     }
 
 
 def build_training_dataset_from_store(symbol, *, prediction_cutoff, horizon=None,
-                                      expected_feature_version=None) -> dict:
+                                      expected_feature_version=None, training_cutoff=None,
+                                      signal_time_rule="close") -> dict:
     """正式训练唯一入口（repository 层强制）：全量分页读取标签，禁止静默截断（P0-02）。"""
     if prediction_cutoff is None or (isinstance(prediction_cutoff, str) and prediction_cutoff.strip() == ""):
         raise ValueError("prediction_cutoff 不能为空：正式训练必须提供训练截止时点")
@@ -428,7 +486,8 @@ def build_training_dataset_from_store(symbol, *, prediction_cutoff, horizon=None
     res = build_training_samples_matched(
         labels, snapshots, data_snapshots, prediction_cutoff=prediction_cutoff, horizon=horizon,
         expected_feature_version=expected_feature_version, calendar_info=cal_info,
-        calendar_versions=cal_versions, calendar_versions_by_id=cal_by_id, source_data_verify_content=True)
+        calendar_versions=cal_versions, calendar_versions_by_id=cal_by_id, source_data_verify_content=True,
+        training_cutoff=training_cutoff, signal_time_rule=signal_time_rule)
     res.update(audit)
     res["dataset_complete"] = True
     res["dataset_status"] = "complete"

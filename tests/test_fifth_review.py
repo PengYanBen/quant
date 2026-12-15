@@ -270,3 +270,180 @@ def test_p0_02_store_conflict_and_lookup(tmp_path, monkeypatch):
             phase1_store.save_vendor_vintage_evidence(rec2)  # 冲突不静默覆盖
     finally:
         phase1_store._inited[0] = False
+
+
+# ================= P0-01：sample_prediction_at / training_cutoff 分离（增量2） =================
+def _p01(anchor="2020-06-01", fetched="2020-05-01T00:00:00", feat_avail="2020-06-01T15:00:00+08:00",
+         label_avail="2020-06-02T15:00:00+08:00", target="2020-06-02", cal_fetched="2020-01-01T00:00:00"):
+    from app.prediction import data_versioning as dv
+    import pandas as pd
+    import numpy as np
+    days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(end=pd.Timestamp(anchor), periods=60)]
+    close = np.linspace(10, 12, len(days))
+    df = pd.DataFrame({"date": days, "open": close, "high": close * 1.01, "low": close * 0.99,
+                       "close": close, "volume": 1e6, "amount": close * 1e6, "pct_chg": 0.0})
+    df.attrs = {"source": "test", "adjust": "qfq", "data_asof": days[-1],
+                "adjust_factor_version": "af_v1", "fetched_at": fetched}
+    fields = dv.data_snapshot_fields(df)
+    pdv = dv.price_data_version(df)
+    ds = {"snapshot_id": "D1", "symbol": "600519", "content_hash": fields["content_hash"], "source": "test",
+          "adjust": "qfq", "adjust_factor_version": fields["adjust_factor_version"],
+          "schema_version": fields["schema_version"], "data_asof": fields["data_asof"],
+          "fetched_at": fields["fetched_at"], "content_json": fields["content_json"]}
+    label = {"symbol": "600519", "anchor_date": anchor, "horizon": "T+1", "label_status": "mature",
+             "target_date": target, "label_available_at": label_avail, "price_data_version": pdv,
+             "trading_calendar_version": "cv", "calendar_version_id": "cal-x",
+             "calculation_version": "v1", "label_id": "L1"}
+    snap = {"snapshot_id": "S1", "symbol": "600519", "anchor_date": anchor, "feature_version": "v2",
+            "source_data_version": pdv, "available_at": feat_avail, "feature_values": {"close": 10.0},
+            "feature_quality": {"per_feature_available_at": {"close": feat_avail}}}
+    import json as _json
+    import hashlib as _hl
+    cal_days = sorted(["2020-01-02", "2020-01-03", "2020-06-01", "2020-06-02"])
+    days_json = _json.dumps(cal_days)
+    cal_hash = _hl.sha256(_json.dumps(cal_days, separators=(",", ":")).encode("utf-8")).hexdigest()
+    cid = "cal-" + cal_hash[:16]
+    label["calendar_version_id"] = cid
+    cal_by_id = {cid: {"calendar_version_id": cid, "version": "cv", "source": "test",
+                       "coverage_start": "2018-01-01", "coverage_end": "2027-12-31", "authoritative": 1,
+                       "content_hash": cal_hash, "days_json": days_json, "fetched_at": cal_fetched}}
+    return label, snap, ds, cal_by_id
+
+
+def _p01_run(label, snap, ds, cal_by_id, training_cutoff="2028-12-31"):
+    return pt.build_training_samples_matched(
+        [label], [snap], [ds], prediction_cutoff="2028-12-31",
+        calendar_info={"source": "test", "authoritative": True}, calendar_versions=None,
+        calendar_versions_by_id=cal_by_id, source_data_check=True, training_cutoff=training_cutoff)
+
+
+def test_p0_01_fetched_after_sample_prediction_at_but_before_training_cutoff_rejected():
+    # 反例：anchor=2020-06-01, fetched=2021-01-01, training_cutoff=2028-12-31 → 必须拒绝
+    label, snap, ds, cal = _p01(fetched="2021-01-01T00:00:00")
+    r = _p01_run(label, snap, ds, cal)
+    assert r["sample_count"] == 0
+    errs = r["excluded_samples"][0]["validation_errors"]
+    assert any("source_data_fetched_after_sample_prediction_at" in e for e in errs), errs
+
+
+def test_p0_01_valid_strict_passes_with_evidence():
+    label, snap, ds, cal = _p01(fetched="2020-05-01T00:00:00")
+    r = _p01_run(label, snap, ds, cal)
+    assert r["sample_count"] == 1, r["excluded_samples"]
+    s = r["samples"][0]
+    assert s["sample_prediction_at"] == "2020-06-01T15:00:00+08:00"
+    assert s["training_cutoff"] == "2028-12-31"
+    for k in ["sample_prediction_at", "training_cutoff", "source_data_fetched_at", "source_data_available_at",
+              "feature_snapshot_available_at", "per_feature_available_at_evidence", "calendar_fetched_at",
+              "label_available_at", "pit_validation_status", "validation_errors"]:
+        assert k in s, k
+
+
+def test_p0_01_feature_after_sample_prediction_rejected():
+    label, snap, ds, cal = _p01(fetched="2020-05-01T00:00:00", feat_avail="2020-08-01T00:00:00+08:00")
+    r = _p01_run(label, snap, ds, cal)
+    assert r["sample_count"] == 0
+
+
+def test_p0_01_calendar_fetched_after_sample_prediction_rejected():
+    label, snap, ds, cal = _p01(fetched="2020-05-01T00:00:00", cal_fetched="2021-01-01T00:00:00")
+    r = _p01_run(label, snap, ds, cal)
+    assert r["sample_count"] == 0
+
+
+def test_p0_01_label_after_training_cutoff_rejected():
+    label, snap, ds, cal = _p01(fetched="2020-05-01T00:00:00", label_avail="2029-06-01T15:00:00+08:00")
+    r = _p01_run(label, snap, ds, cal)
+    assert r["sample_count"] == 0
+
+
+def test_p0_01_target_not_after_sample_prediction_rejected():
+    label, snap, ds, cal = _p01(fetched="2020-05-01T00:00:00", target="2020-06-01")
+    r = _p01_run(label, snap, ds, cal)
+    assert r["sample_count"] == 0
+    assert any("target_date_not_after_sample_prediction_at" in e for e in r["excluded_samples"][0]["validation_errors"])
+
+
+def test_p0_01_legacy_mode_not_marked_strict():
+    label, snap, ds, cal = _p01(fetched="2021-01-01T00:00:00")  # 晚于 anchor 但早于 cutoff 2028
+    r = pt.build_training_samples_matched(
+        [label], [snap], [ds], prediction_cutoff="2028-12-31",
+        calendar_info={"source": "test", "authoritative": True}, calendar_versions=None,
+        calendar_versions_by_id=cal, source_data_check=True)  # 不传 training_cutoff → legacy
+    assert r["pit_mode"] == "legacy_single_cutoff" and r["strict_pit_eligible"] is False
+
+
+
+# ================= P1-01：交易日历内容身份（增量2） =================
+def _cal_ident(days, cid=None, ch=None):
+    import json as _json
+    import hashlib as _hl
+    dl = sorted(days)
+    dj = _json.dumps(dl)
+    h = _hl.sha256(_json.dumps(dl, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return {"calendar_version_id": cid or ("cal-" + h[:16]), "version": "cv", "source": "test",
+            "coverage_start": "2018-01-01", "coverage_end": "2027-12-31", "authoritative": 1,
+            "content_hash": ch if ch is not None else h, "days_json": dj, "fetched_at": "2020-01-01T00:00:00"}, h
+
+
+def _cal_label(cid):
+    return {"symbol": "600519", "anchor_date": "2020-06-01", "horizon": "T+1", "label_status": "mature",
+            "target_date": "2020-06-02", "trading_calendar_version": "cv", "calendar_version_id": cid,
+            "price_data_version": "2020-12-01|test|qfq|content=" + "a" * 64}
+
+
+def _vca(rec, cid, require=True):
+    from app.prediction import pit_validation as pv
+    return pv.validate_calendar_authority([_cal_label(cid)], calendar_versions_by_id={cid: rec},
+                                          require_calendar_version_id=True,
+                                          require_full_content_identity=require)
+
+
+def test_p1_01_full_identity_ok():
+    rec, h = _cal_ident(["2020-01-02", "2020-01-03"])
+    cid = "cal-" + h[:16]
+    r = _vca(rec, cid)
+    assert r["ok"], r["reasons"]
+
+
+def test_p1_01_hash_vs_days_json_mismatch_rejected():
+    rec, h = _cal_ident(["2020-01-02", "2020-01-03"])
+    rec["content_hash"] = "b" * 64  # 与 days_json 重算不一致
+    cid = "cal-" + h[:16]
+    r = _vca(rec, cid)
+    assert not r["ok"] and any("calendar_content_hash_mismatch" in x for x in r["reasons"])
+
+
+def test_p1_01_id_hash_binding_mismatch_rejected():
+    rec, h = _cal_ident(["2020-01-02", "2020-01-03"])
+    wrong_cid = "cal-" + ("0" * 16)  # 与内容 hash 不绑定
+    rec["calendar_version_id"] = wrong_cid
+    r = _vca(rec, wrong_cid)
+    assert not r["ok"] and any("calendar_version_id_hash_binding_mismatch" in x for x in r["reasons"])
+
+
+def test_p1_01_missing_days_json_rejected_in_strict():
+    rec, h = _cal_ident(["2020-01-02"])
+    rec["days_json"] = None
+    cid = rec["calendar_version_id"]
+    r = _vca(rec, cid)
+    assert not r["ok"] and any("calendar_days_json_missing" in x or "calendar_content_hash_missing" in x
+                               for x in r["reasons"])
+
+
+def test_p1_01_same_source_version_diff_content_distinct(tmp_path, monkeypatch):
+    from app.prediction import config as pcfg
+    monkeypatch.setattr(pcfg, "PREDICTION_DB_PATH", str(tmp_path / "cal.db"))
+    phase1_store._inited[0] = False
+    phase1_store.init_phase1_tables()
+    try:
+        rec1, h1 = _cal_ident(["2020-01-02"])
+        rec2, h2 = _cal_ident(["2020-01-02", "2020-01-03"])  # 同 source_version('cv','test')，不同内容
+        rec1["version"] = "cv"; rec2["version"] = "cv"
+        c1 = phase1_store.save_calendar_version(rec1)
+        c2 = phase1_store.save_calendar_version(rec2)
+        assert c1 != c2
+        m = phase1_store.calendar_versions_by_id()
+        assert c1 in m and c2 in m  # 两版本均保留
+    finally:
+        phase1_store._inited[0] = False
