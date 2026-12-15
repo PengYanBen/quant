@@ -43,13 +43,15 @@ def _load_df(symbol):
 
 
 def _save_data_snapshot(df, symbol=""):
-    """P0-2：把行情内容级元数据落库（含 content_hash）。"""
+    """Gate C P1-04：落库不可变行情快照（完整 OHLCV 内容 + 全精度 hash + 来源/复权版本）。"""
     fields = dv.data_snapshot_fields(df)
     return phase1_store.save_data_snapshot_metadata(
         str(symbol), fields["source"], fields["adjust"], fields["data_asof"],
         fields["content_hash"], content_hash=fields["content_hash"], row_count=fields["row_count"],
         date_min=fields["date_min"], date_max=fields["date_max"],
-        schema_version=fields["schema_version"], fetched_at=fields["fetched_at"])
+        schema_version=fields["schema_version"], fetched_at=fields["fetched_at"],
+        content_json=fields.get("content_json"), source_version=fields.get("source_version"),
+        adjust_method=fields.get("adjust_method"), adjust_factor_version=fields.get("adjust_factor_version"))
 
 
 # ---------------- Feature Snapshots ----------------
@@ -75,12 +77,7 @@ async def build_feature_snapshot(body: FeatureSnapshotReq):
         snap = feature_snapshot.build_snapshot(body.symbol, df, anchor_date=body.anchor_date,
                                                feature_version=body.feature_version)
         sid = phase1_store.save_feature_snapshot(snap)
-        fields = dv.data_snapshot_fields(df)
-        phase1_store.save_data_snapshot_metadata(
-            body.symbol, fields["source"], fields["adjust"], fields["data_asof"], fields["content_hash"],
-            content_hash=fields["content_hash"], row_count=fields["row_count"],
-            date_min=fields["date_min"], date_max=fields["date_max"],
-            schema_version=fields["schema_version"], fetched_at=fields["fetched_at"])
+        _save_data_snapshot(df, body.symbol)
         return {"ok": True, "snapshot_id": sid, "snapshot": snap}
     except ValueError as e:
         return _err(400, str(e))

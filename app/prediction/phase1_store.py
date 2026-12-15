@@ -80,12 +80,20 @@ def init_phase1_tables() -> None:
             snapshot_id TEXT PRIMARY KEY, symbol TEXT, source TEXT, adjust TEXT,
             data_asof TEXT, fingerprint TEXT, created REAL,
             content_hash TEXT, row_count INTEGER, date_min TEXT, date_max TEXT,
-            schema_version TEXT, fetched_at TEXT)""")
-        # P0-2 增量迁移：旧库补列
+            schema_version TEXT, fetched_at TEXT,
+            content_json TEXT, source_version TEXT, adjust_method TEXT, adjust_factor_version TEXT)""")
+        # P0-2 / Gate C 增量迁移：旧库补列
         _ensure_columns(c, "data_snapshot_metadata", [
             ("content_hash", "TEXT"), ("row_count", "INTEGER"), ("date_min", "TEXT"),
             ("date_max", "TEXT"), ("schema_version", "TEXT"), ("fetched_at", "TEXT"),
+            ("content_json", "TEXT"), ("source_version", "TEXT"),
+            ("adjust_method", "TEXT"), ("adjust_factor_version", "TEXT"),
         ])
+        # Gate C P1-05：不可变交易日历版本记录（内容 hash 为标识，INSERT OR IGNORE 不覆盖历史）
+        c.execute("""CREATE TABLE IF NOT EXISTS calendar_version_records(
+            calendar_version_id TEXT PRIMARY KEY, version TEXT, source TEXT, source_version TEXT,
+            coverage_start TEXT, coverage_end TEXT, authoritative INTEGER, content_hash TEXT,
+            days_json TEXT, fetched_at TEXT, created REAL)""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_fs_sym_date ON feature_snapshots(symbol, anchor_date)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_mhl_sym_date ON multi_horizon_labels(symbol, anchor_date)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_mhl_status ON multi_horizon_labels(label_status, horizon)")
@@ -300,19 +308,48 @@ def label_maturity_summary(symbol=None) -> dict:
 
 # ---------------- calendar / data snapshot metadata ----------------
 def save_calendar_version(info: dict) -> str:
+    """Gate C P1-05：以内容 hash 生成不可变 calendar_version_id，INSERT OR IGNORE（不覆盖历史）。"""
     _ensure()
     ver = str(info.get("version") or info.get("source") or "unknown")
+    days = info.get("days")
+    days_json = json.dumps(sorted(days)) if days else info.get("days_json")
+    content_hash = info.get("content_hash")
+    if not content_hash:
+        content_hash = hashlib.sha256((str(days_json) + "|" + ver + "|" + str(info.get("source"))).encode("utf-8")).hexdigest()
+    cvid = info.get("calendar_version_id") or ("cal-" + content_hash[:16])
     with _lock, _conn() as c:
-        c.execute("INSERT OR REPLACE INTO calendar_versions(version,source,coverage_start,coverage_end,authoritative,created) "
-                  "VALUES(?,?,?,?,?,?)",
-                  (ver, info.get("source"), info.get("coverage_start"), info.get("coverage_end"),
-                   int(bool(info.get("authoritative"))), time.time()))
-    return ver
+        c.execute("INSERT OR IGNORE INTO calendar_version_records(calendar_version_id,version,source,source_version,"
+                  "coverage_start,coverage_end,authoritative,content_hash,days_json,fetched_at,created) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                  (cvid, ver, info.get("source"), info.get("source_version") or ver,
+                   info.get("coverage_start"), info.get("coverage_end"),
+                   int(bool(info.get("authoritative"))), content_hash, days_json,
+                   info.get("fetched_at"), time.time()))
+        try:
+            c.execute("INSERT OR IGNORE INTO calendar_versions(version,source,coverage_start,coverage_end,authoritative,created) "
+                      "VALUES(?,?,?,?,?,?)",
+                      (ver, info.get("source"), info.get("coverage_start"), info.get("coverage_end"),
+                       int(bool(info.get("authoritative"))), time.time()))
+        except Exception:
+            pass
+    return cvid
 
 
 def calendar_versions_map() -> dict:
-    """P1-1：返回 {version: {source, coverage_start, coverage_end, authoritative}}。"""
+    """返回 {version: record}。优先不可变 records（按 created 升序，同 version 取最新），否则回退旧表。"""
     _ensure()
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT calendar_version_id,version,source,source_version,coverage_start,coverage_end,"
+                         "authoritative,content_hash,days_json,fetched_at,created "
+                         "FROM calendar_version_records ORDER BY created").fetchall()
+    if rows:
+        cols = ["calendar_version_id", "version", "source", "source_version", "coverage_start",
+                "coverage_end", "authoritative", "content_hash", "days_json", "fetched_at", "created"]
+        out = {}
+        for r in rows:
+            d = dict(zip(cols, r)); d["authoritative"] = int(d.get("authoritative") or 0)
+            out[str(d["version"])] = d
+        return out
     with _lock, _conn() as c:
         rows = c.execute("SELECT version,source,coverage_start,coverage_end,authoritative "
                          "FROM calendar_versions").fetchall()
@@ -326,16 +363,20 @@ def get_calendar_version(version):
 
 def save_data_snapshot_metadata(symbol, source, adjust, data_asof, fingerprint, *,
                                 content_hash=None, row_count=None, date_min=None, date_max=None,
-                                schema_version=None, fetched_at=None) -> str:
-    """落库数据快照元数据（P0-2：含内容 hash；快照 id 引用 content_hash，内容修订即新增行）。"""
+                                schema_version=None, fetched_at=None, content_json=None,
+                                source_version=None, adjust_method=None,
+                                adjust_factor_version=None) -> str:
+    """落库不可变行情快照（Gate C P1-04：保存完整 OHLCV 内容 + 全精度 hash）。"""
     _ensure()
     sid = _det_id(["dsm", symbol, source, adjust, data_asof, fingerprint, content_hash])
     with _lock, _conn() as c:
         c.execute("INSERT OR IGNORE INTO data_snapshot_metadata(snapshot_id,symbol,source,adjust,data_asof,"
-                  "fingerprint,created,content_hash,row_count,date_min,date_max,schema_version,fetched_at) "
-                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  "fingerprint,created,content_hash,row_count,date_min,date_max,schema_version,fetched_at,"
+                  "content_json,source_version,adjust_method,adjust_factor_version) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (sid, symbol, source, adjust, data_asof, fingerprint, time.time(),
-                   content_hash, row_count, date_min, date_max, schema_version, fetched_at))
+                   content_hash, row_count, date_min, date_max, schema_version, fetched_at,
+                   content_json, source_version, adjust_method, adjust_factor_version))
     return sid
 
 
@@ -351,4 +392,146 @@ def list_data_snapshots(symbol=None, limit=200) -> list:
                          args + [limit]).fetchall()
     cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
             "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at"]
+    return [dict(zip(cols, r)) for r in rows]
+
+
+# ================= Gate A（P0-01）：逐样本匹配查询 =================
+# 说明：训练样本必须逐条匹配「同 symbol + 同 anchor_date + 同 source_data_version」的特征快照，
+# 禁止用一条最新快照复用于多个历史 anchor。以下查询不做分页限制，避免 >200 条时遗漏历史记录。
+
+_FS_COLS = ["snapshot_id", "symbol", "anchor_date", "feature_version", "feature_schema_version",
+            "source_data_version", "source_timestamp", "available_at", "feature_values",
+            "feature_quality", "missing_feature_count", "computed_at", "created"]
+
+
+def list_all_feature_snapshots(symbol=None) -> list:
+    """返回全部特征快照（无分页上限）。确定性排序，供训练样本逐条匹配。"""
+    _ensure()
+    where, args = [], []
+    if symbol:
+        where.append("symbol=?"); args.append(str(symbol))
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT %s FROM feature_snapshots%s ORDER BY symbol, anchor_date, "
+                         "feature_version, source_data_version, snapshot_id"
+                         % (",".join(_FS_COLS), wsql), args).fetchall()
+    return [_row_to_snapshot(r) for r in rows]
+
+
+def find_feature_snapshots(symbol, anchor_date, source_data_version=None, feature_version=None) -> list:
+    """按 (symbol, anchor_date[, source_data_version][, feature_version]) 查询匹配快照，确定性排序。"""
+    _ensure()
+    where = ["symbol=?", "anchor_date=?"]
+    args = [str(symbol), str(anchor_date)]
+    if source_data_version is not None:
+        where.append("source_data_version=?"); args.append(str(source_data_version))
+    if feature_version is not None:
+        where.append("feature_version=?"); args.append(str(feature_version))
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT %s FROM feature_snapshots WHERE %s ORDER BY snapshot_id"
+                         % (",".join(_FS_COLS), " AND ".join(where)), args).fetchall()
+    return [_row_to_snapshot(r) for r in rows]
+
+
+def list_all_data_snapshots(symbol=None) -> list:
+    """返回全部行情快照元数据（无分页上限）。"""
+    _ensure()
+    where, args = [], []
+    if symbol:
+        where.append("symbol=?"); args.append(str(symbol))
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created,"
+                         "content_hash,row_count,date_min,date_max,schema_version,fetched_at "
+                         "FROM data_snapshot_metadata" + wsql + " ORDER BY snapshot_id", args).fetchall()
+    cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
+            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at"]
+    return [dict(zip(cols, r)) for r in rows]
+
+
+def get_data_snapshot(snapshot_id):
+    _ensure()
+    with _lock, _conn() as c:
+        r = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created,"
+                      "content_hash,row_count,date_min,date_max,schema_version,fetched_at "
+                      "FROM data_snapshot_metadata WHERE snapshot_id=?", (snapshot_id,)).fetchone()
+    if not r:
+        return None
+    cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
+            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at"]
+    return dict(zip(cols, r))
+
+
+def find_data_snapshot_by_content(symbol, content_hash) -> dict | None:
+    """按 symbol + content_hash（完整或前缀）查行情快照；多个命中时取 snapshot_id 最小者（确定性）。"""
+    _ensure()
+    ch = str(content_hash or "")
+    if not ch:
+        return None
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created,"
+                         "content_hash,row_count,date_min,date_max,schema_version,fetched_at "
+                         "FROM data_snapshot_metadata WHERE symbol=? AND content_hash LIKE ? "
+                         "ORDER BY snapshot_id", (str(symbol), ch + "%")).fetchall()
+    if not rows:
+        return None
+    cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
+            "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at"]
+    return dict(zip(cols, rows[0]))
+
+
+# ================= Gate C（P1-04/P1-05）：不可变快照与日历重建 =================
+def get_data_snapshot_content(snapshot_id):
+    """返回行情快照完整内容与元数据（含 content_json）。"""
+    _ensure()
+    with _lock, _conn() as c:
+        r = c.execute("SELECT snapshot_id,symbol,content_json,content_hash,source_version,adjust_method,"
+                      "adjust_factor_version,data_asof,fetched_at,schema_version FROM data_snapshot_metadata "
+                      "WHERE snapshot_id=?", (snapshot_id,)).fetchone()
+    if not r:
+        return None
+    cols = ["snapshot_id", "symbol", "content_json", "content_hash", "source_version",
+            "adjust_method", "adjust_factor_version", "data_asof", "fetched_at", "schema_version"]
+    return dict(zip(cols, r))
+
+
+def reconstruct_snapshot_df(snapshot_id):
+    """从不可变快照重建原始 OHLCV DataFrame（用于历史重建/校验）。"""
+    from . import data_versioning as dv
+    meta = get_data_snapshot_content(snapshot_id)
+    if not meta or not meta.get("content_json"):
+        return None
+    return dv.df_from_content_json(meta["content_json"])
+
+
+def get_calendar_version_by_id(cvid):
+    _ensure()
+    with _lock, _conn() as c:
+        r = c.execute("SELECT calendar_version_id,version,source,source_version,coverage_start,coverage_end,"
+                      "authoritative,content_hash,days_json,fetched_at,created FROM calendar_version_records "
+                      "WHERE calendar_version_id=?", (cvid,)).fetchone()
+    if not r:
+        return None
+    cols = ["calendar_version_id", "version", "source", "source_version", "coverage_start",
+            "coverage_end", "authoritative", "content_hash", "days_json", "fetched_at", "created"]
+    d = dict(zip(cols, r)); d["authoritative"] = int(d.get("authoritative") or 0)
+    return d
+
+
+def reconstruct_calendar_days(cvid):
+    """按 calendar_version_id 重建交易日序列。"""
+    rec = get_calendar_version_by_id(cvid)
+    if not rec or not rec.get("days_json"):
+        return None
+    return json.loads(rec["days_json"])
+
+
+def list_calendar_version_records() -> list:
+    _ensure()
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT calendar_version_id,version,source,coverage_start,coverage_end,"
+                         "authoritative,content_hash,fetched_at,created FROM calendar_version_records "
+                         "ORDER BY created").fetchall()
+    cols = ["calendar_version_id", "version", "source", "coverage_start", "coverage_end",
+            "authoritative", "content_hash", "fetched_at", "created"]
     return [dict(zip(cols, r)) for r in rows]

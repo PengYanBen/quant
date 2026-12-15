@@ -121,14 +121,33 @@ def is_authoritative() -> bool:
     return _ensure_loaded()["source"] in _AUTHORITATIVE_SOURCES
 
 
+def _calendar_content_hash(days) -> str:
+    import json as _j
+    import hashlib as _hl
+    return _hl.sha256(_j.dumps(sorted(days), separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def all_trading_days() -> list:
+    """返回当前日历全部交易日（升序），供不可变落库/重建。"""
+    return list(_ensure_loaded()["days"] or [])
+
+
 def calendar_info() -> dict:
+    """Gate C P1-05：返回含内容 hash / calendar_version_id 的日历身份；未知抓取时间置 None。"""
     c = _ensure_loaded()
+    days = c["days"] or []
+    ch = _calendar_content_hash(days)
     return {
         "source": c["source"],
         "version": c["version"],
+        "source_version": c["version"] or c["source"],
         "coverage_start": c["coverage_start"],
         "coverage_end": c["coverage_end"],
         "authoritative": c["source"] in _AUTHORITATIVE_SOURCES,
+        "content_hash": ch,
+        "calendar_version_id": "cal-" + ch[:16],
+        "fetched_at": None,   # 真实抓取时间不可证 → None
+        "days": days,
     }
 
 

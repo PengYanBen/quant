@@ -1,20 +1,13 @@
-"""行情数据版本化（P0-2）：把「来源元数据」与「内容级指纹」拆开。
+"""行情数据版本化 + 不可变行情快照（Gate C · P1-04）。
 
-背景（审查报告 P0-2）：
-  旧 ``price_data_version`` 仅由 ``data_asof | source | adjust`` 拼接，例如
-  ``2026-12-10|eastmoney|qfq``，不含实际 OHLCV 内容 hash。若供应商修订了历史 K 线，
-  但 asof/source/adjust 未变，则版本号不变、标签唯一键不变、``INSERT OR IGNORE`` 会
-  保留旧标签，导致历史特征/收益标签无法复现、污染训练与 OOS。
+第二轮审查整改：
+- 除 content_hash 外，**保存完整 OHLCV 内容**（full_content_json），使历史行情可重建。
+- Hash 基于**完整精度**（repr(float)，不用 round(6) 掩盖修订）+ schema/复权规则版本一起入 hash，
+  只有真正相同内容才得到相同 hash。
+- `fetched_at` 必须是真实抓取时间；未知则 None（**不再用 data_asof 代替**）。
+- 相同内容 → 相同 (content_hash / snapshot_id)；任一行情修订 → 新 hash / 新 snapshot，不覆盖旧快照。
 
-本模块提供：
-  - ``content_hash(df)``：对规范化后的 OHLCV 内容计算 SHA-256（稳定、可复现）。
-  - ``source_version(df)``：来源元数据版本（asof|source|adjust）。
-  - ``price_data_version(df)``：source_version + content_hash，供标签/快照唯一键引用。
-  - ``data_snapshot_fields(df)``：data_snapshot_metadata 需要的完整字段。
-
-约定：
-  - 浮点统一 round 到 6 位（够精度且稳定）；NaN/Inf 归一为 None。
-  - 行按 date 升序；字段集合固定，避免列顺序/缺列造成 hash 漂移。
+仍提供 `source_version` / `price_data_version`（标签/特征快照唯一键引用）。
 """
 from __future__ import annotations
 
@@ -23,13 +16,12 @@ import json
 
 import pandas as pd
 
-CONTENT_VERSION = "ohlcv_content_v1"
+CONTENT_VERSION = "ohlcv_content_v2"
 _PRICE_FIELDS = ("open", "high", "low", "close", "volume", "amount", "pct_chg")
-_PRECISION = 6
 
 
 def _norm(v):
-    """把单元格规范化为可比对、可稳定序列化的值。"""
+    """完整精度规范化：用 repr(float)（最短可往返表示），不做精度截断。"""
     if v is None:
         return None
     try:
@@ -38,7 +30,18 @@ def _norm(v):
         return str(v)
     if f != f or f in (float("inf"), float("-inf")):  # NaN / Inf
         return None
-    return round(f, _PRECISION)
+    return repr(f)
+
+
+def _header(df) -> dict:
+    attrs = dict(getattr(df, "attrs", {}) or {})
+    return {
+        "schema_version": CONTENT_VERSION,
+        "source": str(attrs.get("source", "unknown")),
+        "adjust": str(attrs.get("adjust", "unknown")),
+        "adjust_factor_version": str(attrs.get("adjust_factor_version", "unknown")),
+        "data_asof": attrs.get("data_asof"),
+    }
 
 
 def _sorted_dates(df) -> pd.DataFrame:
@@ -50,18 +53,13 @@ def _sorted_dates(df) -> pd.DataFrame:
 
 
 def content_hash(df) -> str:
-    """对规范化后的行情内容计算 SHA-256（同一内容→同一 hash；任一价格修订→hash 改变）。"""
+    """完整内容 SHA-256：OHLCV 全精度 + schema 版本 + 复权/来源规则版本 一起入 hash。"""
     d = _sorted_dates(df)
-    attrs = dict(getattr(df, "attrs", {}) or {})
-    adjust = str(attrs.get("adjust", "unknown"))
-    source = str(attrs.get("source", "unknown"))
     rows = []
     for _, r in d.iterrows():
-        row = [r["date"]]
-        row.extend(_norm(r.get(c)) for c in _PRICE_FIELDS)
-        row.extend([adjust, source])
-        rows.append(row)
-    payload = json.dumps(rows, sort_keys=False, separators=(",", ":"), default=str)
+        rows.append([r["date"]] + [_norm(r.get(c)) for c in _PRICE_FIELDS])
+    payload = json.dumps({"header": _header(df), "rows": rows}, sort_keys=True,
+                         separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -82,18 +80,53 @@ def price_data_version(df) -> str:
     return "%s|content=%s" % (source_version(df), content_hash(df)[:32])
 
 
+def full_content_json(df) -> str:
+    """确定性序列化完整 OHLCV 内容（含 header），用于不可变快照落库与历史重建。"""
+    d = _sorted_dates(df)
+    rows = []
+    for _, r in d.iterrows():
+        row = {"date": r["date"]}
+        for c in _PRICE_FIELDS:
+            v = r.get(c)
+            if v is None or (isinstance(v, float) and v != v):
+                row[c] = None
+            else:
+                try:
+                    row[c] = float(v)
+                except (TypeError, ValueError):
+                    row[c] = v
+        rows.append(row)
+    return json.dumps({"header": _header(df), "rows": rows}, ensure_ascii=False,
+                      separators=(",", ":"), sort_keys=True)
+
+
+def df_from_content_json(content_json) -> pd.DataFrame:
+    """从 full_content_json 重建 DataFrame（含 attrs），用于历史行情重建/校验。"""
+    obj = json.loads(content_json)
+    df = pd.DataFrame(obj["rows"])
+    hdr = obj.get("header", {})
+    df.attrs = {"source": hdr.get("source"), "adjust": hdr.get("adjust"),
+                "adjust_factor_version": hdr.get("adjust_factor_version"),
+                "data_asof": hdr.get("data_asof"), "schema_version": hdr.get("schema_version")}
+    return df
+
+
 def data_snapshot_fields(df) -> dict:
-    """data_snapshot_metadata 落库所需字段（含内容 hash、行数、日期范围、schema 版本）。"""
+    """data_snapshot_metadata 落库所需字段（含内容、hash、日期范围、schema/复权版本）。"""
     d = _sorted_dates(df)
     attrs = dict(getattr(df, "attrs", {}) or {})
     return {
         "source": attrs.get("source", "unknown"),
         "adjust": attrs.get("adjust", "unknown"),
+        "adjust_method": attrs.get("adjust", "unknown"),
+        "adjust_factor_version": attrs.get("adjust_factor_version"),
+        "source_version": source_version(df),
         "data_asof": attrs.get("data_asof"),
-        "fetched_at": attrs.get("fetched_at") or attrs.get("data_asof"),
+        "fetched_at": attrs.get("fetched_at"),          # 真实抓取时间；未知=None（不用 asof 代替）
         "content_hash": content_hash(df),
         "row_count": int(len(d)),
         "date_min": (d["date"].iloc[0] if len(d) else None),
         "date_max": (d["date"].iloc[-1] if len(d) else None),
         "schema_version": CONTENT_VERSION,
+        "content_json": full_content_json(df),
     }

@@ -65,7 +65,10 @@ def test_solve_buy_range_feasible():
     assert r["feasible"] is True
     assert r["buy_high"] <= 100 + 1e-9
     assert r["net_return"] >= 0.03 - 1e-6
-    assert r["buy_low"] <= r["buy_high"]
+    # P1-01：无可靠入场依据 → buy_low 必须为 None，不得用 P10 填充
+    assert r["buy_low"] is None
+    assert r["entry_range_status"] == "insufficient_evidence"
+    assert r["stop_ref"] is not None and r["stop_ref"] < r["buy_high"]
 
 
 def test_solve_buy_range_infeasible():
@@ -77,31 +80,28 @@ def test_solve_buy_range_infeasible():
 
 # ================= 审查报告 P1-3 / P1-4 / P1-5 =================
 
-def test_P1_3_buy_low_independent_from_stop_ref():
-    """P1-3：buy_low 与 stop_ref 是两个独立计算——buy_low 由 P10 求得、随 P10 变化，
-    而 stop_ref 与 P10 无关；二者不得被强行绑定为同一值。"""
+def test_P1_3_buy_low_null_and_stop_ref_independent():
+    """P1-01：buy_low 无可靠依据必须为 None；stop_ref 独立计算（P10 只影响情景不改 stop_ref）。"""
     base = dict(p0=100, p50=110, r_min=0.03, dd_max_ratio=0.08, vol_h=0.03,
                 alpha=1.5, rr_min=1.2, min_stop_dist=0.03)
     r1 = F.solve_buy_range(p10=90, **base)
-    r2 = F.solve_buy_range(p10=80, **base)      # 仅改 P10
+    r2 = F.solve_buy_range(p10=80, **base)
     assert r1["feasible"] and r2["feasible"]
-    # P10 变化 → buy_low 变化，stop_ref 不变（stop_ref 不依赖 P10）
-    assert r1["buy_low"] != r2["buy_low"]
+    assert r1["buy_low"] is None and r2["buy_low"] is None
+    assert r1["entry_range_status"] == "insufficient_evidence"
+    # stop_ref 与 P10 无关（仅由买入价/波动/最大亏损决定）
     assert r1["stop_ref"] == r2["stop_ref"]
-    # buy_low 由 P10 求得：= min(buy_high, P10)
-    assert abs(r1["buy_low"] - min(r1["buy_high"], 90)) < 1e-6
-    # buy_low 与 stop_ref 是两个独立结果，不得相等（此处故意选不同值的数据）
-    assert r1["buy_low"] != r1["stop_ref"]
+    # P10 只影响悲观情景终点价
+    assert r1["scenarios"]["bearish"]["terminal_price"] != r2["scenarios"]["bearish"]["terminal_price"]
 
 
-def test_P1_3_missing_p10_returns_partial():
-    """P1-3：缺 P10 时不得用 stop_ref 填充 buy_low，应 buy_low=None + partial_or_na。"""
+def test_P1_3_missing_p10_entry_range_insufficient():
+    """P1-3：缺 P10 时不得用 stop_ref 填充 buy_low，应 buy_low=None + insufficient_evidence。"""
     r = F.solve_buy_range(p0=100, p50=110, p10=None, r_min=0.03, dd_max_ratio=0.08,
                           vol_h=0.03, alpha=1.5, rr_min=1.2, min_stop_dist=0.03)
     if r["feasible"]:
         assert r["buy_low"] is None
-        assert r["decision_status"] == "partial_or_na"
-        assert r["reason"] == "entry_lower_bound_not_established"
+        assert r["entry_range_status"] == "insufficient_evidence"
 
 
 def test_P1_4_min_commission_raises_small_order_cost():

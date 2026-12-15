@@ -147,6 +147,8 @@ def validate_calendar_authority(labels, calendar_versions=None, calendar_info=No
             if info is None:
                 reasons.append("calendar_version_missing(%s)" % ver)
                 continue
+            if info.get("coverage_start") in (None, "") or info.get("coverage_end") in (None, ""):
+                reasons.append("calendar_coverage_missing(%s)" % ver)
             if not int(info.get("authoritative") or 0):
                 reasons.append("calendar_version_not_authoritative(%s)" % ver)
             tgt = l.get("target_date")
