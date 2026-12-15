@@ -152,3 +152,13 @@ CI：`.github/workflows/ci.yml`。测试：`tests/`。
 - 预测记录追溯兑现：✅（mh_predictions ↔ mh_outcomes）。
 
 > **不可证明严格 PIT 完整可靠**：因缺逐特征可用时间快照与财务/新闻披露时间，严格 PIT 目前仅对「价格/技术特征」链路成立，对扩展数据源不成立——需在后续阶段补齐证据链，不得宣称已完整可靠。
+
+
+---
+
+## 8. Phase 1 进展更新（2026-12-15，基准 SHA 3f9e960）
+
+- **Layer 1 已补齐关键地基（部分）**：新增 `app/prediction/label_engine.py`（六周期标签 + 成熟度 + 停牌分状态）、`feature_snapshot.py`（特征快照 + 逐特征 available_at + 版本不可变）、`pit_validation.py`（D1–D8 校验原语）、`phase1_store.py`（`feature_snapshots`/`multi_horizon_labels`/`calendar_versions`/`data_snapshot_metadata` 四表迁移）、`phase1_api.py`（build/list/pit 等 API）。测试新增 40 项，全量 132 passed。
+- **P0-2（多周期训练型模型）仍开放**：本轮只做「标签地基」，未做 Ridge/LGBM/XGB/ARIMA 的六周期训练；但 `multi_horizon_labels`（仅 mature 可训练）已为 Phase 2 就绪。
+- **P1-4（feature_snapshots/逐特征可用时间）部分完成**：价格/技术特征 available_at 已落库；财务/新闻特征未接入，PIT 证据仍限价格链。
+- 详见 `docs/PHASE1_IMPLEMENTATION_REPORT.md`。

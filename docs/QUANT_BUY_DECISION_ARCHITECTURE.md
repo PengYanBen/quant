@@ -131,3 +131,12 @@ P_buy_max = P50·(1 - c_sell) / [ (1 + r_min)·(1 + c_buy) ]
 - **复用**：`multi_horizon` 六周期经验分布（作为 Historical Baseline）、`calibration/conformal`、`walk_forward` 点/分位指标、`mh_predictions/mh_outcomes`（预测记录与兑现）、`trading_calendar`、`trading_rules`、`data_adapter` 数据门禁、`repository` 任务/进度机制。
 - **新增**：Ridge、多周期训练型模型、OOS 权重、买入决策引擎、模型诊断、策略回测、相关表与 API、五标签页前端。
 - **不改动/不破坏**：既有 `statistical_mc` 主结果与既有 API 契约保持向后兼容，新能力以**新增**方式叠加。
+
+
+---
+
+## 7. Phase 1 交付更新（2026-12-15）
+
+- Layer 1 数据流不变量正式落地：`feature_snapshots` 记录每次预测当时使用的特征与逐特征 `available_at`；`multi_horizon_labels` 记录每周期标签的目标交易日、价格来源、成熟状态与数据版本。
+- PIT 门禁可执行：`strict_pit_eligible()` 综合校验特征可用时间/标签成熟/版本一致/数据版本证据/模式，不合格拒绝进入严格流程。
+- 买入价格数学（§4 摘要）在 `app/prediction/decision/formulas.py` 以纯函数实现并测试（数学层，未实现引擎），详见 `BUY_DECISION_ENGINE_SPEC.md` §11。

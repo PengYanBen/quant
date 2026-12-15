@@ -127,3 +127,38 @@ stop_ref ≈ P_buy·(1 - max(dd_max, alpha·vol_h))     # vol_h 为持有期条�
 - N/A 七条门禁各有触发用例。
 - 买入区间/止损/风险收益比均可追溯计算依据；无「固定折扣」实现。
 - 前端调整目标周期/最低净收益/成本/风险约束后**重新请求后端计算**（非仅改文字）。
+
+
+---
+
+## 11. Phase 1 修订：§9 净风险收益比 / 止损约束 / 买入区间（数学层，未实现引擎）
+
+> 本节为对 §2–§5 数学规格的**修正**，并提供可执行纯函数与数学测试（`app/prediction/decision/formulas.py`、`tests/test_buy_decision_math.py`）。**不实现完整买入决策引擎。**
+
+### 11.1 净风险收益比（修正 §2 的 gross RR）
+不再使用 `(P50 - P_buy)/(P_buy - P_stop)` 的 **gross** 口径。改为基于净额：
+```
+buy_cost(b)   = b·(1 + fee_buy + transfer + slippage) + fixed_buy
+sell_net(s)   = s·(1 - fee_sell - stamp_sell - slippage) - fixed_sell
+gross_return(b,s) = s/b - 1
+net_return(b,s)   = sell_net(s)/buy_cost(b) - 1
+exp_net_profit(b,target) = sell_net(target) - buy_cost(b)
+exp_net_loss(b,stop)     = buy_cost(b) - sell_net(fill(stop))
+net_RR = exp_net_profit(b,target) / exp_net_loss(b,stop)
+```
+区分比例费用（佣金/印花税/过户费/滑点）与固定费用（fixed_buy/fixed_sell）。
+
+### 11.2 止损约束（修正 §4 的 `max(dd, alpha·vol)` 逻辑风险）
+旧式 `P_stop = P_buy·(1 - max(dd_max, alpha·vol))` 的问题：当 `alpha·vol > dd_max` 时，止损距离被波动放大，**亏损突破用户最大亏损约束**。修正：
+- **用户最大亏损是硬上限**，不可被波动率估计覆盖。
+- 止损距离 `d` 必须同时满足：`d ≥ min_stop_dist`（噪声/流动性下限）且 `d ≤ max_d_by_loss`（由用户最大亏损反解，含跳空与卖出成本）。
+- 若 `min_stop_dist > max_d_by_loss` → **不可行**（返回 `feasible=False`，引擎应 N/A）。
+- 止损可跳空成交：`fill = stop_ref·(1 - gap_ratio)`，不能假设一定在止损价成交。
+
+### 11.3 买入区间（修正 §3，约束求解而非打折）
+`solve_buy_range(p0,p50,p10,r_min,dd_max_ratio,vol_h,...)` 在 `[0.5·cap, cap]` 内搜索同时满足：
+①`net_return(b,p50) ≥ r_min`；②`b ≤ p0`；③ 最大亏损（vs 买入额）`≤ dd_max_ratio`；④`net_RR ≥ rr_min`；⑤`stop_dist ≥ min_stop_dist`。
+无解 → `feasible=False`（返回 N/A）。**禁止**用当前价打折、P10 当止损、P50 直接当卖出。
+
+### 11.4 数学测试
+`tests/test_buy_decision_math.py`（7 项）覆盖：gross vs net、最高买入价反解、净风险收益比、**波动大但最大亏损硬约束不被覆盖(§9.2)**、最小止损距离致不可行、跳空致不可行、买入区间可行/不可行。

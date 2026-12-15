@@ -81,3 +81,12 @@
 - Ensemble 权重来自独立 OOS，且提供「是否优于最佳独立模型」的数据裁定与证据。
 - 每个 `(model, horizon)` 的 `validation_status` 明确（passed/failed/insufficient），未通过者不进入决策主输出。
 - Purge/Embargo 生效可验证（构造重叠标签污染用例，隔离后指标变化被记录）。
+
+
+---
+
+## 7. Phase 1 交付更新（2026-12-15）
+
+- 六周期**标签系统已实现**：`label_engine.compute_labels` 用交易日历确定 `target_date = next_trading_day(anchor, N)`，产出 `raw/adjusted_return`、`label_status`(pending/mature/unavailable/invalid)、`label_available_at`、`price_data_version`、`calculation_version`。
+- 成熟度：仅 `mature` 可进入训练（`pit_validation.select_training_labels`）；六周期独立成熟。
+- 该标签体系即 Phase 2「每模型×每周期独立训练」的标签源（待 Phase 2 接入 Ridge/LGBM/XGB/ARIMA 六周期训练与 OOS 权重）。

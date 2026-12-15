@@ -128,3 +128,12 @@ Phase0 → Phase1 → Phase2 → Phase3 → Phase4 → Phase5 → Phase6 → Pha
 | 交易成本/涨跌停/停牌建模偏差 | 策略净收益失真 | 明确成本模型 + 状态规则 + 压力测试 |
 | 数据源 PIT 证据不足（财务/新闻） | 严格 PIT 不成立 | 标注不可用/降级，不宣称完整可靠 |
 | 本机无 Chromium | 视觉验收缺失 | 渲染/契约/替代浏览器验证 + 如实报告 |
+
+
+---
+
+## 5. Phase 1 完成状态（2026-12-15）
+
+- **Phase 1（Feature Snapshots + Multi-Horizon Labels）已完成**：交付 `label_engine.py`、`feature_snapshot.py`、`pit_validation.py`、`phase1_store.py`（4 表迁移/回滚）、`phase1_api.py`（API）、`decision/formulas.py`（§9 数学修订）+ 6 个测试文件（40 tests）。全量 132 passed。
+- 详见 `docs/PHASE1_IMPLEMENTATION_REPORT.md`。
+- **Phase 2 开始前依赖**：以 `multi_horizon_labels`（仅 mature）为训练标签源、`feature_snapshots` 为特征源、`pit_validation` 为准入闸门；风险：purge/embargo 未实现、财务/新闻 PIT 未接入、数据版本为追溯标识非内容快照。
