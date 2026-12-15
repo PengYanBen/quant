@@ -29,9 +29,9 @@ CAL_VERSIONS = {"test": {"version": "test", "source": "test", "coverage_start": 
 
 
 def _ident(seed):
-    """生成一致的内容 hash(64) 与 price_data_version（content=前32位）。"""
+    """生成一致的内容 hash(64) 与 price_data_version（content=完整64位，P0-03 Strict PIT）。"""
     full = hashlib.sha256(seed.encode()).hexdigest()
-    pdv = "2026-12-01|test|qfq|content=" + full[:32]
+    pdv = "2026-12-01|test|qfq|content=" + full
     return full, pdv
 
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 from . import phase1_store
 from . import pit_validation as pv
@@ -99,18 +100,27 @@ def match_snapshot_for_label(label, snapshots, expected_feature_version=None):
 
 
 # ================= 行情快照匹配 =================
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_full_sha256(x) -> bool:
+    """P0-03：是否为完整 64 位十六进制 SHA-256。"""
+    return bool(x) and isinstance(x, str) and _SHA256_RE.match(x.strip()) is not None
+
+
 def _verify_data_snapshot(ds, symbol, parsed) -> list:
     errs = []
     if str(ds.get("symbol")) != str(symbol):
         errs.append("source_data_snapshot_symbol_mismatch")
     ch = str(ds.get("content_hash") or "")
-    token = parsed["token"]
-    if len(token) >= 64:
-        if ch != token:
-            errs.append("source_data_snapshot_content_hash_mismatch")
-    else:
-        if not ch.startswith(token):
-            errs.append("source_data_snapshot_content_hash_mismatch")
+    token = str(parsed["token"] or "")
+    # P0-03：Strict PIT 必须完整 64 位十六进制 SHA-256，禁止前缀匹配 / 短 hash 兜底
+    if not _is_full_sha256(token):
+        errs.append("legacy_short_hash_evidence_insufficient")
+    elif not _is_full_sha256(ch):
+        errs.append("source_data_snapshot_content_hash_not_full_sha256")
+    elif ch != token:
+        errs.append("source_data_snapshot_content_hash_mismatch")
     if ds.get("source") not in (None, "") and parsed["source"] not in (None, "") \
             and str(ds.get("source")) != str(parsed["source"]):
         errs.append("source_data_snapshot_source_mismatch")
@@ -133,10 +143,11 @@ def match_data_snapshot_for_label(label, data_snapshots):
             return None, ["source_data_snapshot_not_found"]
         errs = _verify_data_snapshot(cand[0], sym, parsed)
         return (None, errs) if errs else (cand[0], [])
+    # P0-03：只允许完整 64 位 SHA-256 精确匹配；短 hash 直接证据不足，绝不做前缀候选
+    if not _is_full_sha256(token):
+        return None, ["legacy_short_hash_evidence_insufficient"]
     cand = [d for d in data_snapshots
-            if str(d.get("symbol")) == sym and str(d.get("content_hash") or "").startswith(token)]
-    if len(token) >= 64:
-        cand = [d for d in cand if str(d.get("content_hash")) == token]
+            if str(d.get("symbol")) == sym and str(d.get("content_hash")) == token]
     if not cand:
         return None, ["source_data_snapshot_missing"]
     if len(cand) > 1:

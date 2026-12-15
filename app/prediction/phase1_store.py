@@ -613,15 +613,23 @@ def load_all_labels(symbol=None, page_size=500, *, _count_fn=None, _page_fn=None
             break
         page += 1
     loaded = len(labels)
+    # P0-04：第二次 count 失败必须 fail-closed（不得用第一次 count 冒充校验成功）
+    recheck_error = None
     try:
         db_count_end = int(count_fn())
-    except Exception:
-        db_count_end = db_count
-    complete = (not dup) and loaded == db_count and db_count == db_count_end
+    except Exception as e:
+        db_count_end = None
+        recheck_error = "count_recheck_failed:%s" % type(e).__name__
+    if db_count_end is None:
+        complete = False
+        status = "count_recheck_failed"
+    else:
+        complete = (not dup) and loaded == db_count and db_count == db_count_end
+        status = "complete" if complete else "incomplete"
     return {"labels": labels, "database_label_count": db_count, "loaded_label_count": loaded,
             "pagination_count": pages, "dataset_complete": complete,
-            "dataset_status": "complete" if complete else "incomplete",
-            "truncation_detected": (not complete), "duplicate_detected": dup, "error": None}
+            "dataset_status": status,
+            "truncation_detected": (not complete), "duplicate_detected": dup, "error": recheck_error}
 
 
 # ================= 第四轮 P1-01：按 calendar_version_id 读取不可变记录 =================

@@ -133,7 +133,8 @@ def test_data_snapshot_prefix_collision_ambiguous_rejected():
     ds = [{"snapshot_id": "d1", "symbol": "600519", "content_hash": h1, "source": "test", "adjust": "qfq"},
           {"snapshot_id": "d2", "symbol": "600519", "content_hash": h2, "source": "test", "adjust": "qfq"}]
     got, errs = pt.match_data_snapshot_for_label(label, ds)
-    assert got is None and any("ambiguous" in e for e in errs)
+    # P0-03：短 hash 不再前缀匹配，直接证据不足拒绝（仍必须 got is None）
+    assert got is None and any("legacy_short_hash" in e for e in errs)
 
 
 def test_data_snapshot_explicit_binding():
