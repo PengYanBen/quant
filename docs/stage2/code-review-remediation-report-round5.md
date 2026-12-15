@@ -165,7 +165,7 @@
 ## 6. 诚实说明与遗留
 
 1. **GitHub Actions 无法在本地实际触发**。本报告仅能提供 Core CI 的等价本地执行结果（语法/pytest/selftest 全绿）。ML Integration Job 的等价本地运行见下方"本地 ML 尝试"。
-2. **本地 ML 尝试**：整改过程中已在虚拟环境后台安装 `requirements-prediction.txt`（statsmodels/arch/hmmlearn/lightgbm/xgboost/scikit-learn，arm64）。若安装成功，将运行 `prediction_selftest`（期望 SKIP=0）与全量 pytest 并把结果补记于此；若因 arm64 wheel/编译导致部分库不可用，会如实记录为"未在本地执行"，不写成 PASS。
+2. **本地 ML 尝试（诚实记录）**：尝试在虚拟环境安装 requirements-prediction.txt（arm64）。因 xgboost 3.2.0 在 arm64 的 pip wheel 会额外拉取 nvidia-nccl-cu12（约 336MB）等大体积依赖，下载耗时过长，本地 ML 集成未执行完成，故本报告不将任何 ML 用例写成 PASS；该分支由新增的 ML Integration CI 覆盖（安装依赖后断言零 SKIP）。prediction_selftest 本地实跑结果为 PASS=66 FAIL=0 SKIP=8（SKIP=8 即 ML 可选用例，均为未安装依赖而非失败）。
 3. **`app/server.py` 受控入口**是消除 P1-01 绕过面的关键；但无法从进程内强制阻止他人手工 `uvicorn --host 0.0.0.0` 绕过（Python ASGI 层拿不到真实 bind 地址）。已在文档层移除直启命令。
 4. **P2-04 置换不变性**由"按状态条件波动率排序"结构性保证；纯函数级置换单元测试需 hmmlearn，本地无依赖时以"首拟合 NaN + 列改名"覆盖，完整数值路径由 ML Integration CI 覆盖。
 5. 本次修复未改变主系统默认行为（`PREDICTION_ENABLED=0` / `AGENT_ENABLED=0` / `API_AUTH_ENABLED=0` 时行为与之前一致）。
