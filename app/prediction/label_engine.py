@@ -22,6 +22,7 @@ import pandas as pd
 from . import horizons as horizons_mod
 from . import trading_calendar as tcal
 from . import data_versioning as dv
+from . import timeutil
 
 CALC_VERSION = "label_v1"
 MARKET_CLOSE_SUFFIX = "T15:00:00+08:00"   # 日线收盘价在目标日 15:00 收盘后可用
@@ -69,7 +70,7 @@ def compute_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
     symbol = str(symbol).strip()
     hcfgs = (horizons_mod.resolve_horizons(horizon_ids) if horizon_ids
              else horizons_mod.list_horizons())
-    today = pd.Timestamp(today).normalize() if today is not None else pd.Timestamp.today().normalize()
+    today = pd.Timestamp(today).normalize() if today is not None else pd.Timestamp(timeutil.today_str())
     cal_ver = _calendar_version(calendar_version)
     cal_info = tcal.calendar_info()
     cal_id = str(cal_info.get("calendar_version_id") or "")
@@ -172,6 +173,8 @@ def _mt_mk(symbol, anchor, hcfg, target, anchor_price, status, reason,
         # P0-04（增量10）：Vendor Vintage 证据关联字段（真实关联由调用方传入，缺失即 None，绝不猜测）
         "provider": provider, "dataset": dataset,
         "data_vintage_id": data_vintage_id, "vendor_evidence_id": vendor_evidence_id,
+        "path_max_return_from_entry": None, "path_min_return_from_entry": None,
+        "calculation_rule_version": None,
     }
 
 
@@ -229,7 +232,7 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
     symbol = str(symbol).strip()
     hcfgs = (horizons_mod.resolve_horizons(horizon_ids) if horizon_ids
              else horizons_mod.list_horizons())
-    today = pd.Timestamp(today).normalize() if today is not None else pd.Timestamp.today().normalize()
+    today = pd.Timestamp(today).normalize() if today is not None else pd.Timestamp(timeutil.today_str())
     cal_info = tcal.calendar_info()
     cal_id = str(cal_info.get("calendar_version_id") or "")
     days = None

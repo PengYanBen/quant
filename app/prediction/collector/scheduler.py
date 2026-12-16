@@ -1,19 +1,27 @@
-"""增量12 P0-03：可靠每日收盘调度器。
+"""增量12 P0-03 可靠每日收盘调度器（增量12.1 P0-01 加固：运行锁绑定真实任务生命周期）。
 
-- 时区固定 Asia/Shanghai；只在有效交易日、收盘后（可配置延迟）执行；
-- 每个交易日唯一批次（already_done 检测 + 运行锁防并发重复）；
-- 进程重启从 DB 状态恢复（run 记录在 DB、lock 陈旧自动清理）；
-- 支持失败重试、单股票失败隔离（由 collector_service 保证）、任务超时、优雅停止；
-- 异常一律记录日志（不静默吞）；提供健康状态 health() 与手动 run_once()。
-- 由应用启动/关闭钩子调用 start_from_env()/stop_scheduler()；默认关闭（COLLECTOR_SCHEDULER_ENABLED=0）。
+变更（增量12.1 P0-01，修复「超时后运行锁提前释放」）：
+- 运行锁改用 SQLite 持久化任务注册表（run_task_store），跨进程安全（非 threading.Lock）；
+- ``thread.join(timeout)`` 超时 ≠ 线程停止：超时后**不释放锁**，任务继续后台运行并靠心跳维持锁；
+- 锁只在 worker 线程**真正结束**时释放（worker finally 写终态并释放，且仅释放自己持有的锁）；
+- 记录 task_id / status / pid / host / 进程启动令牌 / started_at / last_heartbeat / timed_out；
+- 提供 ``get_run_status(task_id)`` 真实运行状态查询；
+- 进程重启区分：正常完成 / 失败 / 超时仍运行 / 崩溃遗留(orphaned)，安全恢复不误删活跃锁；
+- ``Scheduler.stop()`` 诚实汇报后台任务是否真的终止（不再无条件 True）。
+
+其余保持增量12语义：时区固定 Asia/Shanghai；只在有效交易日、收盘后（可配置延迟）执行；
+每个交易日唯一批次（already_done 检测）；失败重试、单股票失败隔离、任务超时、优雅停止；
+异常一律记录日志（不静默吞）；提供 health() 与手动 run_once()；默认关闭（COLLECTOR_SCHEDULER_ENABLED=0）。
 """
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import logging
 import os
 import threading
 import time
+import uuid
 
 try:
     from zoneinfo import ZoneInfo
@@ -23,56 +31,46 @@ except Exception:  # pragma: no cover
 from . import collection_repository as crepo
 from . import collector_service
 from . import maturity_service
+from . import run_task_store
 from .. import config
+from .. import timeutil
 from .. import trading_calendar as tcal
 
 _log = logging.getLogger("collector.scheduler")
 TZ = "Asia/Shanghai"
 
+# 兼容旧接口 _acquire_lock/_release_lock 使用的固定任务名（不参与真实调度）
+_LEGACY_LOCK_TASK = "__legacy_lock__"
+
 
 def _now_tz():
-    if ZoneInfo:
-        return _dt.datetime.now(ZoneInfo(TZ))
-    return _dt.datetime.now()
+    return timeutil.now()
 
 
 def _lock_path():
+    """兼容旧接口：返回诊断用锁文件路径（已不使用文件锁）。"""
     d = os.path.dirname(os.path.abspath(config.PREDICTION_DB_PATH)) or "."
     return os.path.join(d, "collector_run.lock")
 
 
+def _stale_after():
+    return int(getattr(config, "COLLECTOR_LOCK_STALE_SEC", 120))
+
+
+def _heartbeat_sec():
+    return max(1, int(getattr(config, "COLLECTOR_HEARTBEAT_SEC", 5)))
+
+
 def _acquire_lock(timeout_sec=1800):
-    p = _lock_path()
-    now = time.time()
-    try:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-    except Exception:
-        pass
-    try:
-        if os.path.exists(p):
-            age = now - os.path.getmtime(p)
-            if age > max(60, 2 * int(timeout_sec)):
-                os.remove(p)
-                _log.warning("removed stale run lock (age=%.0fs)", age)
-    except Exception:
-        pass
-    try:
-        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
-        return True
-    except FileExistsError:
-        return False
-    except Exception:
-        _log.exception("acquire lock failed")
-        return False
+    """兼容旧接口：以固定任务名获取运行锁（供既有调用/测试）。返回 bool。"""
+    r = run_task_store.acquire(_LEGACY_LOCK_TASK, "", int(timeout_sec),
+                               stale_after=_stale_after(), now_iso=timeutil.now_iso())
+    return bool(r.get("acquired"))
 
 
 def _release_lock():
-    try:
-        os.remove(_lock_path())
-    except Exception:
-        pass
+    """兼容旧接口：结束并释放 __legacy_lock__ 任务锁。"""
+    run_task_store.finish(_LEGACY_LOCK_TASK, "completed", timeutil.now_iso())
 
 
 def run_cycle(symbols, trade_date=None, days=None):
@@ -118,38 +116,95 @@ def should_run(now=None):
     return info
 
 
-def run_once(symbols, trade_date=None, days=None, force=False, timeout_sec=None):
-    """执行一次（采集+成熟）。运行锁防并发重复；force 仅忽略 already_done，仍受锁保护。"""
+def _derive_task_status(box):
+    """worker 结束后，把「采集结果」映射为任务终态：completed / failed。"""
+    if "error" in box:
+        return "failed"
+    res = box.get("res") or {}
+    cstat = ((res.get("collection") or {}).get("status")) or res.get("status") or "complete"
+    return "completed" if cstat in ("complete", "partial") else "failed"
+
+
+def run_once(symbols, trade_date=None, days=None, force=False, timeout_sec=None, task_id=None):
+    """执行一次（采集+成熟）。运行锁防并发；超时**不释放锁**（任务仍在后台运行）。
+
+    force 仅忽略 already_done 语义（此处未使用 already_done），仍受锁保护。
+    """
     timeout_sec = int(timeout_sec or getattr(config, "COLLECTOR_RUN_TIMEOUT_SEC", 1800))
     trade_date = trade_date or _now_tz().strftime("%Y-%m-%d")
-    if not _acquire_lock(timeout_sec):
-        return {"status": "locked", "trade_date": trade_date, "message": "another run in progress"}
+    task_id = task_id or ("task-" + uuid.uuid4().hex[:16])
+
+    acq = run_task_store.acquire(task_id, trade_date, timeout_sec,
+                                 stale_after=_stale_after(), now_iso=timeutil.now_iso())
+    if not acq.get("acquired"):
+        return {"status": "locked", "trade_date": trade_date, "task_id": acq.get("task_id"),
+                "message": "another run in progress"}
+
     started = time.time()
     box = {}
+    hb_stop = threading.Event()
+
+    def _heartbeat_loop():
+        interval = _heartbeat_sec()
+        while not hb_stop.wait(interval):
+            try:
+                run_task_store.heartbeat(task_id, timeutil.now_iso())
+            except Exception:  # noqa
+                _log.exception("heartbeat failed task=%s", task_id)
 
     def _work():
         try:
             box["res"] = run_cycle(symbols, trade_date=trade_date, days=days)
-        except Exception as e:  # noqa
+        except Exception as e:  # noqa  记录而非静默吞
             box["error"] = "%s: %s" % (type(e).__name__, str(e)[:300])
             _log.exception("collector run_cycle failed")
+        finally:
+            hb_stop.set()
+            dur = time.time() - started
+            try:
+                tstatus = _derive_task_status(box)
+                try:
+                    rj = json.dumps({"duration": dur, "status": (box.get("res") or {}).get("status")},
+                                    default=str)[:2000]
+                except Exception:
+                    rj = None
+                # 锁只在任务真正结束时释放（且仅释放自己持有的锁）
+                run_task_store.finish(task_id, tstatus, timeutil.now_iso(),
+                                      result_json=rj, error=box.get("error"))
+            except Exception:  # noqa
+                _log.exception("finish() failed task=%s", task_id)
 
-    try:
-        t = threading.Thread(target=_work, name="collector-run", daemon=True)
-        t.start()
-        t.join(timeout_sec)
-        dur = time.time() - started
-        if t.is_alive():
-            return {"status": "timeout", "trade_date": trade_date, "duration": dur,
-                    "message": "run exceeded %ds (background thread continues, lock held)" % timeout_sec}
-        if "error" in box:
-            return {"status": "error", "trade_date": trade_date, "duration": dur, "error": box["error"]}
-        res = box.get("res", {})
-        res["status"] = res.get("status", (res.get("collection") or {}).get("status", "complete"))
-        res["duration"] = dur
-        return res
-    finally:
-        _release_lock()
+    hb_thread = threading.Thread(target=_heartbeat_loop, name="collector-hb-" + task_id, daemon=True)
+    hb_thread.start()
+    t = threading.Thread(target=_work, name="collector-run-" + task_id, daemon=True)
+    t.start()
+    t.join(timeout_sec)
+    dur = time.time() - started
+
+    if t.is_alive():
+        # 超时：任务仍在后台执行 → **不释放锁**；标记 timed_out，心跳持续维持锁直到真正结束
+        try:
+            run_task_store.set_timed_out(task_id)
+        except Exception:  # noqa
+            _log.exception("set_timed_out failed task=%s", task_id)
+        return {"status": "timeout", "trade_date": trade_date, "task_id": task_id, "duration": dur,
+                "message": "run exceeded %ds (task continues in background; lock retained until it ends)"
+                           % timeout_sec}
+
+    # 线程已在超时内结束：worker.finally 已写终态并释放锁
+    if "error" in box:
+        return {"status": "error", "trade_date": trade_date, "task_id": task_id, "duration": dur,
+                "error": box["error"]}
+    res = box.get("res", {})
+    res["status"] = res.get("status", (res.get("collection") or {}).get("status", "complete"))
+    res["duration"] = dur
+    res["task_id"] = task_id
+    return res
+
+
+def get_run_status(task_id):
+    """查询任务真实运行状态：running / completed / failed / orphaned，附 thread_active/timed_out。"""
+    return run_task_store.get_status(task_id, stale_after=_stale_after())
 
 
 class Scheduler:
@@ -197,6 +252,12 @@ class Scheduler:
     def start(self):
         if self._thread and self._thread.is_alive():
             return False
+        try:
+            rec = run_task_store.recover_orphans(stale_after=_stale_after(), now_iso=timeutil.now_iso())
+            if rec.get("count"):
+                _log.warning("recovered %d orphaned task(s) before start: %s", rec["count"], rec.get("recovered"))
+        except Exception:  # noqa
+            _log.exception("recover_orphans failed")
         self._stop.clear()
         self.started_at = _now_tz().isoformat()
         self._thread = threading.Thread(target=self._loop, name="collector-scheduler", daemon=True)
@@ -204,17 +265,32 @@ class Scheduler:
         return True
 
     def stop(self):
+        """停止调度循环。**诚实汇报**后台运行任务是否真的终止（不误报已终止）。"""
         self._stop.set()
+        loop_stopped = True
         if self._thread:
             self._thread.join(timeout=10)
-        return True
+            loop_stopped = not self._thread.is_alive()
+        try:
+            actives = run_task_store.active_tasks(host_id=run_task_store.host(), stale_after=_stale_after())
+            active_ids = [a["task_id"] for a in actives]
+        except Exception:  # noqa
+            active_ids = []
+        return {"loop_stopped": bool(loop_stopped), "active_run_tasks": active_ids,
+                "all_stopped": bool(loop_stopped) and len(active_ids) == 0}
 
     def health(self):
         last_col = (self.last_run or {}).get("collection", {})
+        try:
+            actives = run_task_store.active_tasks(host_id=run_task_store.host(), stale_after=_stale_after())
+            active_ids = [a["task_id"] for a in actives]
+            lock_held = run_task_store.lock_held()
+        except Exception:  # noqa
+            active_ids, lock_held = [], False
         return {"enabled": True, "running": bool(self._thread and self._thread.is_alive()),
                 "timezone": TZ, "started_at": self.started_at, "last_tick": self.last_tick,
                 "last_run_status": last_col.get("status"), "last_run_trade_date": last_col.get("trade_date"),
-                "last_error": self.last_error, "lock_held": os.path.exists(_lock_path()),
+                "last_error": self.last_error, "lock_held": lock_held, "active_tasks": active_ids,
                 "now": _now_tz().isoformat()}
 
 
@@ -235,6 +311,12 @@ def start_from_env():
         return None
     if _SCHEDULER and _SCHEDULER._thread and _SCHEDULER._thread.is_alive():
         return _SCHEDULER
+    try:
+        rec = run_task_store.recover_orphans(stale_after=_stale_after(), now_iso=timeutil.now_iso())
+        if rec.get("count"):
+            _log.warning("recovered %d orphaned task(s): %s", rec["count"], rec.get("recovered"))
+    except Exception:  # noqa
+        _log.exception("recover_orphans failed")
     _SCHEDULER = Scheduler(_symbols_from_env,
                            tick_sec=int(os.getenv("COLLECTOR_TICK_SEC", "60")),
                            max_retries=int(os.getenv("COLLECTOR_MAX_RETRIES", "2")))
@@ -260,4 +342,4 @@ def health():
     if _SCHEDULER:
         return _SCHEDULER.health()
     return {"enabled": _enabled(), "running": False, "timezone": TZ,
-            "lock_held": os.path.exists(_lock_path()), "now": _now_tz().isoformat()}
+            "lock_held": run_task_store.lock_held(), "now": _now_tz().isoformat()}

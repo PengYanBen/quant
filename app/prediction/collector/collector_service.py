@@ -16,10 +16,11 @@ from . import provider_adapter
 from . import snapshot_service
 from .. import phase1_store
 from .. import trading_calendar as tcal
+from .. import timeutil
 
 
 def _now_iso():
-    return _dt.datetime.now().isoformat(timespec="seconds")
+    return timeutil.now_iso()
 
 
 def _exc(e):
@@ -34,7 +35,7 @@ def _run_id(trade_date, attempt=0):
 def resolve_trade_date(trade_date=None):
     if trade_date:
         return str(trade_date)
-    today = _dt.date.today().strftime("%Y-%m-%d")
+    today = timeutil.today_str()
     try:
         if tcal.is_trading_day(today):
             return today
@@ -110,6 +111,7 @@ def run_daily_collection(symbols, trade_date=None, days=None, _provider=None,
             common = dict(content_hash=d.get("content_hash"), data_as_of=d.get("data_as_of"),
                           first_observed_at=d.get("first_observed_at"), fetched_at=d.get("fetched_at"),
                           vendor_published_at=d.get("vendor_published_at"), pit_class=res.get("pit_class"),
+                          pit_rule_version=res.get("pit_rule_version"),
                           maturity_status="pending")
             if d["ok"] and f["ok"]:
                 crepo.upsert_state(sym, trade_date, status="complete",

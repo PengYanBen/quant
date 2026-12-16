@@ -76,9 +76,10 @@ def quality_status(symbol=None):
         states = [s for s in states if s["symbol"] == str(symbol)]
 
     total = len(states)
-    real_pit = sum(1 for s in states if s.get("pit_class") == "real_pit_forward")
+    real_pit = sum(1 for s in states if s.get("pit_class") == "strict_pit_pass")
+    forward_obs = sum(1 for s in states if s.get("pit_class") == "forward_observed")
     hist_non_pit = sum(1 for s in states if s.get("pit_class") == "historical_non_pit")
-    unknown_pit = sum(1 for s in states if s.get("pit_class") not in ("real_pit_forward", "historical_non_pit"))
+    unknown_pit = sum(1 for s in states if s.get("pit_class") not in ("strict_pit_pass", "forward_observed", "historical_non_pit"))
     data_ok = sum(1 for s in states if s.get("data_snapshot_id"))
     feature_ok = sum(1 for s in states if s.get("feature_snapshot_id"))
     data_success_rate = round(data_ok / total, 4) if total else None
@@ -150,6 +151,7 @@ def quality_status(symbol=None):
     return {
         "total_snapshots": total,
         "real_pit_snapshots": real_pit,
+        "forward_observed_snapshots": forward_obs,
         "historical_non_pit_snapshots": hist_non_pit,
         "unknown_pit_snapshots": unknown_pit,
         "fixture_synthetic_snapshots": 0,
@@ -173,7 +175,8 @@ def quality_status(symbol=None):
         "by_horizon_labels": by_horizon_labels,
         "maturity_by_horizon": mat_by_h,
         "by_symbol": {sym: {"snapshots": sum(1 for s in states if s["symbol"] == sym),
-                            "real_pit": sum(1 for s in states if s["symbol"] == sym and s.get("pit_class") == "real_pit_forward")}
+                            "real_pit": sum(1 for s in states if s["symbol"] == sym and s.get("pit_class") == "strict_pit_pass"),
+                            "forward_observed": sum(1 for s in states if s["symbol"] == sym and s.get("pit_class") == "forward_observed")}
                       for sym in syms},
         "query_errors": errors,
         "note": "统计全部来自真实 SQLite 查询；查询失败以 'unavailable' 表示并列入 query_errors（不伪装为 0）。"

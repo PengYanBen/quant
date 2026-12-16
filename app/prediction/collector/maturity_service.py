@@ -10,14 +10,15 @@ import datetime as _dt
 from . import collection_repository as crepo
 from .. import phase1_store
 from .. import label_engine
+from .. import timeutil
 
 
 def _now_iso():
-    return _dt.datetime.now().isoformat(timespec="seconds")
+    return timeutil.now_iso()
 
 
 def process_maturity(symbols=None, today=None, horizon_ids=None):
-    today = str(today or _dt.date.today().strftime("%Y-%m-%d"))
+    today = str(today or timeutil.today_str())
     horizon_ids = horizon_ids or ["T+1", "T+3", "T+5"]
     states = crepo.list_states(status="complete")
     if symbols is not None:

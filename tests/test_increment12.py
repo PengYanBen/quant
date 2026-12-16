@@ -66,7 +66,7 @@ def _prov(end="2026-12-15", data_asof=None, first_observed="2026-12-15T16:00:00"
 
 # ---------------------- P0-01：PIT 分类边界 ----------------------
 def test_pit_same_day_forward():
-    assert snapshot_service.classify_pit("2026-12-15", "2026-12-15T16:00:00") == "real_pit_forward"
+    assert snapshot_service.classify_pit("2026-12-15", "2026-12-15T16:00:00") == "forward_observed"  # 增量12.1 P0-02：forward_observed != strict_pit_pass
 
 
 def test_pit_one_day_gap_historical():

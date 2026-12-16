@@ -195,7 +195,7 @@ def test_taskA_collection_idempotent_and_no_overwrite(fresh_db):
     assert r1["ok_count"] == 1
     st = crepo.get_state("600000", "2026-12-15")
     assert st["status"] == "complete" and st["data_snapshot_id"] and st["feature_snapshot_id"]
-    assert st["pit_class"] == "real_pit_forward"
+    assert st["pit_class"] == "forward_observed"  # 增量12.1 P0-02：无 prediction_cutoff 的按日前向观察为 forward_observed（非 strict pass）
     # 幂等：再次运行跳过
     r2 = collector_service.run_daily_collection(["600000"], trade_date="2026-12-15", _provider=_prov())
     assert r2["skipped_count"] == 1
@@ -226,4 +226,4 @@ def test_taskA_restart_recovery_and_maturity_status(fresh_db):
 
 def test_historical_non_pit_classification():
     assert snapshot_service.classify_pit("2026-01-01", "2026-12-15T16:00:00") == "historical_non_pit"
-    assert snapshot_service.classify_pit("2026-12-15", "2026-12-15T16:00:00") == "real_pit_forward"
+    assert snapshot_service.classify_pit("2026-12-15", "2026-12-15T16:00:00") == "forward_observed"  # 增量12.1 P0-02

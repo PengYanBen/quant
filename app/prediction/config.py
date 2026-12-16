@@ -55,6 +55,8 @@ COLLECTOR_CLOSE_HOUR = _i("COLLECTOR_CLOSE_HOUR", 15)                 # 收盘�
 COLLECTOR_POST_CLOSE_DELAY_SEC = _i("COLLECTOR_POST_CLOSE_DELAY_SEC", 300)  # 收盘后延迟，确保日线更新
 COLLECTOR_TICK_SEC = _i("COLLECTOR_TICK_SEC", 60)                     # 调度轮询间隔
 COLLECTOR_RUN_TIMEOUT_SEC = _i("COLLECTOR_RUN_TIMEOUT_SEC", 1800)     # 单次运行超时
+COLLECTOR_HEARTBEAT_SEC = _i("COLLECTOR_HEARTBEAT_SEC", 5)           # 增量12.1 P0-01 后台任务最后心跳刷新间隔
+COLLECTOR_LOCK_STALE_SEC = _i("COLLECTOR_LOCK_STALE_SEC", 120)       # 增量12.1 P0-01 跨机/无 pid 时锁租约
 COLLECTOR_MAX_RETRIES = _i("COLLECTOR_MAX_RETRIES", 2)               # 失败重试次数   # 增量10 C1：生产多目标训练最低样本量（不足→BLOCKED）
 
 # ---- Monte Carlo ----
