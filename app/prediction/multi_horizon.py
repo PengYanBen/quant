@@ -181,7 +181,7 @@ def validate_pit_eligibility(mode, dq, sample_count, min_samples, target_date):
 # ---------------------------------------------------------------
 # 单周期预测
 # ---------------------------------------------------------------
-def _strict_vintage_evidence(dq):
+def _strict_vintage_evidence(dq, cutoff=None):
     """P0-02：真实历史 Vintage 证据是否齐全。历史日期截断 != 真实 Vintage PIT。
 
     必须能证明：不可变行情快照 ID、完整内容 Hash、fetched_at<=cutoff、复权因子版本、
@@ -206,6 +206,12 @@ def _strict_vintage_evidence(dq):
         _fdt = None
     if _fdt is None:
         reasons.append("fetched_at_unparseable")
+    if _fdt is not None and cutoff is not None:
+        try:
+            if _fdt > (pd.Timestamp(str(cutoff)) + pd.Timedelta(days=1)):
+                reasons.append("fetched_after_pit_cutoff(fetched=%s > cutoff=%s)" % (fa, cutoff))
+        except Exception:
+            pass
     vid = getattr(dq, "data_vintage_id", None)
     vpub = getattr(dq, "vendor_published_at", None)
     if vid in (None, ""):
@@ -263,7 +269,7 @@ def compute_horizon_prediction(df, code, name, base_index, hcfg, mode, dq):
     else:
         res["future_leakage_guard"] = "current_model_distribution_includes_post_base_data(非严格)"
 
-    _vint_ok, _vint_reasons = _strict_vintage_evidence(dq)
+    _vint_ok, _vint_reasons = _strict_vintage_evidence(dq, cutoff=base_date)
     if sample_count < min_samples:
         elig_ok, elig_reasons = validate_pit_eligibility(mode, dq, sample_count, min_samples, target_date)
         res.update({

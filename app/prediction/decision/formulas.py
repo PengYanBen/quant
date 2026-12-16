@@ -108,7 +108,11 @@ def cost_evidence_confirmed(ev) -> bool:
         return False
     if not str(d.get("config_version") or "").strip():
         return False
-    for k in ("commission_rate", "stamp_tax_rate", "transfer_fee_rate"):
+    # P0-03：必须提供真实费率来源（券商/账户），不能只有状态字符串
+    if not str(d.get("broker_or_account_source") or "").strip():
+        return False
+    # P0-03：佣金比例 / 最低佣金 / 印花税 / 过户费 均为必填数值
+    for k in ("commission_rate", "commission_min", "stamp_tax_rate", "transfer_fee_rate"):
         if d.get(k) is None or _bad_number(d.get(k)):
             return False
     return True
@@ -148,6 +152,8 @@ def market_rule_matches(ev, board, is_st, security_type="stock") -> tuple:
     issues = []
     if str(d.get("board") or "").strip().lower() != str(board or "").strip().lower():
         issues.append("board_mismatch(evidence=%s,calc=%s)" % (d.get("board"), board))
+    if is_st and not str(d.get("st_status") or "").strip():
+        issues.append("st_status_missing_for_st")
     st = str(d.get("st_status") or "").strip().lower()
     if st:
         ev_is_st = st in ("st", "*st", "yes", "true", "1")
@@ -495,7 +501,7 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
                     p25=None, p75=None, p90=None, *, capital=None, shares=None,
                     cfg: TradingCostConfig | None = None, entry_rule=None, prediction_meta=None,
                     prev_close=None, board=None, is_st=False, allow_lot_rounding=False,
-                    market_rule_evidence=None, cost_evidence=None) -> dict:
+                    market_rule_evidence=None, cost_evidence=None, horizon_days=None, time_exit_date=None) -> dict:
     """买入区间求解（第四轮 P0-03 规模/成本真实性 + P1-02 fail-closed）。"""
     cfg = cfg or TradingCostConfig()
     cost_status = cfg.cost_status
@@ -697,6 +703,7 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
             "sell_slippage": sell.get("slippage"), "fixed_fee": bc2.get("fixed"),
         },
         "scenarios": scenarios, "solve_trace": trace, "reason": entry_reason,
-        "exit_plan": build_exit_plan(buy_high, {"p50": p50, "p75": p75, "p90": p90}, n, cfg, st2["stop_ref"]),
+        "exit_plan": build_exit_plan(buy_high, {"p50": p50, "p75": p75, "p90": p90}, n, cfg, st2["stop_ref"],
+                                    horizon_days=horizon_days, time_exit_date=time_exit_date),
         "decision_status": ("READY" if executable else "ESTIMATE_ONLY"),
     }

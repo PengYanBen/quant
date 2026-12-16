@@ -279,13 +279,18 @@ async def models_train(request: Request):
     codes, err = _validate_codes(body.get("codes"))
     if err:
         return JSONResponse(status_code=400, content={"ok": False, "error": err})
-    # P0-01：训练必须显式指定 training_cutoff（不再被静默忽略）；格式 YYYY-MM-DD
-    training_cutoff = body.get("training_cutoff")
-    if training_cutoff is not None:
-        training_cutoff = str(training_cutoff).strip()
-        import re as _re
-        if not _re.match(r"^\d{4}-\d{2}-\d{2}$", training_cutoff):
-            return JSONResponse(status_code=400, content={"ok": False, "error": "training_cutoff 必须为 YYYY-MM-DD 格式"})
+    # P0-01：训练必须显式指定 training_cutoff（缺失/非法 → HTTP 400，不先收后台再失败）；校验真实日期
+    training_cutoff = str(body.get("training_cutoff") or "").strip()
+    if not training_cutoff:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "training_cutoff 必填（正式训练必须显式指定截止日期 YYYY-MM-DD）"})
+    import re as _re
+    import datetime as _dtm
+    if not _re.match(r"^\d{4}-\d{2}-\d{2}$", training_cutoff):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "training_cutoff 必须为 YYYY-MM-DD 格式"})
+    try:
+        _dtm.date.fromisoformat(training_cutoff)
+    except Exception:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "training_cutoff 不是有效日期"})
     try:
         tid = service.start_train_task(codes, training_cutoff=training_cutoff)
     except service.QueueFull as e:

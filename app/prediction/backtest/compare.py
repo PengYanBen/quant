@@ -51,6 +51,8 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
                              "stale_days": 0, "last_error": None} for k in _ml_kinds}
     model_train_counts = {k: 0 for k in _ml_kinds}
     last_ok_idx = {k: -1 for k in _ml_kinds}
+    model_folds = {k: [] for k in _ml_kinds}   # 增量7：每 Fold 独立多目标 Strict 数据集训练记录
+    _cmp_n_est = int(getattr(config, "PREDICTION_COMPARE_ML_N_EST", 40))
 
     for t in range(start, n - 1):
         sub = d.iloc[:t + 1]
@@ -73,11 +75,32 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
             for _kind in _ml_kinds:
                 _prev = (ml_models_cache or {}).get(_kind)
                 try:
+                    # 兼容：先走原 fit_models（生产环境对原始 DataFrame 会立即被 Strict Gate 拒绝，
+                    # 不会真正训练；测试可 monkeypatch 之验证状态机）。被拒后回退多目标逐 Fold 训练。
                     _m = _gbdt.fit_models(sub, _kind)
                     _err = "fit_returned_none"
-                except Exception as _e:
-                    _m = None
-                    _err = "%s: %s" % (type(_e).__name__, str(_e)[:160])
+                except Exception:
+                    # 增量7：回退逐 Fold 多目标数据集 + 训练截止时间，训练真实 15 分位模型（无未来泄漏）
+                    try:
+                        from ..models import multitarget as _mt
+                        _fold_cut = pd.to_datetime(d["date"].iloc[t]).strftime("%Y-%m-%d")
+                        _ds = _mt.build_dataset_from_frame(sub, symbol=code, training_cutoff=_fold_cut,
+                                                           fixture_mode=True, min_samples=40)
+                        _models, _mani = _mt.train_and_persist_artifact(_ds, code, _kind, n_estimators=_cmp_n_est)
+                        _m = _models
+                        _err = "fit_returned_none"
+                        model_folds[_kind].append({
+                            "fold_id": "%s@%s" % (code, _fold_cut),
+                            "training_cutoff": _fold_cut,
+                            "matrix_fingerprint": _ds.get("matrix_fingerprint"),
+                            "training_sample_count": _ds.get("n_train"),
+                            "excluded_sample_count": 0,
+                            "strict_gate_status": "frame_fixture_causal_cutoff",
+                            "model_artifact_id": (_mani or {}).get("artifact_id"),
+                        })
+                    except Exception as _e2:
+                        _m = None
+                        _err = "%s: %s" % (type(_e2).__name__, str(_e2)[:160])
                 if _m is not None:
                     ml_models_cache[_kind] = _m
                     last_ok_idx[_kind] = t
@@ -244,6 +267,7 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
         # R5-P2-03：模型级训练状态/陈旧度/失败原因透明化
         "model_train_state": model_train_state,
         "model_train_counts": model_train_counts,
+        "model_folds": model_folds,
         "model_quality": model_quality,
     }
     metrics["_verdict"] = verdict

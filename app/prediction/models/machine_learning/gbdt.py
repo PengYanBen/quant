@@ -113,6 +113,17 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
             models = persistence.load_bundle(code, kind, fp, dasof)
             if models is not None:
                 source = "cache"
+            else:
+                # 增量7：尝试加载经 Strict 训练链持久化的「多目标分位模型」真实产物
+                try:
+                    from .. import multitarget as _mt
+                    _r = _mt.ModelArtifactRegistry().load(code, kind)
+                    if _r is not None:
+                        models = _r[0]
+                        source = "multitarget_artifact"
+                        n_train = (_r[1] or {}).get("training_sample_count")
+                except Exception:
+                    pass
         if models is None:
             # 增量4A：禁止用原始 DataFrame 训练（绕过 PIT Gate）→ fail-closed
             return {"available": False, "low_confidence": True, "source": "gate_blocked",
@@ -164,8 +175,19 @@ def train_and_persist(obj, code):
 
 
 def _train_matrix(matrix, kind, code=None):
-    """在 Strict 训练矩阵 X/y 上训练（可追溯到 matrix_fingerprint）。禁止原始 df。"""
+    """训练多目标(high/low/close×5分位)或旧单目标训练矩阵。禁止原始 df。"""
     import numpy as np
+    # 增量7：多目标训练矩阵（y 为 {target: [...]}）→ 训练 15 个真实模型并持久化产物
+    if isinstance(matrix.get("y"), dict) and set(matrix["y"].keys()) >= {"high", "low", "close"}:
+        from .. import multitarget as _mt
+        models = _mt.train_quantile_models(matrix, kind)
+        art = None
+        if code:
+            art = _mt.ModelArtifactRegistry().save(code, kind, matrix, models)
+        return {"available": True, "trained": True, "models": models, "artifact": art,
+                "n_train": int(len(matrix["X"])), "columns": matrix.get("columns"),
+                "matrix_fingerprint": matrix.get("matrix_fingerprint"),
+                "schema": "multitarget_v1", "code": code}
     Xa = np.asarray(matrix["X"], dtype=float)
     ya = np.asarray(matrix["y"], dtype=float)
     if Xa.shape[0] < 1:
