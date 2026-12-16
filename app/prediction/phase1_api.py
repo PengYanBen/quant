@@ -299,3 +299,36 @@ def collector_runs(limit: int = 20):
         return {"ok": True, "runs": _cr.list_runs(limit=limit)}
     except Exception as e:  # noqa
         return _err(500, "内部错误：%s" % type(e).__name__)
+
+
+# ---------------- 增量12：采集调度器健康 / 手动运行 / 失败重试 ----------------
+@router.get("/collector/scheduler/health")
+def collector_scheduler_health():
+    try:
+        from .collector import scheduler as _sch
+        return {"ok": True, **_sch.health()}
+    except Exception as e:  # noqa
+        return _err(500, "内部错误：%s" % type(e).__name__)
+
+
+@router.post("/collector/run")
+def collector_run(trade_date: str | None = None, force: bool = False, symbols: str | None = None):
+    try:
+        import os as _os
+        from .collector import scheduler as _sch
+        syms = [x.strip() for x in (symbols or _os.getenv("COLLECTOR_SYMBOLS", "")).split(",") if x.strip()]
+        if not syms:
+            return _err(400, "无 symbols：请在请求参数或 COLLECTOR_SYMBOLS 中提供")
+        res = _sch.run_once(syms, trade_date=trade_date, force=force)
+        return {"ok": res.get("status") not in ("failed", "error", "locked"), **res}
+    except Exception as e:  # noqa
+        return _err(500, "内部错误：%s" % type(e).__name__)
+
+
+@router.post("/collector/retry")
+def collector_retry(trade_date: str | None = None):
+    try:
+        from .collector import collector_service as _cs
+        return {"ok": True, **_cs.retry_failed(trade_date=trade_date)}
+    except Exception as e:  # noqa
+        return _err(500, "内部错误：%s" % type(e).__name__)

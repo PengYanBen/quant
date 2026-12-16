@@ -1,4 +1,8 @@
-"""增量11 Task B：标签成熟管理（成熟 ≠ PIT 合格；成熟后再由 Strict PIT Gate 决定能否训练）。"""
+"""增量12 Task B：标签成熟管理（逐周期 + 持久化一致性校验；成熟 ≠ PIT 合格）。
+
+P1-01：检查 save counts（rejected_count>0 / 回查不到 → 记 error，绝不标记成熟）。
+P1-02：按 symbol+anchor_date+horizon 分别记录成熟状态，互不覆盖。
+"""
 from __future__ import annotations
 
 import datetime as _dt
@@ -8,51 +12,76 @@ from .. import phase1_store
 from .. import label_engine
 
 
+def _now_iso():
+    return _dt.datetime.now().isoformat(timespec="seconds")
+
+
 def process_maturity(symbols=None, today=None, horizon_ids=None):
-    """对已采集快照，计算 T+1/T+3/T+5 多目标标签并落库，更新 maturity 状态。"""
     today = str(today or _dt.date.today().strftime("%Y-%m-%d"))
     horizon_ids = horizon_ids or ["T+1", "T+3", "T+5"]
-    states = crepo.list_states(status="collected")
+    states = crepo.list_states(status="complete")
     if symbols is not None:
         sy = {str(s) for s in symbols}
         states = [s for s in states if s["symbol"] in sy]
     matured = pending = failed = 0
     results = []
     for st in states:
-        sym = st["symbol"]; trade_date = st["trade_date"]
+        sym = st["symbol"]; anchor = st["trade_date"]; dsid = st.get("data_snapshot_id")
+        if not dsid:
+            failed += 1
+            results.append({"symbol": sym, "anchor_date": anchor, "status": "no_data_snapshot"})
+            continue
         try:
-            dsid = st.get("data_snapshot_id")
-            df = phase1_store.reconstruct_snapshot_df(dsid) if dsid else None
+            df = phase1_store.reconstruct_snapshot_df(dsid)
             if df is None or len(df) == 0:
+                for h in horizon_ids:
+                    crepo.upsert_label_maturity(sym, anchor, h, "unavailable", "data_snapshot_unreconstructable")
                 failed += 1
-                results.append({"symbol": sym, "trade_date": trade_date, "status": "no_snapshot"})
+                results.append({"symbol": sym, "anchor_date": anchor, "status": "no_snapshot"})
                 continue
             attrs = dict(getattr(df, "attrs", {}) or {})
-            labs = label_engine.compute_multitarget_labels(
-                sym, df, [trade_date], horizon_ids=horizon_ids, today=today,
-                snapshot_id=dsid, provider=attrs.get("source"), dataset="ohlcv")
-            counts = phase1_store.save_multitarget_labels(labs)
-            statuses = [l["label_status"] for l in labs]
-            if any(s == "mature" for s in statuses):
-                maturity_status = "mature"
-            elif any(s == "pending" for s in statuses):
-                maturity_status = "pending"
-            else:
-                maturity_status = "unavailable"
-            crepo.upsert_state(sym, trade_date, maturity_status=maturity_status)
-            if maturity_status == "mature":
-                matured += 1
-            elif maturity_status == "pending":
-                pending += 1
-            results.append({"symbol": sym, "trade_date": trade_date,
-                            "status": maturity_status, "counts": counts})
+            for h in horizon_ids:
+                try:
+                    labels = label_engine.compute_multitarget_labels(
+                        sym, df, [anchor], horizon_ids=[h], today=today,
+                        snapshot_id=dsid, provider=attrs.get("source"), dataset="ohlcv")
+                    lab = labels[0] if labels else None
+                    if lab is None:
+                        crepo.upsert_label_maturity(sym, anchor, h, "error", "no_label")
+                        failed += 1
+                        continue
+                    counts = phase1_store.save_multitarget_labels([lab])
+                    rej = int(counts.get("rejected_count", 0) or 0)
+                    persisted = phase1_store.get_multitarget_label(lab.get("label_id"))
+                    if rej > 0 or persisted is None:
+                        crepo.upsert_label_maturity(
+                            sym, anchor, h, "error",
+                            "save_failed(rejected=%d,persisted=%s)" % (rej, persisted is not None))
+                        failed += 1
+                        results.append({"symbol": sym, "anchor_date": anchor, "horizon": h,
+                                        "status": "error", "counts": counts})
+                        continue
+                    stt = persisted.get("label_status") or lab.get("label_status")
+                    crepo.upsert_label_maturity(sym, anchor, h, stt, lab.get("label_reason"))
+                    if stt == "mature":
+                        matured += 1
+                    elif stt == "pending":
+                        pending += 1
+                    results.append({"symbol": sym, "anchor_date": anchor, "horizon": h,
+                                    "status": stt, "counts": counts})
+                except Exception as e:  # noqa  单周期失败不影响其他周期
+                    crepo.upsert_label_maturity(sym, anchor, h, "error", "%s: %s" % (type(e).__name__, str(e)[:200]))
+                    failed += 1
+                    results.append({"symbol": sym, "anchor_date": anchor, "horizon": h,
+                                    "status": "error", "reason": "%s: %s" % (type(e).__name__, str(e)[:200])})
         except Exception as e:  # noqa
             failed += 1
-            try:
-                crepo.upsert_state(sym, trade_date, maturity_status="error",
-                                   error="%s: %s" % (type(e).__name__, e))
-            except Exception:
-                pass
-            results.append({"symbol": sym, "trade_date": trade_date, "status": "error",
-                            "reason": "%s: %s" % (type(e).__name__, e)})
-    return {"matured": matured, "pending": pending, "failed": failed, "results": results}
+            for h in horizon_ids:
+                try:
+                    crepo.upsert_label_maturity(sym, anchor, h, "error", "%s: %s" % (type(e).__name__, str(e)[:200]))
+                except Exception:
+                    pass
+            results.append({"symbol": sym, "anchor_date": anchor, "status": "error",
+                            "reason": "%s: %s" % (type(e).__name__, str(e)[:200])})
+    return {"matured": matured, "pending": pending, "failed": failed,
+            "per_horizon": crepo.maturity_by_horizon(), "results": results}

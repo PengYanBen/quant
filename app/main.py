@@ -37,7 +37,24 @@ if not _startup_ok:
 async def lifespan(_app):
     logging_setup.setup_logging()
     logging_setup.start_cleanup_task()
-    yield
+    # 增量12 P0-03：随应用启停采集调度器（默认关闭，COLLECTOR_SCHEDULER_ENABLED=1 时启用）
+    _sched = None
+    try:
+        from .prediction.collector import scheduler as _collector_scheduler
+        _sched = _collector_scheduler.start_from_env()
+    except Exception:  # noqa  调度器启动失败必须记录日志（不静默吞）
+        import logging as _logging
+        _logging.getLogger("app.main").exception("collector scheduler start failed")
+    try:
+        yield
+    finally:
+        try:
+            if _sched is not None:
+                from .prediction.collector import scheduler as _collector_scheduler
+                _collector_scheduler.stop_scheduler()
+        except Exception:  # noqa
+            import logging as _logging
+            _logging.getLogger("app.main").exception("collector scheduler stop failed")
 
 
 app = FastAPI(title="InStock · A股智能分析系统", version="1.0", lifespan=lifespan,

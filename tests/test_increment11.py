@@ -156,14 +156,18 @@ def test_p1_03_return_and_strategy_fields_persist(fresh_db):
 
 # ===================== Task D：策略字段派生 + 验证接口 =====================
 def test_taskD_derive_and_validate():
-    f = le.derive_strategy_fields(10.0, 11.0, 0.15, -0.03, 3)
+    # 增量12 P1-05：路径极值/止盈止损以真实入场价(next_open)为基准
+    f = le.derive_strategy_fields(10.0, 11.0, 12.0, 9.0, 3)  # entry=10, exit=11, path_high=12, path_low=9
     assert f["entry_price"] == 10.0 and f["exit_price"] == 11.0 and f["holding_days"] == 3
-    assert f["take_profit_triggered"] is True and f["stop_loss_triggered"] is False
+    assert f["path_max_return_from_entry"] == round(12.0 / 10 - 1, 6)
+    assert f["path_min_return_from_entry"] == round(9.0 / 10 - 1, 6)
+    assert f["take_profit_triggered"] is True and f["stop_loss_triggered"] is True
     assert f["transaction_cost"] is not None and f["executable_return"] is not None
     assert le.validate_strategy_fields(f)["ok"]
-    # entry 缺失 → entry_price None（不用 anchor close 冒充），holding/收益仍可部分为空
-    f2 = le.derive_strategy_fields(None, 11.0, None, None, 3)
+    # entry 缺失 → 依赖 entry 的字段全为 None（不用 anchor close 冒充）
+    f2 = le.derive_strategy_fields(None, 11.0, 12.0, 9.0, 3)
     assert f2["entry_price"] is None and f2["executable_return"] is None
+    assert f2["stop_loss_triggered"] is None and f2["take_profit_triggered"] is None
     assert not le.validate_strategy_fields({"entry_price": -1})["ok"]
 
 
@@ -190,7 +194,7 @@ def test_taskA_collection_idempotent_and_no_overwrite(fresh_db):
     r1 = collector_service.run_daily_collection(["600000"], trade_date="2026-12-15", _provider=_prov())
     assert r1["ok_count"] == 1
     st = crepo.get_state("600000", "2026-12-15")
-    assert st["status"] == "collected" and st["data_snapshot_id"] and st["feature_snapshot_id"]
+    assert st["status"] == "complete" and st["data_snapshot_id"] and st["feature_snapshot_id"]
     assert st["pit_class"] == "real_pit_forward"
     # 幂等：再次运行跳过
     r2 = collector_service.run_daily_collection(["600000"], trade_date="2026-12-15", _provider=_prov())

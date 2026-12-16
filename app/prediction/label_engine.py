@@ -330,8 +330,9 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
                 exec_ret = round(float(tc) / float(_next_open) - 1.0, 6)
             _pmax_ret = round(float(maxh) / ap - 1.0, 6)
             _pmin_ret = round(float(minl) / ap - 1.0, 6)
-            # Task D（增量11）：持有期路径/交易策略字段（定义 + 派生；entry 用真实次开，缺失为 None）
-            _strat = derive_strategy_fields(_next_open, tc, _pmax_ret, _pmin_ret, ti - ai)
+            # P1-05（增量12）：路径极值/止盈止损基于**真实入场价(next_open)**重算；entry 缺失则相关字段 NULL。
+            # 同时保留 anchor 收盘参考收益(path_max_return/path_min_return) 与 next_open 可执行收益两套语义，不混用。
+            _strat = derive_strategy_fields(_next_open, tc, maxh, minl, ti - ai)
             rec.update(
                 label_status=MATURE, label_reason="ok",
                 target_open=round(float(o[ti]), 4), target_high=round(float(hi[ti]), 4),
@@ -346,8 +347,11 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
                 entry_price=_strat["entry_price"], exit_price=_strat["exit_price"],
                 holding_days=_strat["holding_days"], transaction_cost=_strat["transaction_cost"],
                 executable_return=_strat["executable_return"],
+                path_max_return_from_entry=_strat["path_max_return_from_entry"],
+                path_min_return_from_entry=_strat["path_min_return_from_entry"],
                 stop_loss_triggered=_strat["stop_loss_triggered"],
                 take_profit_triggered=_strat["take_profit_triggered"],
+                calculation_rule_version=_strat["calculation_rule_version"],
                 label_available_at=_close_ts(target),
             )
             out.append(rec)
@@ -360,28 +364,45 @@ STRATEGY_STOP_LOSS = -0.05
 STRATEGY_TAKE_PROFIT = 0.10
 
 
-def derive_strategy_fields(next_open, target_close, path_max_return, path_min_return, holding_days,
+STRATEGY_RULE_VERSION = "exec_entry_v2"
+
+
+def derive_strategy_fields(entry_price, target_close, path_max_high, path_min_low, holding_days,
                            cost_bps=STRATEGY_COST_BPS, stop_loss=STRATEGY_STOP_LOSS, take_profit=STRATEGY_TAKE_PROFIT):
-    """派生策略字段：entry=真实次开（缺失 None，不用 anchor close 冒充），exit=目标收盘，含交易成本、
-    可执行收益、止盈/止损触发（基于持有期路径极值）。"""
+    """P1-05：策略字段派生。**所有依赖真实入场价的字段以 next_open(entry) 为基准**：
+    - 路径最高/最低相对 entry 重算 path_max_return_from_entry / path_min_return_from_entry；
+    - 止盈/止损触发基于 entry 相对路径极值（不做先后顺序推断，仅极值是否触及）；
+    - entry 缺失（无次日开盘）→ 上述依赖字段与止盈止损一律 None（不用 anchor 收盘冒充）；
+    - exit_price 记目标日收盘（参考），**不**据此判为止盈/止损退出价。
+    """
     out = {"entry_price": None, "exit_price": None, "holding_days": None, "transaction_cost": None,
-           "executable_return": None, "stop_loss_triggered": None, "take_profit_triggered": None}
+           "executable_return": None, "path_max_return_from_entry": None, "path_min_return_from_entry": None,
+           "stop_loss_triggered": None, "take_profit_triggered": None,
+           "calculation_rule_version": STRATEGY_RULE_VERSION}
     try:
-        if next_open is not None and float(next_open) > 0:
-            out["entry_price"] = round(float(next_open), 4)
+        ep = float(entry_price) if entry_price is not None else None
+        if ep is not None and ep <= 0:
+            ep = None
+        if ep is not None:
+            out["entry_price"] = round(ep, 4)
         if target_close is not None and float(target_close) > 0:
             out["exit_price"] = round(float(target_close), 4)
         if holding_days is not None:
             out["holding_days"] = int(holding_days)
-        if out["entry_price"] is not None and out["exit_price"] is not None:
-            gross = out["exit_price"] / out["entry_price"] - 1.0
-            cost = 2.0 * (float(cost_bps) / 10000.0)
-            out["transaction_cost"] = round(out["entry_price"] * cost, 6)
-            out["executable_return"] = round(gross - cost, 6)
-        if path_min_return is not None:
-            out["stop_loss_triggered"] = bool(float(path_min_return) <= float(stop_loss))
-        if path_max_return is not None:
-            out["take_profit_triggered"] = bool(float(path_max_return) >= float(take_profit))
+        if ep is not None:
+            if out["exit_price"] is not None:
+                gross = out["exit_price"] / ep - 1.0
+                cost = 2.0 * (float(cost_bps) / 10000.0)
+                out["transaction_cost"] = round(ep * cost, 6)
+                out["executable_return"] = round(gross - cost, 6)
+            if path_max_high is not None:
+                out["path_max_return_from_entry"] = round(float(path_max_high) / ep - 1.0, 6)
+            if path_min_low is not None:
+                out["path_min_return_from_entry"] = round(float(path_min_low) / ep - 1.0, 6)
+            if out["path_min_return_from_entry"] is not None:
+                out["stop_loss_triggered"] = bool(out["path_min_return_from_entry"] <= float(stop_loss))
+            if out["path_max_return_from_entry"] is not None:
+                out["take_profit_triggered"] = bool(out["path_max_return_from_entry"] >= float(take_profit))
     except Exception:
         pass
     return out
@@ -403,4 +424,10 @@ def validate_strategy_fields(fields) -> dict:
     er = fields.get("executable_return")
     if er is not None and not isinstance(er, (int, float)):
         reasons.append("executable_return_invalid")
+    # entry 缺失时，依赖 entry 的字段必须为 None（不得用 anchor close 冒充）
+    if fields.get("entry_price") is None:
+        for k in ("executable_return", "transaction_cost", "path_max_return_from_entry",
+                  "path_min_return_from_entry", "stop_loss_triggered", "take_profit_triggered"):
+            if fields.get(k) is not None:
+                reasons.append("%s_should_be_null_without_entry" % k)
     return {"ok": len(reasons) == 0, "reasons": reasons}
