@@ -137,3 +137,28 @@ Phase0 → Phase1 → Phase2 → Phase3 → Phase4 → Phase5 → Phase6 → Pha
 - **Phase 1（Feature Snapshots + Multi-Horizon Labels）已完成**：交付 `label_engine.py`、`feature_snapshot.py`、`pit_validation.py`、`phase1_store.py`（4 表迁移/回滚）、`phase1_api.py`（API）、`decision/formulas.py`（§9 数学修订）+ 6 个测试文件（40 tests）。全量 132 passed。
 - 详见 `docs/PHASE1_IMPLEMENTATION_REPORT.md`。
 - **Phase 2 开始前依赖**：以 `multi_horizon_labels`（仅 mature）为训练标签源、`feature_snapshots` 为特征源、`pit_validation` 为准入闸门；风险：purge/embargo 未实现、财务/新闻 PIT 未接入、数据版本为追溯标识非内容快照。
+
+
+---
+
+## 增量 12.2 小结与增量 13 路线（2026-12-16）
+
+### 12.2 已交付（工程能力）
+- P0-01 统一预测事件时间（`PREDICTION_SIGNAL_TIME`=15:05、持久化 `prediction_at`、训练优先用真实预测时间）；
+- P0-02 本地采集证据 `local_capture_evidence`（哈希重算校验，与 vendor 区分）；
+- P0-03 采集→快照→成熟标签→训练证据链全链路关联（`local_capture_evidence_id`）；
+- P0-04 Strict PIT 五类加固 + 状态口径分离；
+- P1-01 调度器停止诚实化；P1-02 时间字段统一为 timeutil（Asia/Shanghai）。
+
+### 增量 13：买卖决策引擎（下一阶段，本次仅规划）
+> 产品是**买卖决策**（买入价区间/最高买价/卖出价/净收益/风险），不是模型涨跌百分比。复用 `app/prediction/decision/formulas.py`（`solve_buy_range/build_exit_plan/order_buy_cost/order_sell_proceeds/order_net_pnl/feasible_stop_order/_scenarios`），禁止重造公式。
+
+1. **buy_decision service**：输入（现价+行情时间、所选周期、各模型分位、样本外验证/校准状态、波动率、MAE/MFE、模型一致性、真实成本、板块/ST/涨跌停规则、资金/股数、最低目标净收益率、最大可承受亏损、风险收益比约束）→ 输出（推荐周期及理由、合理买入区间、最高可接受买价、建议买入价及依据、低于目标时的等待条件、当前价是否已无优势）。
+2. **sell_decision service**：P10/P25/P50/P75/P90 目标价、首选卖出价、止盈价、止损参考价（依真实路径 MAE/波动/最大亏损，修复 `solve_buy_range` 中 `mae_pctl` 固定 0.0）、双边成本保本价、持有期限/时间退出、各价位净收益/净利润、最大不利波动与风险收益比。**P10 是持有期终点收益分位，不等于最低价；止损用真实路径 MAE。**
+3. **数据**：新表 `buy_decision_snapshots`（decision_id/symbol/base_time/prediction_snapshot_id/model_ver/feature_ver/horizon/cost_ver/rule_ver/risk_params/formula_ver/calc_trace/buy_range/max_buy/primary_sell/stop/breakeven/net_return/max_adverse/status(OK/NA/BLOCKED)/reason）。每次决策必落库，可解释可复算可回测。
+4. **API**（向后兼容新增）：`POST /decision/buy`、`/decision/sell`、`/decision/full`、`GET /decision/{id}`、`GET /decision/history`。
+5. **UI**：预测中心「买卖决策」卡片；数据/成本/规则不足→显示 N/A/BLOCKED 原因，不显示貌似精确推荐价。
+6. **真实交易回测**（不以 MAE/RMSE/方向准确率充当策略证据）：真实成交价、双边佣金(含最低佣金)、印花税、过户费、滑点、整手约束、涨跌停/停牌/ST/上市初期规则、止盈止损触发顺序(同日高低双触发保守处理)、超期时间退出；输出总/年化收益、净利润、胜率、盈亏比、Profit Factor、最大回撤、Sharpe、平均持有、交易次数、MAE/MFE、分市场状态表现；严格区分 `fixture_backtest` 与真实 Strict PIT 回测。
+
+### 验收前置（强依赖 12.2）
+真实 PIT 样本可稳定累积（需授权采集）→ 成熟标签 → Strict PIT 训练集 PASS → 预测分位数/校准 → 买卖决策引擎；任一环缺证据 → 决策输出 BLOCKED。

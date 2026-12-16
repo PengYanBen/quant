@@ -79,7 +79,8 @@ def quality_status(symbol=None):
     real_pit = sum(1 for s in states if s.get("pit_class") == "strict_pit_pass")
     forward_obs = sum(1 for s in states if s.get("pit_class") == "forward_observed")
     hist_non_pit = sum(1 for s in states if s.get("pit_class") == "historical_non_pit")
-    unknown_pit = sum(1 for s in states if s.get("pit_class") not in ("strict_pit_pass", "forward_observed", "historical_non_pit"))
+    unknown_pit = sum(1 for s in states if s.get("pit_class") not in ("strict_pit_pass", "forward_observed", "historical_non_pit", "blocked"))
+    blocked_pit = sum(1 for s in states if s.get("pit_class") == "blocked")
     data_ok = sum(1 for s in states if s.get("data_snapshot_id"))
     feature_ok = sum(1 for s in states if s.get("feature_snapshot_id"))
     data_success_rate = round(data_ok / total, 4) if total else None
@@ -108,6 +109,10 @@ def quality_status(symbol=None):
                 d["blocked"] += 1
 
     vendor_vintage_count = _safe(errors, "vendor_vintage", lambda: _vendor_count(symbol), default="unavailable")
+    # 增量12.2 P0-04：本地采集证据数（与 vendor vintage 分开统计；查询失败→unavailable，不伪装 0）
+    local_capture_evidence_count = _safe(errors, "local_capture_evidence",
+                                         lambda: len(phase1_store.list_local_capture_evidence(symbol=symbol)),
+                                         default="unavailable")
 
     # 逐周期成熟度（来自 label_maturity 表）
     try:
@@ -150,10 +155,13 @@ def quality_status(symbol=None):
 
     return {
         "total_snapshots": total,
+        "real_capture_snapshots": data_ok,
         "real_pit_snapshots": real_pit,
         "forward_observed_snapshots": forward_obs,
         "historical_non_pit_snapshots": hist_non_pit,
         "unknown_pit_snapshots": unknown_pit,
+        "invalid_pit_snapshots": blocked_pit,
+        "local_capture_evidence_count": local_capture_evidence_count,
         "fixture_synthetic_snapshots": 0,
         "data_collection_success_rate": data_success_rate,
         "feature_generation_success_rate": feature_success_rate,

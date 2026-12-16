@@ -5,9 +5,8 @@
 """
 from __future__ import annotations
 
-import datetime as _dt
-
 from .. import data_adapter
+from .. import timeutil
 
 
 def fetch_history(symbol, days=None):
@@ -16,7 +15,7 @@ def fetch_history(symbol, days=None):
     meta: symbol/provider/first_observed_at(真实观察时间)/data_as_of/vendor_published_at(供应商无→None)/ok/reason。
     """
     df, q = data_adapter.load_history(str(symbol), days=days)
-    first_observed_at = _dt.datetime.now().isoformat(timespec="seconds")
+    first_observed_at = timeutil.now_iso()  # P1-02：带时区（Asia/Shanghai）真实观察时间
     attrs = dict(getattr(df, "attrs", {}) or {}) if df is not None else {}
     meta = {
         "symbol": str(symbol),

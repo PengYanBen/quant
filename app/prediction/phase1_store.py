@@ -30,6 +30,7 @@ PHASE1_TABLES = (
     "calendar_versions",
     "data_snapshot_metadata",
     "multitarget_labels",
+    "local_capture_evidence",
 )
 
 
@@ -88,7 +89,7 @@ def init_phase1_tables() -> None:
             label_status TEXT, label_reason TEXT, label_available_at TEXT,
             price_data_version TEXT, snapshot_id TEXT, adjustment_version TEXT,
             calendar_version_id TEXT, calculation_version TEXT, label_schema_version TEXT,
-            provider TEXT, dataset TEXT, data_vintage_id TEXT, vendor_evidence_id TEXT,
+            provider TEXT, dataset TEXT, data_vintage_id TEXT, vendor_evidence_id TEXT, local_capture_evidence_id TEXT,
             reference_return_from_anchor_close REAL, executable_return_from_next_open REAL,
             entry_price REAL, exit_price REAL, holding_days INTEGER, transaction_cost REAL,
             executable_return REAL, stop_loss_triggered INTEGER, take_profit_triggered INTEGER,
@@ -98,7 +99,7 @@ def init_phase1_tables() -> None:
         # P0-04（增量10）：Vendor Vintage 证据关联列（provider/dataset/data_vintage_id/vendor_evidence_id）
         _ensure_columns(c, "multitarget_labels", [
             ("provider", "TEXT"), ("dataset", "TEXT"),
-            ("data_vintage_id", "TEXT"), ("vendor_evidence_id", "TEXT"),
+            ("data_vintage_id", "TEXT"), ("vendor_evidence_id", "TEXT"), ("local_capture_evidence_id", "TEXT"),
             ("reference_return_from_anchor_close", "REAL"), ("executable_return_from_next_open", "REAL"),
             ("entry_price", "REAL"), ("exit_price", "REAL"), ("holding_days", "INTEGER"),
             ("transaction_cost", "REAL"), ("executable_return", "REAL"),
@@ -135,6 +136,14 @@ def init_phase1_tables() -> None:
             adjust_factor_version TEXT, schema_version TEXT, evidence_uri TEXT,
             verification_status TEXT, verified_at TEXT, created REAL,
             UNIQUE(provider, dataset, symbol, data_vintage_id))""")
+        # 增量12.2 P0-02：本地采集证据（与 vendor vintage 明确区分；证明力仅限采集时刻之后）
+        c.execute("""CREATE TABLE IF NOT EXISTS local_capture_evidence(
+            evidence_id TEXT PRIMARY KEY, evidence_type TEXT DEFAULT 'local_capture',
+            provider TEXT, dataset TEXT, symbol TEXT, data_snapshot_id TEXT, data_vintage_id TEXT,
+            content_hash TEXT, source_version TEXT, adjust_method TEXT, adjust_factor_version TEXT,
+            schema_version TEXT, captured_at TEXT, fetched_at TEXT, evidence_uri TEXT,
+            verification_status TEXT, verified_at TEXT, created REAL,
+            UNIQUE(symbol, data_snapshot_id, content_hash))""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_fs_sym_date ON feature_snapshots(symbol, anchor_date)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_mhl_sym_date ON multi_horizon_labels(symbol, anchor_date)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_mhl_status ON multi_horizon_labels(label_status, horizon)")
@@ -830,7 +839,7 @@ MTL_COLS = ["label_id", "symbol", "anchor_date", "horizon", "target_date", "anch
             "path_max_high", "path_min_low", "path_max_date", "path_min_date", "path_max_return", "path_min_return",
             "label_status", "label_reason", "label_available_at", "price_data_version", "snapshot_id",
             "adjustment_version", "calendar_version_id", "calculation_version", "label_schema_version", "created_at",
-            "provider", "dataset", "data_vintage_id", "vendor_evidence_id",
+            "provider", "dataset", "data_vintage_id", "vendor_evidence_id", "local_capture_evidence_id",
             "reference_return_from_anchor_close", "executable_return_from_next_open",
             "entry_price", "exit_price", "holding_days", "transaction_cost",
             "executable_return", "stop_loss_triggered", "take_profit_triggered",
@@ -861,6 +870,7 @@ def save_multitarget_labels(labels) -> dict:
                      l.get("calendar_version_id"), l.get("calculation_version"), l.get("label_schema_version"),
                      l.get("created_at") or time.time(),
                      l.get("provider"), l.get("dataset"), l.get("data_vintage_id"), l.get("vendor_evidence_id"),
+                     l.get("local_capture_evidence_id"),
                      l.get("reference_return_from_anchor_close"), l.get("executable_return_from_next_open"),
                      l.get("entry_price"), l.get("exit_price"), l.get("holding_days"), l.get("transaction_cost"),
                      l.get("executable_return"),
@@ -925,3 +935,108 @@ def find_feature_snapshot_strict(symbol, anchor_date, source_data_snapshot_id,
     if len(snaps) > 1:
         return {"ok": False, "snapshot": None, "reason": "feature_snapshot_ambiguous", "match_count": len(snaps)}
     return {"ok": True, "snapshot": snaps[0], "reason": None, "match_count": 1}
+
+
+# ================= 增量12.2 P0-02：Local Capture Evidence Repository =================
+_LOCAL_CAP_COLS = ["evidence_id", "evidence_type", "provider", "dataset", "symbol", "data_snapshot_id",
+                   "data_vintage_id", "content_hash", "source_version", "adjust_method",
+                   "adjust_factor_version", "schema_version", "captured_at", "fetched_at",
+                   "evidence_uri", "verification_status", "verified_at", "created"]
+
+
+def save_local_capture_evidence(rec) -> str:
+    """写入本地采集证据（不可变；幂等；冲突抛 ValueError）。
+
+    写入本身**不**自动 verified —— 必须经 verify_local_capture_evidence() 重新计算内容哈希通过。
+    """
+    _ensure()
+    provider = rec.get("provider"); dataset = rec.get("dataset"); symbol = rec.get("symbol")
+    dsid = rec.get("data_snapshot_id"); ch = rec.get("content_hash")
+    eid = rec.get("evidence_id") or _det_id(["lce", symbol, dsid, ch])
+    with _lock, _conn() as c:
+        row = c.execute("SELECT evidence_id,content_hash FROM local_capture_evidence WHERE evidence_id=? OR "
+                        "(symbol=? AND data_snapshot_id=? AND content_hash=?)",
+                        (eid, symbol, dsid, ch)).fetchone()
+        if row is not None:
+            if str(row[1]) != str(ch):
+                raise ValueError("local_capture_evidence_conflict: existing differs for evidence_id=%s" % eid)
+            return str(row[0])
+        c.execute("INSERT INTO local_capture_evidence(%s) VALUES(%s)" % (
+            ",".join(_LOCAL_CAP_COLS), ",".join(["?"] * len(_LOCAL_CAP_COLS))),
+            (eid, rec.get("evidence_type") or "local_capture", provider, dataset, symbol, dsid,
+             rec.get("data_vintage_id"), ch, rec.get("source_version"), rec.get("adjust_method"),
+             rec.get("adjust_factor_version"), rec.get("schema_version"), rec.get("captured_at"),
+             rec.get("fetched_at"), rec.get("evidence_uri"), rec.get("verification_status") or "pending",
+             rec.get("verified_at"), time.time()))
+    return eid
+
+
+def get_local_capture_evidence(evidence_id=None, symbol=None, data_snapshot_id=None):
+    _ensure()
+    with _lock, _conn() as c:
+        if evidence_id:
+            row = c.execute("SELECT %s FROM local_capture_evidence WHERE evidence_id=?" % ",".join(_LOCAL_CAP_COLS),
+                            (evidence_id,)).fetchone()
+        else:
+            row = c.execute("SELECT %s FROM local_capture_evidence WHERE symbol=? AND data_snapshot_id=? "
+                            "ORDER BY created DESC LIMIT 1" % ",".join(_LOCAL_CAP_COLS),
+                            (symbol, data_snapshot_id)).fetchone()
+    return dict(zip(_LOCAL_CAP_COLS, row)) if row else None
+
+
+def list_local_capture_evidence(symbol=None):
+    _ensure()
+    with _lock, _conn() as c:
+        if symbol:
+            rows = c.execute("SELECT %s FROM local_capture_evidence WHERE symbol=? ORDER BY created"
+                             % ",".join(_LOCAL_CAP_COLS), (str(symbol),)).fetchall()
+        else:
+            rows = c.execute("SELECT %s FROM local_capture_evidence ORDER BY created"
+                             % ",".join(_LOCAL_CAP_COLS)).fetchall()
+    return [dict(zip(_LOCAL_CAP_COLS, r)) for r in rows]
+
+
+def verify_local_capture_evidence(evidence_id) -> dict:
+    """校验本地采集证据：重算 Data Snapshot 内容哈希，与证据 content_hash / schema / adjust 比对。
+
+    仅 hash 一致 + 关键字段齐全 → verification_status='verified'（回写）；否则 'failed'。
+    **不能凭创建一条记录就自动 verified。**
+    """
+    _ensure()
+    from . import timeutil as _tu
+    ev = get_local_capture_evidence(evidence_id=evidence_id)
+    if not ev:
+        return {"ok": False, "reasons": ["evidence_not_found"], "verification_status": "missing"}
+    reasons = []
+    ds = get_data_snapshot_content(ev.get("data_snapshot_id"))
+    if not ds:
+        reasons.append("data_snapshot_missing")
+    if not ev.get("content_hash"):
+        reasons.append("content_hash_missing")
+    if not ev.get("captured_at"):
+        reasons.append("captured_at_missing")
+    if not ev.get("schema_version"):
+        reasons.append("schema_version_missing")
+    if not ev.get("adjust_factor_version"):
+        reasons.append("adjust_factor_version_missing")
+    if ds:
+        for f in ("source", "adjust"):
+            if ev.get(f) and ds.get(f) and str(ev.get(f)) != str(ds.get(f)):
+                reasons.append("%s_mismatch" % f)
+        cj = ds.get("content_json")
+        if not cj:
+            reasons.append("data_content_missing")
+        else:
+            try:
+                from . import data_versioning as _dv
+                rec_df = _dv.df_from_content_json(cj)
+                if _dv.content_hash(rec_df) != ev.get("content_hash"):
+                    reasons.append("content_hash_mismatch")
+            except Exception as e:  # noqa
+                reasons.append("content_hash_verify_failed:%s" % type(e).__name__)
+    ok = len(reasons) == 0
+    status = "verified" if ok else "failed"
+    with _lock, _conn() as c:
+        c.execute("UPDATE local_capture_evidence SET verification_status=?, verified_at=? WHERE evidence_id=?",
+                  (status, (_tu.now_iso() if ok else None), evidence_id))
+    return {"ok": ok, "reasons": reasons, "verification_status": status}

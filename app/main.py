@@ -51,7 +51,12 @@ async def lifespan(_app):
         try:
             if _sched is not None:
                 from .prediction.collector import scheduler as _collector_scheduler
-                _collector_scheduler.stop_scheduler()
+                _res = _collector_scheduler.stop_scheduler()
+                try:
+                    import logging as _logging
+                    _logging.getLogger("app.main").info("collector scheduler stop result: %s", _res)
+                except Exception:
+                    pass
         except Exception:  # noqa
             import logging as _logging
             _logging.getLogger("app.main").exception("collector scheduler stop failed")

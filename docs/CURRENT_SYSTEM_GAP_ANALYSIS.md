@@ -162,3 +162,20 @@ CI：`.github/workflows/ci.yml`。测试：`tests/`。
 - **P0-2（多周期训练型模型）仍开放**：本轮只做「标签地基」，未做 Ridge/LGBM/XGB/ARIMA 的六周期训练；但 `multi_horizon_labels`（仅 mature 可训练）已为 Phase 2 就绪。
 - **P1-4（feature_snapshots/逐特征可用时间）部分完成**：价格/技术特征 available_at 已落库；财务/新闻特征未接入，PIT 证据仍限价格链。
 - 详见 `docs/PHASE1_IMPLEMENTATION_REPORT.md`。
+
+
+---
+
+## 增量 12.2 差距修复（2026-12-16，基线 8739d90）
+
+| 差距 | 12.2 前 | 12.2 后（工程能力） | 真实数据状态 |
+|---|---|---|---|
+| 预测时点与采集时点矛盾（15:00 vs 15:05） | 固定 15:00 推导，真实采集 15:05 后 → 样本永远不满足 PIT | 新增 `PREDICTION_SIGNAL_TIME`(默认15:05) + 持久化真实 `prediction_at`；前瞻样本用真实预测时间 | 工程 FIXED；真实样本累积 BLOCKED（无授权采集） |
+| 无 Vendor Vintage 时无法积累可训练样本 | 无 vendor → 全部 `vendor_vintage_evidence_missing` | 新增 `local_capture_evidence`（与 vendor 区分），前瞻样本可用本地证据；历史回填仍拒绝 | 工程 FIXED；真实证据 0 |
+| 采集→快照→标签→训练证据链断裂 | 标签/训练不含本地证据 id | `local_capture_evidence_id` 全链路传递；`build_multitarget_dataset_from_store` 校验 verified+内容哈希+`captured_at<=prediction_at`；provenance 记录 | 工程 FIXED |
+| classify_pit 边界不严 | data_as_of 缺失/未来可判通过 | 五类加固；data_as_of 缺失→unknown；未来/特征/采集/供应商晚于预测→拒绝；vendor 缺失需本地证据 | 工程 FIXED |
+| 状态口径混淆 | 初步时间分类可能被当完整 PIT | 分开统计：真实采集快照/ strict_pit_pass / forward_observed / historical_non_pit / unknown / invalid / 本地证据数；查询失败→unavailable | 工程 FIXED |
+| 调度器停止可能误报 | `stop_scheduler` 返回 True | 返回真实 `{loop_stopped,active_run_tasks,all_stopped}`，活跃任务不丢引用、不谎报 | 工程 FIXED |
+| 时间字段 naive | 多处 `datetime.now()` | 统一 `timeutil`（Asia/Shanghai，aware）；跨时区一致 | 工程 FIXED |
+
+**仍未闭合（下一阶段/需授权）**：真实行情采集（需授权长期调度 `COLLECTOR_SCHEDULER_ENABLED=1`）；采集 HTTP 超时深层接线；真实样本累积→成熟→Strict PIT 训练集→买卖决策引擎。**当前真实行情/Vendor Vintage/Strict PIT 合格样本/成熟标签/生产训练/真实策略回测：全部 BLOCKED（未用测试数据伪造）。**

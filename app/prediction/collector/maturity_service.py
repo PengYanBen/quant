@@ -41,11 +41,16 @@ def process_maturity(symbols=None, today=None, horizon_ids=None):
                 results.append({"symbol": sym, "anchor_date": anchor, "status": "no_snapshot"})
                 continue
             attrs = dict(getattr(df, "attrs", {}) or {})
+            # 增量12.2 P0-02/P0-03：取该 Data Snapshot 的本地采集证据，绑定到标签
+            _lce = phase1_store.get_local_capture_evidence(symbol=sym, data_snapshot_id=dsid)
+            _lce_id = (_lce or {}).get("evidence_id")
+            _dv_id = (_lce or {}).get("data_vintage_id")
             for h in horizon_ids:
                 try:
                     labels = label_engine.compute_multitarget_labels(
                         sym, df, [anchor], horizon_ids=[h], today=today,
-                        snapshot_id=dsid, provider=attrs.get("source"), dataset="ohlcv")
+                        snapshot_id=dsid, provider=attrs.get("source"), dataset="ohlcv",
+                        data_vintage_id=_dv_id, local_capture_evidence_id=_lce_id)
                     lab = labels[0] if labels else None
                     if lab is None:
                         crepo.upsert_label_maturity(sym, anchor, h, "error", "no_label")

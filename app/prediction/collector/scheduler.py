@@ -328,10 +328,16 @@ def start_from_env():
 def stop_scheduler():
     global _SCHEDULER
     if _SCHEDULER:
-        _SCHEDULER.stop()
-        _log.info("collector scheduler stopped")
+        result = _SCHEDULER.stop()
+        _log.info("collector scheduler stopped: %s", result)
+        # 增量12.2 P1-01：仍有后台任务运行时，不丢弃调度器引用、不谎报已停止
+        if not result.get("all_stopped"):
+            _log.warning("collector scheduler stop incomplete; active tasks=%s",
+                         result.get("active_run_tasks"))
+            return result
         _SCHEDULER = None
-    return True
+        return result
+    return {"loop_stopped": True, "active_run_tasks": [], "all_stopped": True}
 
 
 def get_scheduler():

@@ -141,7 +141,7 @@ def load_history(code: str, days: int | None = None, strict: bool = True, check_
                 asof = None
         if asof:
             try:
-                stale = (pd.Timestamp.today().normalize() - pd.Timestamp(asof)).days
+                stale = (pd.Timestamp.now(tz="Asia/Shanghai").normalize().tz_localize(None) - pd.Timestamp(asof)).days
                 if stale > config.PREDICTION_MAX_STALE_DAYS:
                     q.issues.append("行情数据陈旧：data_asof=%s，距今 %d 天 > 上限 %d 天"
                                     % (asof, stale, config.PREDICTION_MAX_STALE_DAYS))

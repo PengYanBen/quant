@@ -522,7 +522,7 @@ def settle_pending(codes=None, limit=200):
     """P1-06：结算；临时缺数据写“可重试”状态（不落终态），后续可再次结算；结算前校验 dq.ok。"""
     pending = mh_repository.list_pending_predictions(limit=limit)
     settled, skipped, cache = 0, [], {}
-    today = pd.Timestamp.today().normalize()
+    today = pd.Timestamp.now(tz="Asia/Shanghai").normalize().tz_localize(None)
     for p in pending:
         code = p["symbol"]; target_date = p["target_date"]
         if codes and code not in codes:

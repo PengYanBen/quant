@@ -155,7 +155,7 @@ MT_CALC_VERSION = "multitarget_label_v1"
 
 def _mt_mk(symbol, anchor, hcfg, target, anchor_price, status, reason,
            cal_id, pdv, adj_ver, snapshot_id, calc_version,
-           provider=None, dataset=None, data_vintage_id=None, vendor_evidence_id=None):
+           provider=None, dataset=None, data_vintage_id=None, vendor_evidence_id=None, local_capture_evidence_id=None):
     hid = hcfg["horizon_id"]
     return {
         "label_id": _det(["mtl", symbol, anchor, hid, pdv or "", calc_version]),
@@ -172,7 +172,7 @@ def _mt_mk(symbol, anchor, hcfg, target, anchor_price, status, reason,
         "label_schema_version": MT_LABEL_SCHEMA_VERSION,
         # P0-04（增量10）：Vendor Vintage 证据关联字段（真实关联由调用方传入，缺失即 None，绝不猜测）
         "provider": provider, "dataset": dataset,
-        "data_vintage_id": data_vintage_id, "vendor_evidence_id": vendor_evidence_id,
+        "data_vintage_id": data_vintage_id, "vendor_evidence_id": vendor_evidence_id, "local_capture_evidence_id": local_capture_evidence_id,
         "path_max_return_from_entry": None, "path_min_return_from_entry": None,
         "calculation_rule_version": None,
     }
@@ -219,7 +219,8 @@ def _normalize_ohlcv(symbol, df):
 
 def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
                                snapshot_id=None, calc_version=MT_CALC_VERSION, calendar_version=None,
-                               provider=None, dataset=None, data_vintage_id=None, vendor_evidence_id=None):
+                               provider=None, dataset=None, data_vintage_id=None, vendor_evidence_id=None,
+                               local_capture_evidence_id=None):
     """生成多目标标签：目标日 OHLC（T+N，交易日历）+ 持有期路径 max/min。
 
     Task F（增量10）：
@@ -264,7 +265,7 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
     if not isinstance(anchor_dates, (list, tuple)):
         anchor_dates = [anchor_dates]
     ev = dict(provider=provider, dataset=dataset, data_vintage_id=data_vintage_id,
-              vendor_evidence_id=vendor_evidence_id)
+              vendor_evidence_id=vendor_evidence_id, local_capture_evidence_id=local_capture_evidence_id)
 
     def _mk(*a, **k):
         r = _mt_mk(*a, **k)

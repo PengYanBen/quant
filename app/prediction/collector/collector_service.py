@@ -28,7 +28,7 @@ def _exc(e):
 
 
 def _run_id(trade_date, attempt=0):
-    blob = "%s|%s|%s" % (trade_date, _dt.datetime.now().isoformat(), attempt)
+    blob = "%s|%s|%s" % (trade_date, timeutil.now_iso(), attempt)
     return "run-" + hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
@@ -70,7 +70,7 @@ def run_daily_collection(symbols, trade_date=None, days=None, _provider=None,
     trade_date = resolve_trade_date(trade_date)
     fetch = _provider or provider_adapter.fetch_history
     run_id = _run_id(trade_date, retry_count)
-    started = _dt.datetime.now().timestamp()
+    started = timeutil.now().timestamp()
     ok = failed = skipped = partial = 0
     results = []
     symbols = [str(s).strip() for s in symbols if str(s).strip()]
@@ -112,6 +112,8 @@ def run_daily_collection(symbols, trade_date=None, days=None, _provider=None,
                           first_observed_at=d.get("first_observed_at"), fetched_at=d.get("fetched_at"),
                           vendor_published_at=d.get("vendor_published_at"), pit_class=res.get("pit_class"),
                           pit_rule_version=res.get("pit_rule_version"),
+                          prediction_at=res.get("prediction_at"),
+                          local_capture_evidence_id=res.get("local_capture_evidence_id"),
                           maturity_status="pending")
             if d["ok"] and f["ok"]:
                 crepo.upsert_state(sym, trade_date, status="complete",
@@ -145,7 +147,7 @@ def run_daily_collection(symbols, trade_date=None, days=None, _provider=None,
             except Exception:
                 pass
             results.append({"symbol": sym, "status": "failed", "reason": _exc(e)})
-    finished = _dt.datetime.now().timestamp()
+    finished = timeutil.now().timestamp()
     overall = "complete" if (failed == 0 and partial == 0) else ("partial" if (ok > 0 or partial > 0) else "failed")
     error_summary = None
     if failed or partial:

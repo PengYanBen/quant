@@ -331,7 +331,7 @@ def test_p0_01_valid_strict_passes_with_evidence():
     r = _p01_run(label, snap, ds, cal)
     assert r["sample_count"] == 1, r["excluded_samples"]
     s = r["samples"][0]
-    assert s["sample_prediction_at"] == "2020-06-01T15:00:00+08:00"
+    assert s["sample_prediction_at"] == "2020-06-01T15:05:00+08:00"  # 增量12.2 P0-01：默认信号时刻改为 15:05（收盘后采集完成），非 15:00
     assert s["training_cutoff"] == "2028-12-31"
     for k in ["sample_prediction_at", "training_cutoff", "source_data_fetched_at", "source_data_available_at",
               "feature_snapshot_available_at", "per_feature_available_at_evidence", "calendar_fetched_at",

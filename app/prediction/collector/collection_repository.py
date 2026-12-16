@@ -22,6 +22,7 @@ _inited = [False]
 _STATE_COLS = ["symbol", "trade_date", "status", "data_snapshot_id", "feature_snapshot_id",
                "first_observed_at", "vendor_published_at", "data_as_of", "fetched_at",
                "feature_computed_at", "prediction_cutoff", "content_hash", "pit_class", "pit_rule_version",
+               "prediction_at", "local_capture_evidence_id",
                "maturity_status", "feature_error", "feature_error_at", "retry_count",
                "last_error", "last_success_at", "updated_at"]
 
@@ -66,6 +67,7 @@ def init_collection_tables():
         _ensure_columns(c, "collection_state", [
             ("fetched_at", "TEXT"), ("feature_computed_at", "TEXT"), ("prediction_cutoff", "TEXT"),
             ("pit_rule_version", "TEXT"),
+            ("prediction_at", "TEXT"), ("local_capture_evidence_id", "TEXT"),
             ("feature_error", "TEXT"), ("feature_error_at", "TEXT"), ("retry_count", "INTEGER"),
             ("last_error", "TEXT"), ("last_success_at", "TEXT"),
         ])
@@ -98,7 +100,8 @@ def get_state(symbol, trade_date):
 
 _UPDATABLE = ("status", "data_snapshot_id", "feature_snapshot_id", "first_observed_at",
               "vendor_published_at", "data_as_of", "fetched_at", "feature_computed_at",
-              "prediction_cutoff", "content_hash", "pit_class", "pit_rule_version", "maturity_status",
+              "prediction_cutoff", "content_hash", "pit_class", "pit_rule_version",
+              "prediction_at", "local_capture_evidence_id", "maturity_status",
               "feature_error", "feature_error_at", "retry_count", "last_error", "last_success_at")
 
 

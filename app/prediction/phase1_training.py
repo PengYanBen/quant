@@ -224,13 +224,15 @@ def _sample_prediction_at(anchor_date, rule="close") -> str:
         day = day.split("T")[0]
     elif " " in day:
         day = day.split(" ")[0]
+    from . import config as _cfg
     r = str(rule or "close").lower()
     if r == "open":
         hhmm = "09:30:00"
     elif ":" in r:
         hhmm = r if r.count(":") == 2 else (r + ":00")
     else:
-        hhmm = "15:00:00"
+        # 增量12.2 P0-01：不再固定 15:00；默认信号时刻取配置（默认 15:05，与收盘后采集完成一致）
+        hhmm = str(getattr(_cfg, "PREDICTION_SIGNAL_TIME", "15:05:00") or "15:05:00")
     return "%sT%s+08:00" % (day, hhmm)
 
 

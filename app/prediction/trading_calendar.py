@@ -18,6 +18,7 @@ from __future__ import annotations
 import bisect
 import threading
 import datetime as _dt
+from . import timeutil
 
 import pandas as pd
 
@@ -97,7 +98,7 @@ def _ensure_loaded():
         days, src = _fetch_akshare_days()
         if days:
             # 真实抓取时间 = 本次真正拉取到 akshare 日历时的时间（不伪造）
-            _set_cache(days, src, _akshare_version(), fetched_at=_dt.datetime.now().isoformat(timespec="seconds"))
+            _set_cache(days, src, _akshare_version(), fetched_at=timeutil.now_iso())
         else:
             # 工作日近似为回退源，无真实抓取时间 → None
             _set_cache(_fallback_weekday_days(), "fallback_weekday", None, fetched_at=None)

@@ -89,7 +89,7 @@ def _parse_run_params(body):
             _bd = pd.Timestamp(base_date)
         except Exception:
             return None, JSONResponse(status_code=400, content={"ok": False, "error": "base_date 不是合法日期"})
-        if _bd > pd.Timestamp.today().normalize():
+        if _bd > pd.Timestamp.now(tz="Asia/Shanghai").normalize().tz_localize(None):
             return None, JSONResponse(status_code=400, content={"ok": False, "error": "base_date 不能是未来日期"})
     mode = body.get("prediction_mode") or multi_horizon.MODE_A
     try:

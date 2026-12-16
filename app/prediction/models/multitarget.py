@@ -289,6 +289,7 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
     from .. import phase1_training as _pt
     from .. import pit_validation as _pv
     from .. import strict_pit_gate as _g
+    from ..collector import collection_repository as _crepo
 
     if training_cutoff is None or str(training_cutoff).strip() == "":
         raise ValueError("training_cutoff 不能为空：正式训练必须提供 training_cutoff")
@@ -367,25 +368,58 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
             fail("adjustment_version_missing"); continue
 
         sp_at = _pt._sample_prediction_at(anc, signal_time_rule)
+        # 增量12.2 P0-01：优先使用采集时持久化的真实 prediction_at（前瞻样本）；
+        # 历史回填样本通常无持久化 prediction_at，则退回信号时刻推导（其 fetched/captured 会晚于 sp_at → 拒绝）。
+        try:
+            _st = _crepo.get_state(sid, anc)
+            if _st and _st.get("prediction_at"):
+                sp_at = _st.get("prediction_at")
+        except Exception:
+            pass
 
         # --- 原始行情 PIT（真实验证推导 status，不硬编码）---
         parsed = _pt._parse_pdv(l.get("price_data_version"))
         sd_pit = _pt._validate_source_data_pit(
             ds, parsed, (prediction_cutoff or training_cutoff), verify_content=True, prediction_at=sp_at)
 
-        # --- Vendor vintage 证据（真实验证）---
+        # --- 来源证据：vendor vintage 或本地采集证据（二者明确区分，不得混用）---
         vv = None
+        local_ev = None
+        evidence_type = None
         vv_reasons = []
         provider = l.get("provider"); dataset = l.get("dataset"); vid = l.get("data_vintage_id")
         if provider and vid:
             vv = _ps.get_vendor_vintage_evidence(provider, dataset or "ohlcv", sid, vid)
-        if not vv:
-            vv_reasons.append("vendor_vintage_evidence_missing")
-        else:
-            # P0-03（增量11）：Vendor Evidence 与 Data Snapshot / Label 完整绑定校验（统一函数）
+        if vv:
+            evidence_type = "vendor_vintage"
             _vb = _pv.validate_vendor_snapshot_binding(vv, label=l, data_snapshot=ds, prediction_at=sp_at)
             if not _vb["ok"]:
                 vv_reasons.extend(_vb["reasons"])
+        else:
+            # 增量12.2 P0-02/P0-03：无 vendor → 用本地采集证据；须 verified + 内容哈希一致 + captured_at <= prediction_at
+            local_ev = (_ps.get_local_capture_evidence(evidence_id=l.get("local_capture_evidence_id"))
+                        if l.get("local_capture_evidence_id")
+                        else _ps.get_local_capture_evidence(symbol=sid, data_snapshot_id=dsid))
+            if not local_ev:
+                vv_reasons.append("source_evidence_missing(no_vendor_no_local_capture)")
+            else:
+                evidence_type = "local_capture"
+                if local_ev.get("verification_status") != "verified":
+                    vv_reasons.append("local_capture_not_verified")
+                if str(local_ev.get("data_snapshot_id")) != str(dsid):
+                    vv_reasons.append("local_capture_snapshot_mismatch")
+                if local_ev.get("content_hash") and ds.get("content_hash") and \
+                        str(local_ev.get("content_hash")) != str(ds.get("content_hash")):
+                    vv_reasons.append("local_capture_content_hash_mismatch")
+                _cap = local_ev.get("captured_at")
+                if not _cap:
+                    vv_reasons.append("local_capture_captured_at_missing")
+                else:
+                    try:
+                        if _pv._to_ts(_cap) > _pv._to_ts(sp_at, default_end_of_day=True):
+                            vv_reasons.append("local_capture_captured_after_prediction_at(%s > %s)" % (_cap, sp_at))
+                    except Exception:
+                        vv_reasons.append("local_capture_captured_at_parse_fail")
 
         # --- 特征 / 标签 / 日历 PIT（真实验证）---
         errors = []
@@ -438,6 +472,8 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
             "feature_snapshot_content_hash": _sha256_feature_values(fv),
             "calendar_content_hash": (cal_rec or {}).get("content_hash"),
             "vendor_vintage_evidence": vv or {},
+            "evidence_type": evidence_type,
+            "local_capture_evidence": local_ev or {},
             "feature_schema_version": fs.get("feature_schema_version") or fs.get("feature_version"),
             "label_calculation_version": l.get("calculation_version"),
             "pit_validation_status": "passed" if not errors else "failed",
@@ -505,6 +541,9 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
         "vendor_evidence_ids": sorted({str((smp.get("vendor_vintage_evidence") or {}).get("evidence_id"))
                                        for smp in samples
                                        if (smp.get("vendor_vintage_evidence") or {}).get("evidence_id")}),
+        "local_capture_evidence_ids": sorted({str((smp.get("local_capture_evidence") or {}).get("evidence_id"))
+                                              for smp in samples
+                                              if (smp.get("local_capture_evidence") or {}).get("evidence_id")}),
         "calendar_version_ids": sorted({str(smp["calendar_version_id"]) for smp in samples}),
         "adjustment_versions": sorted({str(l.get("adjustment_version")) for l in labels
                                        if l.get("adjustment_version")}),
