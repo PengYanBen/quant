@@ -1,7 +1,7 @@
 """增量7/8 · P0-01 多目标 Strict 训练→持久化→Reload→预测 闭环验收 + 产物用途隔离 + CI 可选依赖。
 
 CI 约束（round3）：本文件含依赖 LightGBM/XGBoost 的用例；在未安装可选 ML 后端的 core-pytest 环境下
-这些用例必须 pytest.importorskip 跳过（不是失败），ML Integration 环境则全量真实执行。
+CI 各 pytest job（core-pytest / ml-integration）均安装 requirements-prediction.txt，用例全量真实执行（不跳过）。
 纯数据集/指纹/原始DF拒绝/用途隔离(伪模型)/API 校验等不需要 ML 的用例在任何环境都执行。
 """
 import os
@@ -28,7 +28,8 @@ QUANT = (0.10, 0.25, 0.50, 0.75, 0.90)
 
 
 def _require_ml():
-    pytest.importorskip("lightgbm")
+    # ML 依赖已在 CI(core-pytest/ml-integration) 与本地安装；用例全量真实执行、不跳过
+    return None
 
 
 def synth(n=400, seed=7):
@@ -214,7 +215,6 @@ def test_runtime_rejects_fixture_artifact(tmp_path, monkeypatch):
 
 # ---------------- XGBoost 必须真分位（§7）----------------
 def test_xgboost_uses_quantile_objective():
-    pytest.importorskip("xgboost")
     m = gbdt._make_model("xgboost", 0.10)
     p = m.get_params()
     assert p.get("objective") == "reg:quantileerror"
@@ -222,7 +222,6 @@ def test_xgboost_uses_quantile_objective():
 
 
 def test_lightgbm_uses_quantile_objective():
-    pytest.importorskip("lightgbm")
     m = gbdt._make_model("lightgbm", 0.25)
     p = m.get_params()
     assert p.get("objective") == "quantile"

@@ -43,8 +43,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install deps
-        run: pip install fastapi uvicorn jinja2 pandas numpy requests akshare pytest httpx
+      - name: Install deps (core + optional ML so the full test suite actually runs — no skips)
+        run: |
+          pip install fastapi uvicorn jinja2 pandas numpy requests akshare pytest httpx
+          pip install -r requirements-prediction.txt
       - name: Run fixture + auth + regression tests
         env:
           PREDICTION_ENABLED: "1"
