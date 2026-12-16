@@ -954,13 +954,19 @@ def save_local_capture_evidence(rec) -> str:
     dsid = rec.get("data_snapshot_id"); ch = rec.get("content_hash")
     eid = rec.get("evidence_id") or _det_id(["lce", symbol, dsid, ch])
     with _lock, _conn() as c:
-        row = c.execute("SELECT evidence_id,content_hash FROM local_capture_evidence WHERE evidence_id=? OR "
-                        "(symbol=? AND data_snapshot_id=? AND content_hash=?)",
+        row = c.execute("SELECT %s FROM local_capture_evidence WHERE evidence_id=? OR "
+                        "(symbol=? AND data_snapshot_id=? AND content_hash=?)" % ",".join(_LOCAL_CAP_COLS),
                         (eid, symbol, dsid, ch)).fetchone()
         if row is not None:
-            if str(row[1]) != str(ch):
-                raise ValueError("local_capture_evidence_conflict: existing differs for evidence_id=%s" % eid)
-            return str(row[0])
+            existing = dict(zip(_LOCAL_CAP_COLS, row))
+            # 增量13 P0-03：重复证据必须比较全部关键身份字段，不能只比 content_hash
+            _key_fields = ("provider", "dataset", "symbol", "data_snapshot_id", "data_vintage_id",
+                           "content_hash", "source_version", "adjust_method", "adjust_factor_version",
+                           "schema_version", "captured_at", "fetched_at")
+            _diffs = [k for k in _key_fields if str(existing.get(k)) != str(rec.get(k))]
+            if _diffs:
+                raise ValueError("local_capture_evidence_conflict: 关键字段不一致 %s (evidence_id=%s)" % (_diffs, eid))
+            return str(existing["evidence_id"])
         c.execute("INSERT INTO local_capture_evidence(%s) VALUES(%s)" % (
             ",".join(_LOCAL_CAP_COLS), ",".join(["?"] * len(_LOCAL_CAP_COLS))),
             (eid, rec.get("evidence_type") or "local_capture", provider, dataset, symbol, dsid,
@@ -1008,9 +1014,20 @@ def verify_local_capture_evidence(evidence_id) -> dict:
     if not ev:
         return {"ok": False, "reasons": ["evidence_not_found"], "verification_status": "missing"}
     reasons = []
+    # 增量13 P0-03：必需身份字段缺失即不通过（不能只比 content_hash）
+    for _f in ("evidence_type", "provider", "dataset", "symbol", "data_snapshot_id",
+               "content_hash", "captured_at", "schema_version", "adjust_factor_version"):
+        if not str(ev.get(_f) or "").strip():
+            reasons.append("identity_%s_missing" % _f)
+    if str(ev.get("evidence_type") or "") != "local_capture":
+        reasons.append("evidence_type_not_local_capture")
     ds = get_data_snapshot_content(ev.get("data_snapshot_id"))
     if not ds:
         reasons.append("data_snapshot_missing")
+    elif ds.get("symbol") and str(ds.get("symbol")) != str(ev.get("symbol")):
+        reasons.append("symbol_snapshot_mismatch")
+    elif ev.get("content_hash") and ds.get("content_hash") and str(ev.get("content_hash")) != str(ds.get("content_hash")):
+        reasons.append("content_hash_snapshot_mismatch")
     if not ev.get("content_hash"):
         reasons.append("content_hash_missing")
     if not ev.get("captured_at"):

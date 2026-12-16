@@ -424,6 +424,8 @@ try:
     if _pred_config.PREDICTION_ENABLED:
         from .prediction import api as _pred_api
         app.include_router(_pred_api.router)
+        from .prediction.decision import decision_api as _dec_api
+        app.include_router(_dec_api.router)
         if not any(n.get("key") == "prediction" for n in NAV):
             NAV.append({"href": "/prediction", "key": "prediction", "label": "次日预测", "icon": "🔮"})
 

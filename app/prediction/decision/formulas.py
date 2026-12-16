@@ -511,13 +511,16 @@ def build_exit_plan(buy_price, quantiles, shares, cfg, stop_ref,
 
 def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=1.5,
                     gap_ratio=0.0, min_stop_dist=0.03, costs=None,
-                    p25=None, p75=None, p90=None, *, capital=None, shares=None,
+                    p25=None, p75=None, p90=None, *, capital=None, shares=None, mae_pctl=None,
                     cfg: TradingCostConfig | None = None, entry_rule=None, prediction_meta=None,
                     prev_close=None, board=None, is_st=False, allow_lot_rounding=False,
                     market_rule_evidence=None, cost_evidence=None, horizon_days=None, time_exit_date=None) -> dict:
     """买入区间求解（第四轮 P0-03 规模/成本真实性 + P1-02 fail-closed）。"""
     cfg = cfg or TradingCostConfig()
     cost_status = cfg.cost_status
+    # 增量13 P1-01：真实持有期路径 MAE 纳入买入价/止损；缺失时不得假装 0（0 仅作 legacy 估算并显式标记）
+    _mae_missing = (mae_pctl is None) or _bad_number(mae_pctl)
+    _mae_eff = 0.0 if _mae_missing else max(0.0, float(mae_pctl))
     for nm, v in (("p0", p0), ("p50", p50)):
         if _bad_number(v) or float(v) <= 0:
             return _infeasible("invalid_input(%s)" % nm, cfg=cfg, order_size_status="invalid_size",
@@ -624,7 +627,7 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
                 nr = _order_net_return(n, bb, p50, cfg)
                 if nr is not None and nr >= r_min - 1e-9:
                     st = feasible_stop_order(n, bb, dd_max_ratio * bc["total_cost"], vol_h, alpha=alpha,
-                                             mae_pctl=0.0, gap_ratio=gap_ratio, min_stop_dist=min_stop_dist, cfg=cfg)
+                                             mae_pctl=_mae_eff, gap_ratio=gap_ratio, min_stop_dist=min_stop_dist, cfg=cfg)
                     if st["feasible"]:
                         rr = _order_net_rr(n, bb, p50, st["stop_ref"], cfg)
                         if rr is not None and rr >= rr_min - 1e-9:
@@ -641,7 +644,7 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
     c = chosen; b = c["b"]; n = c["n"]
     bc2 = order_buy_cost(n, b, cfg)
     nr2 = _order_net_return(n, b, p50, cfg)
-    st2 = feasible_stop_order(n, b, dd_max_ratio * bc2["total_cost"], vol_h, alpha=alpha, mae_pctl=0.0,
+    st2 = feasible_stop_order(n, b, dd_max_ratio * bc2["total_cost"], vol_h, alpha=alpha, mae_pctl=_mae_eff,
                               gap_ratio=gap_ratio, min_stop_dist=min_stop_dist, cfg=cfg) if bc2.get("valid") else {"feasible": False, "stop_ref": None}
     rr2 = _order_net_rr(n, b, p50, st2["stop_ref"], cfg) if st2.get("feasible") else None
     verified = bool(
@@ -705,6 +708,7 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
         "cost_evidence_confirmed": _cost_evidence_confirmed,
         "executable_reasons": _exe_reasons,
         "order_size_status": order_size_status, "cost_status": cost_status,
+        "mae_pctl_used": round(_mae_eff, 6), "mae_evidence_missing": _mae_missing,
         "solver_status": "ok",
         "order_shares": n,
         "remaining_cash": (round(remaining_cash, 4) if remaining_cash is not None else None),

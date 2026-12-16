@@ -397,9 +397,9 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
                 vv_reasons.extend(_vb["reasons"])
         else:
             # 增量12.2 P0-02/P0-03：无 vendor → 用本地采集证据；须 verified + 内容哈希一致 + captured_at <= prediction_at
+            # 增量13 P0-03：禁止宽泛回退；必须有明确 local_capture_evidence_id
             local_ev = (_ps.get_local_capture_evidence(evidence_id=l.get("local_capture_evidence_id"))
-                        if l.get("local_capture_evidence_id")
-                        else _ps.get_local_capture_evidence(symbol=sid, data_snapshot_id=dsid))
+                        if l.get("local_capture_evidence_id") else None)
             if not local_ev:
                 vv_reasons.append("source_evidence_missing(no_vendor_no_local_capture)")
             else:

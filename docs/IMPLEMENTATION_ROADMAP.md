@@ -162,3 +162,21 @@ Phase0 → Phase1 → Phase2 → Phase3 → Phase4 → Phase5 → Phase6 → Pha
 
 ### 验收前置（强依赖 12.2）
 真实 PIT 样本可稳定累积（需授权采集）→ 成熟标签 → Strict PIT 训练集 PASS → 预测分位数/校准 → 买卖决策引擎；任一环缺证据 → 决策输出 BLOCKED。
+
+
+---
+
+## 增量 13（2026-12-16，基线 31f8eba）：买卖决策引擎（fixture 级已落地）
+
+**已交付（工程能力，复用 `decision/formulas.py`）**：`decision/schemas.py`、`risk_analyzer.py`、`horizon_selector.py`、`decision_builder.py`（买入/卖出/解释）、`decision_service.py`（校验→风险→买卖→周期选择→解释→持久化）、`decision_repository.py`（`buy_decision_snapshots` 33 字段）、`decision_api.py`（`/api/prediction/decision/{full,buy,sell,history,id,horizons}`）。
+- 买入区间反向求解（涨跌停带内逐 tick，满足 P50 净收益≥r_min / 最大亏损 / 净RR / 止损可执行(含真实MAE) / 整手·资金）；P10 悲观情景超最大可接受亏损→NA 拒绝推荐。
+- 执行性仅在「真实成本证据 + 市场规则证据确认 + 资金/整手/tick + 求解器复算」全通过时 OK，否则 ESTIMATE_ONLY/INSUFFICIENT/BLOCKED。
+- 修复 P1-01（MAE 真实纳入，不再固定 0）、P0-03（本地证据字段级严格校验，去除宽泛回退）。
+
+**下一轮（Increment 14 建议）**：
+1. `prediction_events` 预测事件表 + 真实 `prediction_at` 截止注入 PIT（补 P0-01/P0-02）。
+2. 前端预测中心五区（周期比较/买入/卖出/收益风险/决策依据），消费 `/decision/full`；无资格整区 BLOCKED。
+3. 真实交易策略回测引擎（成交价/双边成本/涨跌停/停牌/ST/T+1/止盈止损顺序/时间退出；输出收益·胜率·盈亏比·PF·回撤·Sharpe·MAE/MFE）；区分 fixture / historical_non_pit / strict_pit 回测。
+4. 授权长期采集积累真实 Strict PIT → 生产训练资格 → 正式买卖推荐（此前一律 BLOCKED）。
+
+**真实数据状态**：真实行情 0、Strict PIT 样本 0、生产模型资格/正式买卖推荐/真实回测 全部 BLOCKED（未用 fixture 冒充生产）。
