@@ -144,3 +144,113 @@ def _mk(symbol, anchor, hcfg, target, anchor_price, target_price, status, reason
         "calculation_version": calc_version, "calendar_version_id": cal_id,
     }
     return rec
+
+
+# ================= 增量9 Task A：多目标 OHLC + 持有期路径标签（交易日历 T+N） =================
+MT_LABEL_SCHEMA_VERSION = "multitarget_label_v2"
+MT_CALC_VERSION = "multitarget_label_v1"
+
+
+def _mt_mk(symbol, anchor, hcfg, target, anchor_price, status, reason,
+           cal_id, pdv, adj_ver, snapshot_id, calc_version):
+    hid = hcfg["horizon_id"]
+    return {
+        "label_id": _det(["mtl", symbol, anchor, hid, pdv or "", calc_version]),
+        "symbol": symbol, "anchor_date": anchor, "horizon": hid, "target_date": target,
+        "anchor_price": (round(float(anchor_price), 4) if anchor_price is not None else None),
+        "target_open": None, "target_high": None, "target_low": None, "target_close": None,
+        "target_return": None,
+        "path_max_high": None, "path_min_low": None, "path_max_date": None, "path_min_date": None,
+        "path_max_return": None, "path_min_return": None,
+        "label_status": status, "label_reason": reason, "label_available_at": None,
+        "price_data_version": pdv, "snapshot_id": snapshot_id, "adjustment_version": adj_ver,
+        "calendar_version_id": cal_id, "calculation_version": calc_version,
+        "label_schema_version": MT_LABEL_SCHEMA_VERSION,
+    }
+
+
+def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
+                               snapshot_id=None, calc_version=MT_CALC_VERSION, calendar_version=None):
+    """生成多目标标签：目标日 OHLC（T+N，交易日历）+ 持有期路径 max/min。
+
+    持有期路径区间 = (anchor_date, target_date]（买入于 anchor 收盘后，不把买入日之前数据算入）。
+    目标日由交易日历 next_trading_day(anchor, N) 精确定位，停牌/缺目标日行情 → UNAVAILABLE 并剔除。
+    """
+    symbol = str(symbol).strip()
+    hcfgs = (horizons_mod.resolve_horizons(horizon_ids) if horizon_ids
+             else horizons_mod.list_horizons())
+    today = pd.Timestamp(today).normalize() if today is not None else pd.Timestamp.today().normalize()
+    cal_info = tcal.calendar_info()
+    cal_id = str(cal_info.get("calendar_version_id") or "")
+    if calendar_version:
+        cal_id = str(calendar_version)
+    pdv = price_data_version(df)
+    adj_ver = (dict(getattr(df, "attrs", {}) or {})).get("adjust_factor_version")
+    d = df.copy().reset_index(drop=True)
+    d["date"] = pd.to_datetime(d["date"]).dt.strftime("%Y-%m-%d")
+    rows = {r["date"]: i for i, r in d.iterrows()}
+    o = pd.to_numeric(d["open"], errors="coerce").tolist()
+    hi = pd.to_numeric(d["high"], errors="coerce").tolist()
+    lo = pd.to_numeric(d["low"], errors="coerce").tolist()
+    cl = pd.to_numeric(d["close"], errors="coerce").tolist()
+    date_max = d["date"].max() if len(d) else None
+    if not isinstance(anchor_dates, (list, tuple)):
+        anchor_dates = [anchor_dates]
+    out = []
+    for anchor_raw in anchor_dates:
+        anchor = _norm_date(anchor_raw)
+        if not tcal.is_trading_day(anchor):
+            for h in hcfgs:
+                out.append(_mt_mk(symbol, anchor, h, None, None, INVALID, "anchor_not_trading_day", cal_id, pdv, adj_ver, snapshot_id, calc_version))
+            continue
+        ai = rows.get(anchor)
+        if ai is None or cl[ai] is None or pd.isna(cl[ai]) or cl[ai] <= 0:
+            for h in hcfgs:
+                out.append(_mt_mk(symbol, anchor, h, None, None, INVALID, "anchor_bar_missing", cal_id, pdv, adj_ver, snapshot_id, calc_version))
+            continue
+        ap = float(cl[ai])
+        for hcfg in hcfgs:
+            N = int(hcfg["trading_days"])
+            target = tcal.next_trading_day(anchor, N)
+            if target is None:
+                out.append(_mt_mk(symbol, anchor, hcfg, None, ap, INVALID, "calendar_coverage_insufficient", cal_id, pdv, adj_ver, snapshot_id, calc_version))
+                continue
+            target = str(target)
+            rec = _mt_mk(symbol, anchor, hcfg, target, ap, None, None, cal_id, pdv, adj_ver, snapshot_id, calc_version)
+            if pd.Timestamp(target) > today:
+                rec.update(label_status=PENDING, label_reason="target_not_reached", label_available_at=_close_ts(target))
+                out.append(rec); continue
+            ti = rows.get(target)
+            if ti is None:
+                reason = ("target_bar_missing_suspension" if (date_max is not None and target <= date_max)
+                          else "target_bar_missing_not_updated_or_delisted")
+                rec.update(label_status=UNAVAILABLE, label_reason=reason, label_available_at=None)
+                out.append(rec); continue
+            if ti <= ai:
+                rec.update(label_status=INVALID, label_reason="target_before_anchor", label_available_at=None)
+                out.append(rec); continue
+            seg = list(range(ai + 1, ti + 1))
+            highs = [hi[k] for k in seg]
+            lows = [lo[k] for k in seg]
+            if any(v is None or pd.isna(v) for v in highs) or any(v is None or pd.isna(v) for v in lows):
+                rec.update(label_status=UNAVAILABLE, label_reason="path_incomplete", label_available_at=None)
+                out.append(rec); continue
+            tc = cl[ti]
+            if tc is None or pd.isna(tc) or tc <= 0:
+                rec.update(label_status=INVALID, label_reason="target_price_invalid", label_available_at=None)
+                out.append(rec); continue
+            maxh = max(highs); minl = min(lows)
+            maxk = seg[highs.index(maxh)]; mink = seg[lows.index(minl)]
+            rec.update(
+                label_status=MATURE, label_reason="ok",
+                target_open=round(float(o[ti]), 4), target_high=round(float(hi[ti]), 4),
+                target_low=round(float(lo[ti]), 4), target_close=round(float(tc), 4),
+                target_return=round(float(tc) / ap - 1.0, 6),
+                path_max_high=round(float(maxh), 4), path_min_low=round(float(minl), 4),
+                path_max_date=d["date"].iloc[maxk], path_min_date=d["date"].iloc[mink],
+                path_max_return=round(float(maxh) / ap - 1.0, 6),
+                path_min_return=round(float(minl) / ap - 1.0, 6),
+                label_available_at=_close_ts(target),
+            )
+            out.append(rec)
+    return out

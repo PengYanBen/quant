@@ -1,25 +1,27 @@
-"""增量7/8 / P0-01：Strict PIT 多目标分位模型 —— 训练 → 持久化 → Reload → 预测 闭环。
+"""增量7/8/9 · P0-01 多目标分位模型 —— 训练 → 持久化 → Reload → 预测 闭环。
 
-目标：high / low / close 三目标 × P10/P25/P50/P75/P90 五分位 = 15 个分位回归模型。
+high / low / close 三目标 × P10/P25/P50/P75/P90 = 15 个分位回归模型。
 
-★ 本轮（round3 审查修复）关键变更：
-  - 模型产物按用途隔离：``ModelArtifactRegistry(purpose=production|backtest|fixture)``，
-    各自独立目录与 latest 指针；生产 load 只接受 purpose=production 且拒绝 dataset_source=frame_fixture，
-    生产 save 也拒绝把 frame_fixture 数据集存成生产产物。杜绝回测/夹具产物污染生产模型。
-  - 新增 ``build_multitarget_dataset_from_store()``：生产严格多目标数据集的正式入口。
-    当前 phase1 仅持久化 close 单目标标签、无 high/low/close 三目标快照标签 →
-    如实返回 BLOCKED（fail-closed），绝不补造、绝不用 fixture 冒充生产。
+增量9 关键变更：
+  - Task F：``build_dataset_from_frame`` 真正用**交易日历**计算 T+1/T+3/T+5 目标日（不再用下一行数据），
+            不支持的 horizon 直接报错；target_date 必须 <= training_cutoff（无未来泄漏）。
+  - Task E：``matrix_fingerprint`` 纳入 provenance（symbol/horizon/schemas/prediction_cutoff/adjust/source），
+            稳定排序 + 确定性；``assert_dataset`` 可检测 provenance 篡改。
+  - Task D：Production Registry 只接受**已验证数据集**（validation_receipt），并**重算 Strict PIT Gate**
+            校验 receipt 指纹；拒绝 frame_fixture/manual/raw_frame 及无 receipt 的数据集；fixture/backtest 与 production 目录隔离。
+  - Task C：``build_multitarget_dataset_from_store`` 真实读取 phase1 多目标快照标签 + 特征/行情快照 + vendor vintage + 日历/复权，
+            逐样本校验；缺任一证据 → BLOCKED 并返回**样本级失败原因**（真实环境无三目标快照标签/vendor vintage → BLOCKED）。
 
-数据来源（两种，均强制「无未来泄漏」）：
-  1) 工程链路 / 测试夹具：``build_dataset_from_frame(df, ..., fixture_mode=True)``（source=frame_fixture，仅测试）
-  2) 生产 Strict PIT：``build_multitarget_dataset_from_store()``（真实快照标签缺失→BLOCKED）
+数据来源：fixture 仅用于测试工程链路；生产必须是带 PIT 证据的不可变快照（缺失→BLOCKED，绝不补造）。
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import pickle
+import re
 import time
 
 import numpy as np
@@ -31,10 +33,11 @@ from ._common import build_price_targets, QuantileCrossError, QKEYS
 
 TARGETS = ("high", "low", "close")
 QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
-LABEL_SCHEMA_VERSION = "multitarget_label_v1"
-DATASET_VERSION = "multitarget_dataset_v1"
-ARTIFACT_MANIFEST_VERSION = 1
+LABEL_SCHEMA_VERSION = "multitarget_label_v2"
+DATASET_VERSION = "multitarget_dataset_v2"
+ARTIFACT_MANIFEST_VERSION = 2
 VALID_PURPOSES = ("production", "backtest", "fixture")
+SUPPORTED_HORIZONS = ("T+1", "T+3", "T+5")
 
 
 class DatasetError(RuntimeError):
@@ -81,19 +84,41 @@ def _objective_of(kind) -> str:
     return "quantile" if kind == "lightgbm" else "reg:quantileerror"
 
 
-def matrix_fingerprint(X, y, columns, sample_ids, training_cutoff) -> str:
+def _canon(v):
+    if isinstance(v, dict):
+        return {str(k): _canon(v[k]) for k in sorted(v.keys())}
+    if isinstance(v, (list, tuple)):
+        return [_canon(x) for x in v]
+    if isinstance(v, float):
+        return repr(v)
+    return v
+
+
+def _parse_horizon_days(horizon) -> int:
+    s = str(horizon or "").strip().upper().replace(" ", "")
+    m = re.fullmatch(r"T\+?(\d+)", s)
+    if not m:
+        raise DatasetError("unsupported_horizon:%s (仅支持 T+1/T+3/T+5)" % horizon)
+    n = int(m.group(1))
+    if n not in (1, 3, 5):
+        raise DatasetError("unsupported_horizon:%s (仅支持 T+1/T+3/T+5)" % horizon)
+    return n
+
+
+def matrix_fingerprint(X, y, columns, sample_ids, training_cutoff, provenance=None) -> str:
     payload = {
         "v": DATASET_VERSION, "columns": list(columns),
         "X": [repr(float(a)) for row in X for a in row],
         "y": {t: [repr(float(a)) for a in y[t]] for t in TARGETS},
         "ids": [str(s) for s in sample_ids], "cutoff": str(training_cutoff),
+        "provenance": _canon(provenance or {}),
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def assert_dataset(dataset) -> bool:
-    """结构 + 指纹校验：三目标齐全、等长、无重复样本、指纹可重算一致（篡改即拒绝）。"""
+    """结构 + 指纹（含 provenance）校验：三目标齐全、等长、无重复、指纹可重算一致（篡改即拒绝）。"""
     if not isinstance(dataset, dict):
         raise DatasetError("not_a_dataset")
     for k in ("X", "y", "columns", "sample_ids", "training_cutoff", "matrix_fingerprint"):
@@ -112,22 +137,38 @@ def assert_dataset(dataset) -> bool:
     if len(set(dataset["sample_ids"])) != n:
         raise DatasetError("duplicate_sample_id")
     fp = matrix_fingerprint(dataset["X"], dataset["y"], dataset["columns"],
-                            dataset["sample_ids"], dataset["training_cutoff"])
+                            dataset["sample_ids"], dataset["training_cutoff"],
+                            dataset.get("provenance"))
     if fp != dataset["matrix_fingerprint"]:
         raise DatasetError("matrix_fingerprint_mismatch")
     return True
 
 
+def make_validated_dataset(dataset, gate_receipt) -> dict:
+    """受控构造：仅当 Strict PIT Gate 通过后由 Store Builder 调用，附加不可伪造成分（receipt）。"""
+    if not (isinstance(gate_receipt, dict) and gate_receipt.get("gate_passed")):
+        raise DatasetError("cannot_make_validated_dataset: gate_not_passed")
+    d = dict(dataset)
+    d["_validated"] = True
+    d["validation_receipt"] = {
+        "gate_version": gate_receipt.get("gate_version"),
+        "dataset_fingerprint": gate_receipt.get("dataset_fingerprint"),
+        "sample_count": gate_receipt.get("sample_count"),
+        "validation_receipt_id": gate_receipt.get("dataset_fingerprint"),
+    }
+    return d
+
+
 # ---------------------------------------------------------------
-# 数据集构建（工程链路 / 测试夹具）
+# 数据集构建（工程链路 / 测试夹具）—— Task F：日历 T+N
 # ---------------------------------------------------------------
 def build_dataset_from_frame(df, *, symbol, training_cutoff, prediction_cutoff=None,
                              fixture_mode=False, min_samples=120, allow_non_qfq=False,
                              horizon="T+1") -> dict:
     """从价格帧因果构建三目标多目标训练数据集（**仅**工程链路 / 测试夹具）。
 
-    强制无未来泄漏：仅在 anchor_date（特征日）与 target_date（下一日，标签日）都 <= training_cutoff 时纳入。
-    ``fixture_mode`` 必须显式为 True，以明确标注这不是真实不可变快照/Vendor Vintage。
+    真正用交易日历计算 T+1/T+3/T+5 目标日；target_date 必须 <= training_cutoff（避免未来泄漏）；
+    目标日缺该股 K 线（停牌/缺失）→ 剔除该样本（不用更晚的下一行替代）。
     """
     if not fixture_mode:
         raise DatasetError("build_dataset_from_frame 仅用于工程链路/测试夹具(fixture_mode=True)；"
@@ -136,95 +177,208 @@ def build_dataset_from_frame(df, *, symbol, training_cutoff, prediction_cutoff=N
         raise ValueError("training_cutoff 不能为空")
     if df is None or len(df) < 2:
         raise DatasetError("empty_frame")
+    N = _parse_horizon_days(horizon)
     attrs = dict(getattr(df, "attrs", {}) or {})
     adj = str(attrs.get("adjust") or "").lower()
     if adj and adj != "qfq" and not allow_non_qfq:
         raise DatasetError("adjust_not_qfq(%s)" % adj)
+    from .. import trading_calendar as tcal
     cols = _feature_columns()
     feats = fe.build_features(df).reset_index(drop=True)
-    labels = fe.build_labels(df).reset_index(drop=True)
     miss = [c for c in cols if c not in feats.columns]
     if miss:
         raise DatasetError("feature_columns_missing:%s" % ",".join(miss[:5]))
     dates = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d").tolist()
+    d2i = {d: k for k, d in enumerate(dates)}
+    close = df["close"].to_numpy(dtype=float)
+    high = df["high"].to_numpy(dtype=float)
+    low = df["low"].to_numpy(dtype=float)
     cutoff = str(training_cutoff)
-    rows = []
-    for i in range(len(df) - 1):
-        if dates[i] > cutoff:              # 特征日超过截止
+    idx_rows, target_dates = [], []
+    for i in range(len(df)):
+        ad = dates[i]
+        if ad > cutoff:
             continue
-        if dates[i + 1] > cutoff:          # 标签目标日超过截止 → 未来泄漏，剔除
+        try:
+            td = tcal.next_trading_day(ad, N)
+        except Exception:
+            td = None
+        if td is None:
             continue
-        lab = labels.iloc[i]
-        if any(_bad(lab.get(t)) for t in ("y_high", "y_low", "y_close")):
+        td = str(td)
+        if td > cutoff:          # 目标日必须已成熟（<= 训练截止），否则未来泄漏 → 剔除
+            continue
+        ti = d2i.get(td)
+        if ti is None or ti <= i:   # 目标交易日无该股 K 线（停牌/缺失）→ 剔除，不用更晚 K 线替代
+            continue
+        ac = float(close[i])
+        if _bad(ac) or ac <= 0:
+            continue
+        yh = math.log(float(high[ti]) / ac)
+        yl = math.log(float(low[ti]) / ac)
+        yc = math.log(float(close[ti]) / ac)
+        if any(_bad(v) for v in (yh, yl, yc)):
             continue
         frow = feats.iloc[i]
         if any(_bad(frow.get(c)) for c in cols):
             continue
-        rows.append(i)
-    if len(rows) < int(min_samples):
-        raise DatasetError("insufficient_samples(%d<%d,after_cutoff=%s)" % (len(rows), int(min_samples), cutoff))
-    X = [[float(feats.iloc[i][c]) for c in cols] for i in rows]
-    y = {"high": [float(labels.iloc[i]["y_high"]) for i in rows],
-         "low": [float(labels.iloc[i]["y_low"]) for i in rows],
-         "close": [float(labels.iloc[i]["y_close"]) for i in rows]}
-    sample_ids = [dates[i] for i in rows]
+        idx_rows.append(i)
+        target_dates.append(td)
+    if len(idx_rows) < int(min_samples):
+        raise DatasetError("insufficient_samples(%d<%d,after_cutoff=%s,horizon=%s)"
+                           % (len(idx_rows), int(min_samples), cutoff, horizon))
+    X = [[float(feats.iloc[i][c]) for c in cols] for i in idx_rows]
+    y = {"high": [], "low": [], "close": []}
+    for i, td in zip(idx_rows, target_dates):
+        ti = d2i[td]
+        ac = float(close[i])
+        y["high"].append(math.log(float(high[ti]) / ac))
+        y["low"].append(math.log(float(low[ti]) / ac))
+        y["close"].append(math.log(float(close[ti]) / ac))
+    sample_ids = [dates[i] for i in idx_rows]
     if len(set(sample_ids)) != len(sample_ids):
         raise DatasetError("duplicate_sample_id")
-    fp = matrix_fingerprint(X, y, cols, sample_ids, cutoff)
+    provenance = {
+        "symbol": str(symbol), "horizon": str(horizon), "horizon_days": N,
+        "source": "frame_fixture",
+        "feature_schema_version": _feature_schema_version(),
+        "label_schema_version": LABEL_SCHEMA_VERSION,
+        "prediction_cutoff": (None if prediction_cutoff is None else str(prediction_cutoff)),
+        "adjust": adj or "unknown",
+    }
+    fp = matrix_fingerprint(X, y, cols, sample_ids, cutoff, provenance)
     return {
         "dataset_version": DATASET_VERSION, "symbol": str(symbol), "source": "frame_fixture",
-        "horizon": str(horizon),
+        "horizon": str(horizon), "horizon_days": N,
         "X": X, "y": y, "columns": cols, "sample_ids": sample_ids,
+        "target_dates": target_dates,
         "training_cutoff": cutoff,
         "prediction_cutoff": (None if prediction_cutoff is None else str(prediction_cutoff)),
         "feature_schema_version": _feature_schema_version(),
         "label_schema_version": LABEL_SCHEMA_VERSION,
-        "n_train": len(rows), "matrix_fingerprint": fp,
+        "n_train": len(idx_rows), "matrix_fingerprint": fp, "provenance": provenance,
         "adjust": adj or "unknown",
         "first_anchor": sample_ids[0], "last_anchor": sample_ids[-1],
         "quantiles": list(QUANTILES), "targets": list(TARGETS),
     }
 
 
+# ---------------------------------------------------------------
+# Task C：生产严格多目标数据集（从 phase1 Store，带 PIT 证据）
+# ---------------------------------------------------------------
 def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
                                          prediction_cutoff=None, expected_feature_version=None) -> dict:
-    """生产严格多目标数据集的正式入口：从 Phase1 不可变快照 / 成熟标签构建三目标数据集。
+    """从 Phase1 Store 读取多目标快照标签 + 特征/行情快照 + vendor vintage + 日历/复权，逐样本 PIT 校验。
 
-    当前 phase1 ``label_engine`` 仅持久化 close 单目标标签（target_price/raw_return/adjusted_return），
-    没有 high/low/close 三目标快照标签。因此本函数在无真实三目标快照标签时**如实返回 BLOCKED**
-    （fail-closed，绝不补造、绝不用 fixture 冒充生产）。当 label_engine 扩展为三目标快照标签后，
-    此处即可组装 ValidatedMultiTargetDataset 并过 Strict PIT Gate。
+    真实环境当前无三目标快照标签 / vendor vintage → 返回 BLOCKED 且给出**样本级失败原因**，
+    绝不补造、绝不用 fixture 冒充生产。全部证据齐备且过 Strict PIT Gate 才返回 ValidatedMultiTargetDataset。
     """
     if training_cutoff is None or str(training_cutoff).strip() == "":
         raise ValueError("training_cutoff 不能为空：正式训练必须提供 training_cutoff")
-    if horizon_id is None or str(horizon_id).strip() == "":
-        return {"trainable": False, "status": "blocked", "reason": "horizon_id_required"}
+    N = _parse_horizon_days(horizon_id)
+    from .. import phase1_store as _ps
     try:
-        from .. import phase1_training as pt
-        res = pt.build_strict_dataset_from_store(
-            symbol, training_cutoff=training_cutoff, prediction_cutoff=prediction_cutoff,
-            horizon=horizon_id, expected_feature_version=expected_feature_version)
+        labels = _ps.list_multitarget_labels(symbol=str(symbol), horizon=str(horizon_id))
     except Exception as e:  # noqa
+        return {"trainable": False, "status": "blocked", "reason": "store_read_error:%s" % type(e).__name__,
+                "sample_failures": []}
+    if not labels:
         return {"trainable": False, "status": "blocked",
-                "reason": "store_build_error:%s: %s" % (type(e).__name__, e)}
-    samples = res.get("samples") or []
+                "reason": "no_multitarget_labels_in_store(symbol=%s,horizon=%s): phase1 尚未持久化 "
+                          "high/low/close 三目标快照标签（label_engine 目前仅 close 单目标）" % (symbol, horizon_id),
+                "sample_failures": []}
+    cols = _feature_columns()
+    samples, failures = [], []
+    for l in labels:
+        sid = l.get("symbol"); anc = l.get("anchor_date"); td = l.get("target_date")
 
-    def _has3(s):
-        lv = s.get("label_values") or {}
-        return all(k in lv for k in ("y_high", "y_low", "y_close"))
+        def fail(reason):
+            failures.append({"label_id": l.get("label_id"), "anchor_date": anc,
+                             "horizon": l.get("horizon"), "reason": reason})
 
-    gate = res.get("strict_gate")
-    if not samples:
-        return {"trainable": False, "status": "blocked",
-                "reason": "strict_dataset_empty_or_not_eligible", "strict_gate": gate}
-    if not all(_has3(s) for s in samples):
-        return {"trainable": False, "status": "blocked",
-                "reason": "phase1_multitarget_snapshot_labels_unavailable: label_engine 目前仅 close 单目标标签，"
-                          "需扩展 high/low/close 三目标快照标签；生产严格多目标训练暂不可用（不补造、不用 fixture）",
-                "strict_gate": gate}
-    # 未来：三目标快照标签齐备时，在此组装 X/y_multi 并过 Strict Gate 返回 ValidatedMultiTargetDataset
-    return {"trainable": False, "status": "blocked",
-            "reason": "multitarget_store_dataset_assembly_pending", "strict_gate": gate}
+        if str(l.get("horizon", "")).upper() != str(horizon_id).upper():
+            fail("horizon_mismatch"); continue
+        if l.get("label_status") != "mature":
+            fail("label_not_mature:%s" % l.get("label_status")); continue
+        if td is None or str(td) > str(training_cutoff):
+            fail("target_after_training_cutoff"); continue
+        la = l.get("label_available_at")
+        if la is None or str(la) > str(training_cutoff):
+            fail("label_not_available_before_cutoff"); continue
+        fs = _ps.find_feature_snapshots(sid, anc)
+        if not fs:
+            fail("feature_snapshot_missing"); continue
+        fs = fs[0]
+        if expected_feature_version and str(fs.get("feature_version")) != str(expected_feature_version):
+            fail("feature_version_mismatch"); continue
+        dsid = l.get("snapshot_id")
+        ds = _ps.get_data_snapshot_content(dsid) if dsid else None
+        if not ds:
+            fail("data_snapshot_missing"); continue
+        vv = _ps.get_vendor_vintage_evidence(l.get("provider") or "unknown", l.get("dataset") or "ohlcv",
+                                             sid, l.get("data_vintage_id"))
+        if not vv:
+            fail("vendor_vintage_evidence_missing"); continue
+        if vv.get("verification_status") != "verified":
+            fail("vendor_vintage_not_verified"); continue
+        vp = vv.get("vendor_published_at")
+        sp_at = "%sT15:00:00+08:00" % anc
+        try:
+            if pd.Timestamp(vp) > pd.Timestamp(sp_at):
+                fail("vendor_published_after_prediction_at"); continue
+        except Exception:
+            fail("vendor_published_at_invalid"); continue
+        if not l.get("adjustment_version"):
+            fail("adjustment_version_missing"); continue
+        if not l.get("calendar_version_id"):
+            fail("calendar_version_id_missing"); continue
+        fv = fs.get("feature_values") or {}
+        if any(c not in fv or _bad(fv.get(c)) for c in cols):
+            fail("feature_values_invalid"); continue
+        gh = l.get("target_high"); gl = l.get("target_low"); gc = l.get("target_close"); ap = l.get("anchor_price")
+        if any(_bad(x) or float(x) <= 0 for x in (gh, gl, gc, ap)):
+            fail("target_ohlc_invalid"); continue
+        ac = float(ap)
+        samples.append({
+            "sample_id": l.get("label_id"), "symbol": sid, "anchor_date": anc, "horizon": l.get("horizon"),
+            "feature_values": {c: float(fv[c]) for c in cols},
+            "label_values": {"high": math.log(float(gh) / ac), "low": math.log(float(gl) / ac),
+                             "close": math.log(float(gc) / ac)},
+            "target_date": td, "label_available_at": la, "calendar_version_id": l.get("calendar_version_id"),
+            "source_data_snapshot_id": dsid,
+        })
+    if failures:
+        return {"trainable": False, "status": "blocked", "reason": "strict_pit_sample_failures",
+                "failed_count": len(failures), "eligible_count": len(samples),
+                "sample_failures": failures[:20]}
+    if len(samples) < 1:
+        return {"trainable": False, "status": "blocked", "reason": "no_eligible_samples", "sample_failures": []}
+    X = [[s["feature_values"][c] for c in cols] for s in samples]
+    y = {t: [s["label_values"][t] for s in samples] for t in TARGETS}
+    sample_ids = [s["anchor_date"] for s in samples]
+    provenance = {"symbol": str(symbol), "horizon": str(horizon_id), "horizon_days": N,
+                  "source": "strict_store", "feature_schema_version": _feature_schema_version(),
+                  "label_schema_version": LABEL_SCHEMA_VERSION,
+                  "prediction_cutoff": (None if prediction_cutoff is None else str(prediction_cutoff)),
+                  "label_ids": sorted(str(s["sample_id"]) for s in samples)}
+    fp = matrix_fingerprint(X, y, cols, sample_ids, str(training_cutoff), provenance)
+    dataset = {
+        "dataset_version": DATASET_VERSION, "symbol": str(symbol), "source": "strict_store",
+        "horizon": str(horizon_id), "horizon_days": N, "X": X, "y": y, "columns": cols,
+        "sample_ids": sample_ids, "training_cutoff": str(training_cutoff),
+        "prediction_cutoff": (None if prediction_cutoff is None else str(prediction_cutoff)),
+        "feature_schema_version": _feature_schema_version(), "label_schema_version": LABEL_SCHEMA_VERSION,
+        "n_train": len(samples), "matrix_fingerprint": fp, "provenance": provenance,
+        "samples": samples,
+    }
+    from .. import strict_pit_gate as _g
+    gate = _g.strict_gate(dataset, mode=_g.STRICT_PIT)
+    if not gate.get("gate_passed"):
+        return {"trainable": False, "status": "blocked", "reason": "strict_gate_failed",
+                "gate_failures": gate.get("failure_reasons"), "pit_time_failures": gate.get("pit_time_failures"),
+                "sample_failures": []}
+    return {"trainable": True, "status": "validated",
+            "dataset": make_validated_dataset(dataset, gate), "strict_gate": gate}
 
 
 # ---------------------------------------------------------------
@@ -254,7 +408,7 @@ def train_quantile_models(dataset, kind, n_estimators=None) -> dict:
 
 
 # ---------------------------------------------------------------
-# 模型产物注册表：save / load / validate（按 purpose 隔离）
+# 模型产物注册表：save / load / validate（Task D：production 需验证 receipt）
 # ---------------------------------------------------------------
 class ModelArtifactRegistry:
     def __init__(self, base_dir=None, purpose="production"):
@@ -266,44 +420,53 @@ class ModelArtifactRegistry:
         self.purpose = purpose
 
     def _dir(self, code, kind):
-        # 用途隔离：<base>/<purpose>/<code>/multitarget_<kind>
         d = os.path.join(self.base, self.purpose, str(code), "multitarget_%s" % kind)
         os.makedirs(d, exist_ok=True)
         return d
 
-    def _artifact_id(self, code, kind, dataset):
-        payload = {"code": str(code), "kind": kind, "fp": dataset.get("matrix_fingerprint"),
-                   "label_schema": dataset.get("label_schema_version"),
-                   "feature_schema": dataset.get("feature_schema_version"),
-                   "model_version": str(getattr(pconfig, "PREDICTION_MODEL_VERSION", "v1")),
-                   "horizon": dataset.get("horizon"), "purpose": self.purpose,
-                   "n": dataset.get("n_train")}
-        return hashlib.sha256(
-            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+    def _verify_receipt(self, dataset):
+        """生产用途：必须是 ValidatedMultiTargetDataset 且重算 Strict PIT Gate 通过、receipt 指纹一致。"""
+        if str(dataset.get("source")) in ("frame_fixture", "manual", "raw_frame"):
+            raise ArtifactError("production_artifact_requires_strict_source: 拒绝 source=%s 数据集存为生产模型"
+                                % dataset.get("source"))
+        receipt = dataset.get("validation_receipt")
+        if not dataset.get("_validated") or not isinstance(receipt, dict):
+            raise ArtifactError("production_artifact_requires_validation_receipt")
+        from .. import strict_pit_gate as _g
+        recomputed = _g.strict_gate(dataset, mode=_g.STRICT_PIT)
+        if not recomputed.get("gate_passed"):
+            raise ArtifactError("production_gate_reverify_failed:%s" % (recomputed.get("failure_reasons"),))
+        if receipt.get("dataset_fingerprint") != recomputed.get("dataset_fingerprint"):
+            raise ArtifactError("validation_receipt_fingerprint_mismatch")
+        return receipt
 
     def save(self, code, kind, dataset, models) -> dict:
         if models is None or not isinstance(models, dict) or set(models.keys()) != set(TARGETS):
             raise ArtifactError("no_or_incomplete_models")
-        # P0 隔离：禁止把 fixture 数据集存成生产产物
-        if self.purpose == "production" and str(dataset.get("source")) == "frame_fixture":
-            raise ArtifactError("production_artifact_requires_strict_source: 拒绝将 frame_fixture 数据集保存为生产模型")
+        receipt = None
+        if self.purpose == "production":
+            receipt = self._verify_receipt(dataset)      # Task D：拒绝 dict/manual/raw_frame/无 receipt
         d = self._dir(code, kind)
-        aid = self._artifact_id(code, kind, dataset)
+        aid = hashlib.sha256(json.dumps(
+            {"code": str(code), "kind": kind, "fp": dataset.get("matrix_fingerprint"),
+             "horizon": dataset.get("horizon"), "purpose": self.purpose,
+             "label_schema": dataset.get("label_schema_version"),
+             "feature_schema": dataset.get("feature_schema_version"),
+             "model_version": str(getattr(pconfig, "PREDICTION_MODEL_VERSION", "v1")),
+             "n": dataset.get("n_train")},
+            sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
         pkl = os.path.join(d, "%s.pkl" % aid)
         mani = os.path.join(d, "%s.json" % aid)
         tmp = pkl + ".tmp"
         with open(tmp, "wb") as f:
-            pickle.dump(models, f)
-            f.flush()
-            os.fsync(f.fileno())
+            pickle.dump(models, f); f.flush(); os.fsync(f.fileno())
         with open(tmp, "rb") as f:
             sha = hashlib.sha256(f.read()).hexdigest()
         os.replace(tmp, pkl)
         manifest = {
             "artifact_manifest_version": ARTIFACT_MANIFEST_VERSION, "artifact_id": aid,
             "symbol": str(code), "model_type": kind, "purpose": self.purpose,
-            "horizon": dataset.get("horizon"),
-            "targets": list(TARGETS), "quantiles": list(QUANTILES),
+            "horizon": dataset.get("horizon"), "targets": list(TARGETS), "quantiles": list(QUANTILES),
             "objective": _objective_of(kind),
             "training_cutoff": dataset.get("training_cutoff"),
             "prediction_cutoff": dataset.get("prediction_cutoff"),
@@ -316,17 +479,19 @@ class ModelArtifactRegistry:
             "dependency_versions": _deps_versions(),
             "pickle_sha256": sha, "created_at": time.time(),
             "dataset_source": dataset.get("source"),
+            "validation_receipt": receipt,
+            "strict_gate_status": (receipt.get("gate_version") if receipt else None),
+            "validation_receipt_id": (receipt.get("validation_receipt_id") if receipt else None),
+            "dataset_fingerprint": (receipt.get("dataset_fingerprint") if receipt else dataset.get("matrix_fingerprint")),
         }
         with open(mani, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, ensure_ascii=False, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
+            json.dump(manifest, f, ensure_ascii=False, sort_keys=True); f.flush(); os.fsync(f.fileno())
         with open(os.path.join(d, "latest.json"), "w", encoding="utf-8") as f:
             json.dump({"artifact_id": aid}, f)
         return manifest
 
     def load(self, code, kind, expected_fingerprint=None):
-        """逐项校验（用途/数据来源/版本/Schema/指纹/pickle SHA-256/结构）后返回 (models, manifest)，否则 None。"""
+        """逐项校验（用途/来源/版本/Schema/指纹/pickle SHA）后返回 (models, manifest)，否则 None。"""
         d = self._dir(code, kind)
         latest = os.path.join(d, "latest.json")
         if not os.path.exists(latest):
@@ -347,30 +512,32 @@ class ModelArtifactRegistry:
                 meta = json.load(f)
             if meta.get("artifact_manifest_version") != ARTIFACT_MANIFEST_VERSION:
                 return None
-            if meta.get("purpose") != self.purpose:                       # 用途隔离
+            if meta.get("purpose") != self.purpose:
                 return None
-            # 生产用途：拒绝夹具产物 & 要求 Strict 来源标记
-            if self.purpose == "production" and str(meta.get("dataset_source")) == "frame_fixture":
-                return None
+            if self.purpose == "production":
+                if str(meta.get("dataset_source")) in ("frame_fixture", "manual", "raw_frame"):
+                    return None
+                if not meta.get("validation_receipt"):
+                    return None
             if meta.get("model_version") != str(getattr(pconfig, "PREDICTION_MODEL_VERSION", "v1")):
                 return None
             if meta.get("label_schema_version") != LABEL_SCHEMA_VERSION:
                 return None
             if meta.get("feature_schema_version") != _feature_schema_version():
                 return None
-            if list(meta.get("feature_columns") or []) != _feature_columns():      # 特征 Schema 不匹配 → 拒绝
+            if list(meta.get("feature_columns") or []) != _feature_columns():
                 return None
             if set(meta.get("targets") or []) != set(TARGETS):
                 return None
             if list(meta.get("quantiles") or []) != list(QUANTILES):
                 return None
             if meta.get("model_type") == "xgboost" and meta.get("objective") != "reg:quantileerror":
-                return None                                                   # 拒绝非分位 objective
+                return None
             if expected_fingerprint is not None and meta.get("matrix_fingerprint") != expected_fingerprint:
                 return None
             with open(pkl, "rb") as f:
                 blob = f.read()
-            if hashlib.sha256(blob).hexdigest() != meta.get("pickle_sha256"):       # 产物损坏 → 拒绝
+            if hashlib.sha256(blob).hexdigest() != meta.get("pickle_sha256"):
                 return None
             models = pickle.loads(blob)
             if not isinstance(models, dict) or set(models.keys()) != set(TARGETS):
@@ -411,7 +578,6 @@ class ModelArtifactRegistry:
 # 预测
 # ---------------------------------------------------------------
 def predict(models, X_row, cur_close, rule=None, cross_tol=None):
-    """给定一行特征（按 feature_columns 顺序）与现价，输出三目标五档分位价。"""
     Xa = np.asarray(X_row, dtype=float)
     if Xa.ndim == 1:
         Xa = Xa.reshape(1, -1)

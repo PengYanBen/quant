@@ -22,6 +22,12 @@ if ROOT not in sys.path:
 from app.prediction.models import multitarget as mt
 from app.prediction.models.machine_learning import gbdt
 from app.prediction import config as pconfig
+from app.prediction import trading_calendar as _tcal
+@pytest.fixture(scope="module", autouse=True)
+def _module_calendar():
+    _tcal.set_calendar_for_test([d.strftime("%Y-%m-%d") for d in pd.bdate_range("2023-01-01", "2027-12-31")])
+    yield
+    _tcal._reset_for_test()
 
 TARGETS = ("high", "low", "close")
 QUANT = (0.10, 0.25, 0.50, 0.75, 0.90)

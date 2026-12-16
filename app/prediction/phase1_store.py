@@ -29,6 +29,7 @@ PHASE1_TABLES = (
     "multi_horizon_labels",
     "calendar_versions",
     "data_snapshot_metadata",
+    "multitarget_labels",
 )
 
 
@@ -74,6 +75,19 @@ def init_phase1_tables() -> None:
             calculation_version TEXT, created_at REAL, calendar_version_id TEXT,
             UNIQUE(symbol, anchor_date, horizon, price_data_version, calculation_version))""")
         _ensure_columns(c, "multi_horizon_labels", [("calendar_version_id", "TEXT")])
+        # 增量9 Task B：多目标(high/low/close)+持有期路径标签表（向后兼容，独立表，幂等建表）
+        c.execute("""CREATE TABLE IF NOT EXISTS multitarget_labels(
+            label_id TEXT PRIMARY KEY, symbol TEXT, anchor_date TEXT, horizon TEXT,
+            target_date TEXT, anchor_price REAL,
+            target_open REAL, target_high REAL, target_low REAL, target_close REAL, target_return REAL,
+            path_max_high REAL, path_min_low REAL, path_max_date TEXT, path_min_date TEXT,
+            path_max_return REAL, path_min_return REAL,
+            label_status TEXT, label_reason TEXT, label_available_at TEXT,
+            price_data_version TEXT, snapshot_id TEXT, adjustment_version TEXT,
+            calendar_version_id TEXT, calculation_version TEXT, label_schema_version TEXT,
+            created_at REAL,
+            UNIQUE(symbol, anchor_date, horizon, price_data_version, calculation_version))""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_mtl_sym ON multitarget_labels(symbol, horizon, anchor_date)")
         c.execute("""CREATE TABLE IF NOT EXISTS calendar_versions(
             version TEXT PRIMARY KEY, source TEXT, coverage_start TEXT, coverage_end TEXT,
             authoritative INTEGER, created REAL)""")
@@ -788,3 +802,67 @@ def get_vendor_vintage_evidence(provider, dataset, symbol, data_vintage_id):
     except Exception:
         return None
     return dict(zip(_VENDOR_COLS, row)) if row else None
+
+
+# ================= 增量9 Task B：多目标标签存取（独立表 multitarget_labels，向后兼容） =================
+MTL_COLS = ["label_id", "symbol", "anchor_date", "horizon", "target_date", "anchor_price",
+            "target_open", "target_high", "target_low", "target_close", "target_return",
+            "path_max_high", "path_min_low", "path_max_date", "path_min_date", "path_max_return", "path_min_return",
+            "label_status", "label_reason", "label_available_at", "price_data_version", "snapshot_id",
+            "adjustment_version", "calendar_version_id", "calculation_version", "label_schema_version", "created_at"]
+
+
+def save_multitarget_labels(labels) -> dict:
+    """幂等写入多目标标签（独立表，不覆盖旧 close-only 标签）。返回计数。"""
+    _ensure()
+    counts = {"input_count": 0, "inserted_count": 0, "reused_count": 0, "rejected_count": 0}
+    cols_sql = ",".join(MTL_COLS)
+    ph = ",".join(["?"] * len(MTL_COLS))
+    with _lock, _conn() as c:
+        for l in labels:
+            counts["input_count"] += 1
+            try:
+                lid = l.get("label_id") or _det_id(
+                    ["mtl", l["symbol"], l["anchor_date"], l["horizon"],
+                     l.get("price_data_version") or "", l.get("calculation_version") or ""])
+                cur = c.execute(
+                    "INSERT OR IGNORE INTO multitarget_labels(%s) VALUES(%s)" % (cols_sql, ph),
+                    (lid, l.get("symbol"), l.get("anchor_date"), l.get("horizon"), l.get("target_date"),
+                     l.get("anchor_price"), l.get("target_open"), l.get("target_high"), l.get("target_low"),
+                     l.get("target_close"), l.get("target_return"), l.get("path_max_high"), l.get("path_min_low"),
+                     l.get("path_max_date"), l.get("path_min_date"), l.get("path_max_return"), l.get("path_min_return"),
+                     l.get("label_status"), l.get("label_reason"), l.get("label_available_at"),
+                     l.get("price_data_version"), l.get("snapshot_id"), l.get("adjustment_version"),
+                     l.get("calendar_version_id"), l.get("calculation_version"), l.get("label_schema_version"),
+                     l.get("created_at") or time.time()))
+                if cur.rowcount == 1:
+                    counts["inserted_count"] += 1
+                else:
+                    counts["reused_count"] += 1
+            except Exception:
+                counts["rejected_count"] += 1
+    return counts
+
+
+def list_multitarget_labels(symbol=None, horizon=None, status=None, limit=200000) -> list:
+    _ensure()
+    where, args = [], []
+    if symbol:
+        where.append("symbol=?"); args.append(str(symbol))
+    if horizon:
+        where.append("horizon=?"); args.append(str(horizon).replace(" ", "+").upper())
+    if status:
+        where.append("label_status=?"); args.append(str(status))
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT %s FROM multitarget_labels%s ORDER BY symbol, anchor_date, horizon"
+                         % (",".join(MTL_COLS), wsql), args).fetchall()
+    return [dict(zip(MTL_COLS, r)) for r in rows[:int(limit)]]
+
+
+def get_multitarget_label(label_id):
+    _ensure()
+    with _lock, _conn() as c:
+        r = c.execute("SELECT %s FROM multitarget_labels WHERE label_id=?" % ",".join(MTL_COLS),
+                      (label_id,)).fetchone()
+    return dict(zip(MTL_COLS, r)) if r else None
