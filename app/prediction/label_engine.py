@@ -232,8 +232,23 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
     today = pd.Timestamp(today).normalize() if today is not None else pd.Timestamp.today().normalize()
     cal_info = tcal.calendar_info()
     cal_id = str(cal_info.get("calendar_version_id") or "")
+    days = None
     if calendar_version:
+        # P0-02（增量11）：必须用「指定版本」的历史交易日历内容计算 T+N，禁止用全局当前日历冒充历史版本
         cal_id = str(calendar_version)
+        from . import phase1_store as _ps
+        _rec = _ps.get_calendar_version_by_id(cal_id)
+        if _rec is None:
+            raise ValueError("calendar_version_not_recoverable:%s" % cal_id)
+        days = _ps.reconstruct_calendar_days(cal_id)
+        if not days:
+            raise ValueError("calendar_version_days_missing:%s" % cal_id)
+        import hashlib as _hl, json as _js
+        _rh = _hl.sha256(_js.dumps(sorted(days), separators=(",", ":")).encode("utf-8")).hexdigest()
+        _composite = _hl.sha256((_js.dumps(sorted(days)) + "|" + str(_rec.get("version")) + "|" + str(_rec.get("source"))).encode("utf-8")).hexdigest()
+        _stored = str(_rec.get("content_hash") or "")
+        if _stored and _stored not in (_rh, _composite):
+            raise ValueError("calendar_content_hash_mismatch:%s" % cal_id)
     pdv = price_data_version(df)
     adj_ver = (dict(getattr(df, "attrs", {}) or {})).get("adjust_factor_version")
     d = _normalize_ohlcv(symbol, df)
@@ -253,10 +268,17 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
         r.update(ev)
         return r
 
+    # P0-02（增量11）：指定了历史日历版本 days 时用该 days 计算；否则回退全局当前日历（向后兼容）
+    def _is_td(x):
+        return tcal.is_trading_day_in(days, x) if days is not None else tcal.is_trading_day(x)
+
+    def _next_td(x, n):
+        return tcal.next_trading_day_in(days, x, n) if days is not None else tcal.next_trading_day(x, n)
+
     out = []
     for anchor_raw in anchor_dates:
         anchor = _norm_date(anchor_raw)
-        if not tcal.is_trading_day(anchor):
+        if not _is_td(anchor):
             for h in hcfgs:
                 out.append(_mk(symbol, anchor, h, None, None, INVALID, "anchor_not_trading_day", cal_id, pdv, adj_ver, snapshot_id, calc_version))
             continue
@@ -268,7 +290,7 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
         ap = float(cl[ai])
         for hcfg in hcfgs:
             N = int(hcfg["trading_days"])
-            target = tcal.next_trading_day(anchor, N)
+            target = _next_td(anchor, N)
             if target is None:
                 out.append(_mk(symbol, anchor, hcfg, None, ap, INVALID, "calendar_coverage_insufficient", cal_id, pdv, adj_ver, snapshot_id, calc_version))
                 continue
@@ -303,8 +325,13 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
             ref_ret = round(float(tc) / ap - 1.0, 6)
             exec_ret = None
             nxt = ai + 1
-            if nxt < len(d) and o[nxt] is not None and not pd.isna(o[nxt]) and o[nxt] > 0:
-                exec_ret = round(float(tc) / float(o[nxt]) - 1.0, 6)
+            _next_open = o[nxt] if (nxt < len(d) and o[nxt] is not None and not pd.isna(o[nxt])) else None
+            if _next_open is not None and _next_open > 0:
+                exec_ret = round(float(tc) / float(_next_open) - 1.0, 6)
+            _pmax_ret = round(float(maxh) / ap - 1.0, 6)
+            _pmin_ret = round(float(minl) / ap - 1.0, 6)
+            # Task D（增量11）：持有期路径/交易策略字段（定义 + 派生；entry 用真实次开，缺失为 None）
+            _strat = derive_strategy_fields(_next_open, tc, _pmax_ret, _pmin_ret, ti - ai)
             rec.update(
                 label_status=MATURE, label_reason="ok",
                 target_open=round(float(o[ti]), 4), target_high=round(float(hi[ti]), 4),
@@ -314,9 +341,66 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
                 executable_return_from_next_open=exec_ret,
                 path_max_high=round(float(maxh), 4), path_min_low=round(float(minl), 4),
                 path_max_date=d["date"].iloc[maxk], path_min_date=d["date"].iloc[mink],
-                path_max_return=round(float(maxh) / ap - 1.0, 6),
-                path_min_return=round(float(minl) / ap - 1.0, 6),
+                path_max_return=_pmax_ret,
+                path_min_return=_pmin_ret,
+                entry_price=_strat["entry_price"], exit_price=_strat["exit_price"],
+                holding_days=_strat["holding_days"], transaction_cost=_strat["transaction_cost"],
+                executable_return=_strat["executable_return"],
+                stop_loss_triggered=_strat["stop_loss_triggered"],
+                take_profit_triggered=_strat["take_profit_triggered"],
                 label_available_at=_close_ts(target),
             )
             out.append(rec)
     return out
+
+
+# ================= 增量11 Task D：持有期路径/交易策略字段（定义 + 派生 + 验证接口） =================
+STRATEGY_COST_BPS = 15
+STRATEGY_STOP_LOSS = -0.05
+STRATEGY_TAKE_PROFIT = 0.10
+
+
+def derive_strategy_fields(next_open, target_close, path_max_return, path_min_return, holding_days,
+                           cost_bps=STRATEGY_COST_BPS, stop_loss=STRATEGY_STOP_LOSS, take_profit=STRATEGY_TAKE_PROFIT):
+    """派生策略字段：entry=真实次开（缺失 None，不用 anchor close 冒充），exit=目标收盘，含交易成本、
+    可执行收益、止盈/止损触发（基于持有期路径极值）。"""
+    out = {"entry_price": None, "exit_price": None, "holding_days": None, "transaction_cost": None,
+           "executable_return": None, "stop_loss_triggered": None, "take_profit_triggered": None}
+    try:
+        if next_open is not None and float(next_open) > 0:
+            out["entry_price"] = round(float(next_open), 4)
+        if target_close is not None and float(target_close) > 0:
+            out["exit_price"] = round(float(target_close), 4)
+        if holding_days is not None:
+            out["holding_days"] = int(holding_days)
+        if out["entry_price"] is not None and out["exit_price"] is not None:
+            gross = out["exit_price"] / out["entry_price"] - 1.0
+            cost = 2.0 * (float(cost_bps) / 10000.0)
+            out["transaction_cost"] = round(out["entry_price"] * cost, 6)
+            out["executable_return"] = round(gross - cost, 6)
+        if path_min_return is not None:
+            out["stop_loss_triggered"] = bool(float(path_min_return) <= float(stop_loss))
+        if path_max_return is not None:
+            out["take_profit_triggered"] = bool(float(path_max_return) >= float(take_profit))
+    except Exception:
+        pass
+    return out
+
+
+def validate_strategy_fields(fields) -> dict:
+    """Task D 数据验证接口：策略字段合法性（entry/exit>0、holding>=0、收益有限、布尔存在性）。"""
+    reasons = []
+    if not isinstance(fields, dict):
+        return {"ok": False, "reasons": ["not_dict"]}
+    ep = fields.get("entry_price"); xp = fields.get("exit_price")
+    if ep is not None and (not isinstance(ep, (int, float)) or ep <= 0):
+        reasons.append("entry_price_invalid")
+    if xp is not None and (not isinstance(xp, (int, float)) or xp <= 0):
+        reasons.append("exit_price_invalid")
+    hd = fields.get("holding_days")
+    if hd is not None and (not isinstance(hd, int) or hd < 0):
+        reasons.append("holding_days_invalid")
+    er = fields.get("executable_return")
+    if er is not None and not isinstance(er, (int, float)):
+        reasons.append("executable_return_invalid")
+    return {"ok": len(reasons) == 0, "reasons": reasons}

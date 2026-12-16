@@ -320,3 +320,64 @@ def strict_pit_eligible(mode, snapshot=None, labels=None, prediction_cutoff=None
         if not r["ok"]:
             reasons.append("data_version_evidence_insufficient")
     return {"eligible": len(reasons) == 0, "reasons": reasons}
+
+
+# ================= 增量11 P0-03：Vendor Vintage 证据与行情快照/标签的完整绑定校验 =================
+def validate_vendor_snapshot_binding(evidence, label=None, data_snapshot=None, prediction_at=None) -> dict:
+    """校验 Vendor Evidence 与 Data Snapshot / Label 的完整绑定。
+
+    - Evidence 必需字段齐全（evidence_id/provider/dataset/symbol/data_vintage_id/
+      vendor_published_at/content_hash/verification_status）；
+    - verification_status 必须 verified；
+    - label 侧 provider/dataset/symbol/data_vintage_id/vendor_evidence_id/adjustment_version 一致；
+    - data_snapshot 侧 content_hash / adjust_factor_version / schema_version 一致；
+    - prediction_at 给定时 vendor_published_at / vendor_fetched_at 不得晚于预测时点。
+    返回 {"ok": bool, "reasons": [..]}，缺失任一关键证据 → 具体原因（BLOCKED）。
+    """
+    reasons = []
+    if not isinstance(evidence, dict) or not evidence:
+        return {"ok": False, "reasons": ["vendor_evidence_missing"], "evidence_id": None}
+    eid = evidence.get("evidence_id")
+    for f in ("evidence_id", "provider", "dataset", "symbol", "data_vintage_id",
+              "vendor_published_at", "content_hash", "verification_status"):
+        if _is_missing(evidence.get(f)):
+            reasons.append("vendor_evidence_missing_field:%s" % f)
+    if not _is_missing(evidence.get("verification_status")) and evidence.get("verification_status") != "verified":
+        reasons.append("vendor_evidence_not_verified:%s" % evidence.get("verification_status"))
+    if label is not None:
+        l_ev = label.get("vendor_evidence_id")
+        if not _is_missing(l_ev) and str(l_ev) != str(eid):
+            reasons.append("vendor_evidence_id_mismatch(label=%s,evidence=%s)" % (l_ev, eid))
+        for f in ("provider", "dataset", "symbol", "data_vintage_id"):
+            lv = label.get(f)
+            if not _is_missing(lv) and str(lv) != str(evidence.get(f)):
+                reasons.append("vendor_%s_mismatch(label=%s,evidence=%s)" % (f, lv, evidence.get(f)))
+        ladj = label.get("adjustment_version")
+        eadj = evidence.get("adjust_factor_version") or evidence.get("adjustment_version")
+        if not _is_missing(ladj) and not _is_missing(eadj) and str(ladj) != str(eadj):
+            reasons.append("vendor_adjustment_version_mismatch")
+    if data_snapshot is not None:
+        ech = evidence.get("content_hash"); dch = data_snapshot.get("content_hash")
+        if not _is_missing(dch) and not _is_missing(ech) and str(ech) != str(dch):
+            reasons.append("vendor_content_hash_mismatch(snapshot=%s,evidence=%s)" % (dch, ech))
+        dsa = data_snapshot.get("adjust_factor_version") or data_snapshot.get("adjust")
+        eadj = evidence.get("adjust_factor_version") or evidence.get("adjustment_version")
+        if not _is_missing(dsa) and not _is_missing(eadj) and str(dsa) != str(eadj):
+            reasons.append("vendor_adjustment_factor_version_mismatch")
+        if not _is_missing(data_snapshot.get("schema_version")) and not _is_missing(evidence.get("schema_version")) \
+                and str(data_snapshot.get("schema_version")) != str(evidence.get("schema_version")):
+            reasons.append("vendor_schema_version_mismatch")
+    if not _is_missing(evidence.get("vendor_published_at")):
+        try:
+            pub = _to_ts(evidence.get("vendor_published_at"))
+            if prediction_at is not None and pub > _to_ts(prediction_at, default_end_of_day=True):
+                reasons.append("vendor_published_after_prediction_at")
+        except Exception:
+            reasons.append("vendor_published_at_invalid")
+    if not _is_missing(evidence.get("vendor_fetched_at")) and prediction_at is not None:
+        try:
+            if _to_ts(evidence.get("vendor_fetched_at")) > _to_ts(prediction_at, default_end_of_day=True):
+                reasons.append("vendor_fetched_after_prediction_at")
+        except Exception:
+            reasons.append("vendor_fetched_at_invalid")
+    return {"ok": len(reasons) == 0, "reasons": reasons, "evidence_id": eid}

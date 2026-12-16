@@ -132,24 +132,33 @@ async def build_labels(body: LabelBuildReq):
         for l in labels:
             by_status[l["label_status"]] = by_status.get(l["label_status"], 0) + 1
         persisted = counts.get("inserted_count", 0) + counts.get("reused_count", 0)
-        # ---- P0-03（增量10）：同时生成并持久化多目标标签，绑定 data_snapshot；构建并绑定 feature snapshot ----
-        mt_result = {"counts": None, "by_status": {}, "error": None}
+        # ---- P1-01（增量11）：Feature Snapshot 创建/保存不得静默吞；结果如实回报 ----
+        attrs = dict(getattr(df, "attrs", {}) or {})
+        provider = attrs.get("source") or "unknown"
+        data_vintage_id = attrs.get("data_vintage_id")
+        vendor_evidence_id = attrs.get("vendor_evidence_id")
+        src_avail = attrs.get("fetched_at") or attrs.get("data_asof")
+        feat_ok, feat_failed, feat_items = 0, 0, []
+        for anc in anchors:
+            try:
+                snap = feature_snapshot.build_snapshot(
+                    body.symbol, df, anchor_date=anc,
+                    source_data_available_at=(src_avail or None),
+                    source_data_snapshot_id=dsid)
+                fsid = phase1_store.save_feature_snapshot(snap)
+                feat_ok += 1
+                feat_items.append({"anchor_date": anc, "status": "ok", "snapshot_id": fsid})
+            except Exception as fe:  # noqa  记录而非静默吞
+                feat_failed += 1
+                feat_items.append({"anchor_date": anc, "status": "failed",
+                                   "error": "%s: %s" % (type(fe).__name__, fe)})
+        feat_status = "ok" if feat_failed == 0 else ("partial" if feat_ok > 0 else "failed")
+        feature_snapshot_results = {"status": feat_status, "ok_count": feat_ok,
+                                    "failed_count": feat_failed, "items": feat_items}
+
+        # ---- P1-02（增量11）：多目标标签保存结果如实反映 complete/partial/failed ----
+        mt_result = {"status": "failed", "counts": None, "by_status": {}, "error": None}
         try:
-            attrs = dict(getattr(df, "attrs", {}) or {})
-            provider = attrs.get("source") or "unknown"
-            data_vintage_id = attrs.get("data_vintage_id")
-            vendor_evidence_id = attrs.get("vendor_evidence_id")
-            src_avail = attrs.get("fetched_at") or attrs.get("data_asof")
-            # Feature Snapshot 绑定其实际来源 Data Snapshot（source_data_snapshot_id=dsid）
-            for anc in anchors:
-                try:
-                    snap = feature_snapshot.build_snapshot(
-                        body.symbol, df, anchor_date=anc,
-                        source_data_available_at=(src_avail or None),
-                        source_data_snapshot_id=dsid)
-                    phase1_store.save_feature_snapshot(snap)
-                except Exception:
-                    pass
             mt_labels = label_engine.compute_multitarget_labels(
                 body.symbol, df, anchors, horizon_ids=body.horizon_ids, snapshot_id=dsid,
                 provider=provider, dataset="ohlcv",
@@ -158,11 +167,35 @@ async def build_labels(body: LabelBuildReq):
             for l in mt_labels:
                 mt_result["by_status"][l["label_status"]] = mt_result["by_status"].get(l["label_status"], 0) + 1
             mt_result["counts"] = mt_counts
-        except Exception as e:  # noqa  不静默吞：错误如实写入响应字段
+            ins = int(mt_counts.get("inserted_count", 0) or 0)
+            reu = int(mt_counts.get("reused_count", 0) or 0)
+            rej = int(mt_counts.get("rejected_count", 0) or 0)
+            if rej == 0 and ins > 0:
+                mt_result["status"] = "complete"
+            elif ins > 0 or reu > 0:
+                mt_result["status"] = "partial"
+            else:
+                mt_result["status"] = "failed"
+            if rej > 0:
+                mt_result["error"] = "multitarget_rejected_count=%d" % rej
+        except Exception as e:  # noqa
+            mt_result["status"] = "failed"
             mt_result["error"] = "%s: %s" % (type(e).__name__, e)
-        return {"ok": True, "symbol": body.symbol,
+
+        # 整体 ok：只有「快照全成功 + 多目标完整 + close 标签无拒绝」才算完整成功
+        close_rej = int(counts.get("rejected_count", 0) or 0)
+        overall_ok = (feat_status == "ok") and (mt_result["status"] == "complete") and close_rej == 0
+        if overall_ok:
+            overall_status = "complete"
+        elif (feat_status in ("ok", "partial") and mt_result["status"] in ("complete", "partial")):
+            overall_status = "partial"
+        else:
+            overall_status = "failed"
+        return {"ok": overall_ok, "status": overall_status, "symbol": body.symbol,
                 "count": persisted, "counts": counts, "by_status": by_status, "labels": labels,
-                "data_snapshot_id": dsid, "multitarget": mt_result}
+                "data_snapshot_id": dsid,
+                "feature_snapshot_results": feature_snapshot_results,
+                "multitarget": mt_result}
     except ValueError as e:
         return _err(400, str(e))
     except Exception as e:  # noqa
@@ -247,3 +280,22 @@ def pit_validation_endpoint(symbol: str | None = None, anchor_date: str | None =
     return {"ok": True, "snapshot_id": (snap or {}).get("snapshot_id"),
             "label_count": (len(labels) if labels else 0),
             "prediction_cutoff": cutoff, **result}
+
+
+# ---------------- 增量11 Task C：采集与数据质量状态面板（真实 DB 查询） ----------------
+@router.get("/collector/status")
+def collector_status(symbol: str | None = None):
+    try:
+        from .collector import status_service
+        return {"ok": True, **status_service.quality_status(symbol=symbol)}
+    except Exception as e:  # noqa
+        return _err(500, "内部错误：%s" % type(e).__name__)
+
+
+@router.get("/collector/runs")
+def collector_runs(limit: int = 20):
+    try:
+        from .collector import collection_repository as _cr
+        return {"ok": True, "runs": _cr.list_runs(limit=limit)}
+    except Exception as e:  # noqa
+        return _err(500, "内部错误：%s" % type(e).__name__)

@@ -222,3 +222,29 @@ def trading_days_between(start, end):
 
 def count_trading_days(start, end):
     return len(trading_days_between(start, end))
+
+
+# ================= 增量11 P0-02：基于「显式历史日历 days」计算（不受全局当前日历影响） =================
+def is_trading_day_in(days, d) -> bool:
+    """在给定的交易日列表 days 内判断 d 是否为交易日。"""
+    ds = sorted(days or [])
+    s = pd.Timestamp(d).strftime("%Y-%m-%d")
+    i = bisect.bisect_left(ds, s)
+    return i < len(ds) and ds[i] == s
+
+
+def next_trading_day_in(days, d, n=1):
+    """在给定 days 内返回 d 之后第 n 个交易日（d 不计入）；越界返回 None。"""
+    ds = sorted(days or [])
+    if not ds:
+        return None
+    s = pd.Timestamp(d).strftime("%Y-%m-%d")
+    if n < 0:
+        i = bisect.bisect_left(ds, s) - 1
+        j = i - (-n - 1)
+    else:
+        i = bisect.bisect_right(ds, s)
+        j = i + (n - 1)
+    if j < 0 or j >= len(ds):
+        return None
+    return ds[j]

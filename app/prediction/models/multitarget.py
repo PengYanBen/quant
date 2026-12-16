@@ -331,19 +331,19 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
         if td is None or str(td) > str(training_cutoff):
             fail("target_after_training_cutoff"); continue
 
-        # --- Feature snapshot：逐样本精确匹配 symbol+anchor(+source_data_version) ---
-        fs_list = _ps.find_feature_snapshots(sid, anc, source_data_version=l.get("price_data_version"))
-        if not fs_list:
-            fs_list = _ps.find_feature_snapshots(sid, anc)
-        if not fs_list:
-            fail("feature_snapshot_missing"); continue
-        if expected_feature_version:
-            fs_list = [s0 for s0 in fs_list if str(s0.get("feature_version")) == str(expected_feature_version)]
-            if not fs_list:
-                fail("feature_version_mismatch"); continue
-        fs = fs_list[0]
-
+        # --- P0-01（增量11）：Feature Snapshot 严格关联（禁宽泛回退 / 禁 fs_list[0] 猜测） ---
         dsid = l.get("snapshot_id")
+        _strict = _ps.find_feature_snapshot_strict(
+            sid, anc, dsid, l.get("price_data_version"), _feature_schema_version())
+        if not _strict.get("ok"):
+            fail("feature_snapshot_missing:%s" % _strict.get("reason")); continue
+        fs = _strict["snapshot"]
+        # 必须验证 feature_snapshot.source_data_snapshot_id == label.snapshot_id
+        if str(fs.get("source_data_snapshot_id") or "") != str(dsid):
+            fail("feature_snapshot_data_snapshot_mismatch"); continue
+        if expected_feature_version and str(fs.get("feature_version")) != str(expected_feature_version):
+            fail("feature_version_mismatch"); continue
+
         ds = _ps.get_data_snapshot_content(dsid) if dsid else None
         if not ds:
             fail("data_snapshot_missing"); continue
@@ -382,13 +382,10 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
         if not vv:
             vv_reasons.append("vendor_vintage_evidence_missing")
         else:
-            if vv.get("verification_status") != "verified":
-                vv_reasons.append("vendor_vintage_not_verified")
-            try:
-                if _pv._to_ts(vv.get("vendor_published_at")) > _pv._to_ts(sp_at):
-                    vv_reasons.append("vendor_published_after_prediction_at")
-            except Exception:
-                vv_reasons.append("vendor_published_at_missing_or_invalid")
+            # P0-03（增量11）：Vendor Evidence 与 Data Snapshot / Label 完整绑定校验（统一函数）
+            _vb = _pv.validate_vendor_snapshot_binding(vv, label=l, data_snapshot=ds, prediction_at=sp_at)
+            if not _vb["ok"]:
+                vv_reasons.extend(_vb["reasons"])
 
         # --- 特征 / 标签 / 日历 PIT（真实验证）---
         errors = []
@@ -428,6 +425,7 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
             "feature_values": {c: float(fv[c]) for c in cols},
             "label_values": {"high": math.log(float(gh) / ac), "low": math.log(float(gl) / ac),
                              "close": math.log(float(gc) / ac)},
+            "anchor_price": ac,
             "target_date": td, "label_available_at": l.get("label_available_at"),
             "calendar_version_id": cvid,
             "feature_snapshot_id": fs.get("snapshot_id"), "source_data_snapshot_id": dsid, "label_id": lid,
@@ -464,6 +462,34 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
         return {"trainable": False, "status": "blocked",
                 "reason": "insufficient_train_samples(%d<%d)" % (len(samples), min_required),
                 "eligible_count": len(samples), "min_train_samples": min_required, "sample_failures": []}
+
+    # P1-04（增量11）：生产训练数据质量门槛（工程最低样本 vs 统计验证门槛分开；样本/跨度/交易日/重复/异常值）
+    _stat_min = int(getattr(pconfig, "PREDICTION_MIN_STAT_SAMPLES", 200))
+    _min_span = int(getattr(pconfig, "PREDICTION_MIN_TRAIN_SPAN_DAYS", 60))
+    _min_days = int(getattr(pconfig, "PREDICTION_MIN_DISTINCT_DAYS", 20))
+    _max_out = float(getattr(pconfig, "PREDICTION_MAX_OUTLIER_RATIO", 0.2))
+    _anchors = sorted({str(smp["anchor_date"]) for smp in samples})
+    _n_distinct = len(_anchors)
+    try:
+        _span = (pd.Timestamp(_anchors[-1]) - pd.Timestamp(_anchors[0])).days
+    except Exception:
+        _span = 0
+    if len(set(smp["sample_id"] for smp in samples)) != len(samples):
+        return {"trainable": False, "status": "blocked", "reason": "duplicate_samples", "sample_failures": []}
+    _all_lab = [float(smp["label_values"][t]) for t in TARGETS for smp in samples]
+    _n_out = sum(1 for v in _all_lab if abs(v) > 0.5)
+    _out_ratio = (_n_out / len(_all_lab)) if _all_lab else 1.0
+    _quality = {"n_samples": len(samples), "n_distinct_days": _n_distinct, "span_days": _span,
+                "outlier_ratio": round(_out_ratio, 4), "stat_min_samples": _stat_min,
+                "min_span_days": _min_span, "min_distinct_days": _min_days, "max_outlier_ratio": _max_out}
+    if len(samples) < _stat_min:
+        return {"trainable": False, "status": "blocked", "reason": "insufficient_stat_samples(%d<%d)" % (len(samples), _stat_min), "quality": _quality, "sample_failures": []}
+    if _n_distinct < _min_days:
+        return {"trainable": False, "status": "blocked", "reason": "insufficient_distinct_trading_days(%d<%d)" % (_n_distinct, _min_days), "quality": _quality, "sample_failures": []}
+    if _span < _min_span:
+        return {"trainable": False, "status": "blocked", "reason": "insufficient_train_time_span(%d<%ddays)" % (_span, _min_span), "quality": _quality, "sample_failures": []}
+    if _out_ratio > _max_out:
+        return {"trainable": False, "status": "blocked", "reason": "outlier_ratio_too_high(%.3f>%.3f)" % (_out_ratio, _max_out), "quality": _quality, "sample_failures": []}
 
     X = [[smp["feature_values"][c] for c in cols] for smp in samples]
     y = {t: [smp["label_values"][t] for smp in samples] for t in TARGETS}

@@ -9,6 +9,7 @@ P2-03：受限线程池 + 有界任务队列(BoundedSemaphore) + 同参任务去
 """
 import hashlib
 import json
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -255,19 +256,47 @@ def train_models(codes, training_cutoff=None, horizon_id="T+1"):
                 reload_ok = reloaded is not None
             except Exception:
                 reload_ok = False
-            # Predict 校验（结构完整性）
+            # Predict 校验（P1-05：真实最新特征行 + 结构/质量分开校验）
             predict_ok = False
             predict_error = None
+            predict_structure_ok = False
+            predict_quality_ok = False
+            predict_fsid = None
+            predict_cur = None
             try:
                 samples = dataset.get("samples") or []
                 if reloaded is not None and samples:
                     _m2, _man2 = reloaded
                     _cols = dataset.get("columns") or []
-                    _row = [float(samples[0]["feature_values"][c]) for c in _cols]
-                    _pres = _mt.predict(_m2, _row, 100.0)
+                    _smp = samples[-1]                       # 真实最新 anchor 的特征行（非首条）
+                    predict_fsid = _smp.get("feature_snapshot_id")
+                    _row = [float(_smp["feature_values"][c]) for c in _cols]
+                    predict_cur = float(_smp.get("anchor_price") or 100.0)
+                    _pres = _mt.predict(_m2, _row, predict_cur)
                     _tgt = _pres[0] if isinstance(_pres, tuple) else _pres
-                    predict_ok = all((t in _tgt) for t in ("high", "low", "close"))
-                    if not predict_ok:
+                    _qk = ("p10", "p25", "p50", "p75", "p90")
+                    _struct = all(t in _tgt for t in ("high", "low", "close"))
+                    if _struct:
+                        for t in ("high", "low", "close"):
+                            for q in _qk:
+                                v = _tgt[t].get(q)
+                                if v is None or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) <= 0:
+                                    _struct = False; break
+                            if not _struct:
+                                break
+                    if _struct:
+                        for q in _qk:
+                            if float(_tgt["high"][q]) < float(_tgt["low"][q]) - 1e-9:
+                                _struct = False; break
+                    predict_structure_ok = bool(_struct)
+                    _qual = True
+                    if predict_structure_ok:
+                        for t in ("high", "low", "close"):
+                            if not all(float(_tgt[t][_qk[i]]) <= float(_tgt[t][_qk[i + 1]]) + 1e-9 for i in range(4)):
+                                _qual = False; break
+                    predict_quality_ok = bool(_qual)
+                    predict_ok = predict_structure_ok
+                    if not predict_structure_ok:
                         predict_error = "predict_structure_invalid"
                 else:
                     predict_error = "no_reloaded_models_or_samples"
@@ -281,6 +310,10 @@ def train_models(codes, training_cutoff=None, horizon_id="T+1"):
                 "n_models": n_models,
                 "reload_ok": reload_ok,
                 "predict_ok": predict_ok,
+                "predict_structure_ok": predict_structure_ok,
+                "predict_quality_ok": predict_quality_ok,
+                "predict_feature_snapshot_id": predict_fsid,
+                "predict_cur_price": predict_cur,
                 "predict_error": predict_error,
                 "horizon": horizon_id,
                 "dataset_fingerprint": dataset.get("matrix_fingerprint"),

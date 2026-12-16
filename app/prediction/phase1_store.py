@@ -65,8 +65,11 @@ def init_phase1_tables() -> None:
             snapshot_id TEXT PRIMARY KEY, symbol TEXT, anchor_date TEXT,
             feature_version TEXT, feature_schema_version TEXT, source_data_version TEXT,
             source_timestamp TEXT, available_at TEXT, feature_values TEXT, feature_quality TEXT,
+            source_data_snapshot_id TEXT,
             missing_feature_count INTEGER, computed_at REAL, created REAL,
             UNIQUE(symbol, anchor_date, feature_version, source_data_version))""")
+        # 增量11 P0-01：Feature Snapshot 精确绑定来源 Data Snapshot
+        _ensure_columns(c, "feature_snapshots", [("source_data_snapshot_id", "TEXT")])
         c.execute("""CREATE TABLE IF NOT EXISTS multi_horizon_labels(
             label_id TEXT PRIMARY KEY, symbol TEXT, anchor_date TEXT, horizon TEXT,
             target_date TEXT, anchor_price REAL, target_price REAL,
@@ -86,12 +89,19 @@ def init_phase1_tables() -> None:
             price_data_version TEXT, snapshot_id TEXT, adjustment_version TEXT,
             calendar_version_id TEXT, calculation_version TEXT, label_schema_version TEXT,
             provider TEXT, dataset TEXT, data_vintage_id TEXT, vendor_evidence_id TEXT,
+            reference_return_from_anchor_close REAL, executable_return_from_next_open REAL,
+            entry_price REAL, exit_price REAL, holding_days INTEGER, transaction_cost REAL,
+            executable_return REAL, stop_loss_triggered INTEGER, take_profit_triggered INTEGER,
             created_at REAL,
             UNIQUE(symbol, anchor_date, horizon, price_data_version, calculation_version))""")
         # P0-04（增量10）：Vendor Vintage 证据关联列（provider/dataset/data_vintage_id/vendor_evidence_id）
         _ensure_columns(c, "multitarget_labels", [
             ("provider", "TEXT"), ("dataset", "TEXT"),
             ("data_vintage_id", "TEXT"), ("vendor_evidence_id", "TEXT"),
+            ("reference_return_from_anchor_close", "REAL"), ("executable_return_from_next_open", "REAL"),
+            ("entry_price", "REAL"), ("exit_price", "REAL"), ("holding_days", "INTEGER"),
+            ("transaction_cost", "REAL"), ("executable_return", "REAL"),
+            ("stop_loss_triggered", "INTEGER"), ("take_profit_triggered", "INTEGER"),
         ])
         c.execute("CREATE INDEX IF NOT EXISTS idx_mtl_sym ON multitarget_labels(symbol, horizon, anchor_date)")
         c.execute("""CREATE TABLE IF NOT EXISTS calendar_versions(
@@ -170,10 +180,11 @@ def save_feature_snapshot(s: dict) -> str:
     with _lock, _conn() as c:
         c.execute(
             "INSERT OR IGNORE INTO feature_snapshots(snapshot_id,symbol,anchor_date,feature_version,"
-            "feature_schema_version,source_data_version,source_timestamp,available_at,feature_values,"
-            "feature_quality,missing_feature_count,computed_at,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "feature_schema_version,source_data_version,source_data_snapshot_id,source_timestamp,available_at,feature_values,"
+            "feature_quality,missing_feature_count,computed_at,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (sid, s["symbol"], s["anchor_date"], s["feature_version"],
-             s.get("feature_schema_version"), s.get("source_data_version"), s.get("source_timestamp"),
+             s.get("feature_schema_version"), s.get("source_data_version"), s.get("source_data_snapshot_id"),
+             s.get("source_timestamp"),
              s.get("available_at"), json.dumps(s.get("feature_values"), ensure_ascii=False),
              json.dumps(s.get("feature_quality"), ensure_ascii=False),
              int(s.get("missing_feature_count", 0)), s.get("computed_at") or time.time(),
@@ -186,7 +197,7 @@ def save_feature_snapshot(s: dict) -> str:
 
 def _row_to_snapshot(r):
     cols = ["snapshot_id", "symbol", "anchor_date", "feature_version", "feature_schema_version",
-            "source_data_version", "source_timestamp", "available_at", "feature_values",
+            "source_data_version", "source_data_snapshot_id", "source_timestamp", "available_at", "feature_values",
             "feature_quality", "missing_feature_count", "computed_at", "created"]
     d = dict(zip(cols, r))
     try:
@@ -204,7 +215,7 @@ def get_feature_snapshot(snapshot_id: str):
     _ensure()
     with _lock, _conn() as c:
         r = c.execute("SELECT snapshot_id,symbol,anchor_date,feature_version,feature_schema_version,"
-                      "source_data_version,source_timestamp,available_at,feature_values,feature_quality,"
+                      "source_data_version,source_data_snapshot_id,source_timestamp,available_at,feature_values,feature_quality,"
                       "missing_feature_count,computed_at,created FROM feature_snapshots WHERE snapshot_id=?",
                       (snapshot_id,)).fetchone()
     return _row_to_snapshot(r) if r else None
@@ -221,7 +232,7 @@ def list_feature_snapshots(symbol=None, page=1, page_size=50) -> dict:
     with _lock, _conn() as c:
         total = c.execute("SELECT COUNT(*) FROM feature_snapshots" + wsql, args).fetchone()[0]
         rows = c.execute("SELECT snapshot_id,symbol,anchor_date,feature_version,feature_schema_version,"
-                         "source_data_version,source_timestamp,available_at,feature_values,feature_quality,"
+                         "source_data_version,source_data_snapshot_id,source_timestamp,available_at,feature_values,feature_quality,"
                          "missing_feature_count,computed_at,created FROM feature_snapshots" + wsql +
                          " ORDER BY created DESC, symbol LIMIT ? OFFSET ?",
                          args + [page_size, (page - 1) * page_size]).fetchall()
@@ -429,7 +440,7 @@ def list_data_snapshots(symbol=None, limit=200) -> list:
 # 禁止用一条最新快照复用于多个历史 anchor。以下查询不做分页限制，避免 >200 条时遗漏历史记录。
 
 _FS_COLS = ["snapshot_id", "symbol", "anchor_date", "feature_version", "feature_schema_version",
-            "source_data_version", "source_timestamp", "available_at", "feature_values",
+            "source_data_version", "source_data_snapshot_id", "source_timestamp", "available_at", "feature_values",
             "feature_quality", "missing_feature_count", "computed_at", "created"]
 
 
@@ -816,7 +827,10 @@ MTL_COLS = ["label_id", "symbol", "anchor_date", "horizon", "target_date", "anch
             "path_max_high", "path_min_low", "path_max_date", "path_min_date", "path_max_return", "path_min_return",
             "label_status", "label_reason", "label_available_at", "price_data_version", "snapshot_id",
             "adjustment_version", "calendar_version_id", "calculation_version", "label_schema_version", "created_at",
-            "provider", "dataset", "data_vintage_id", "vendor_evidence_id"]
+            "provider", "dataset", "data_vintage_id", "vendor_evidence_id",
+            "reference_return_from_anchor_close", "executable_return_from_next_open",
+            "entry_price", "exit_price", "holding_days", "transaction_cost",
+            "executable_return", "stop_loss_triggered", "take_profit_triggered"]
 
 
 def save_multitarget_labels(labels) -> dict:
@@ -842,7 +856,12 @@ def save_multitarget_labels(labels) -> dict:
                      l.get("price_data_version"), l.get("snapshot_id"), l.get("adjustment_version"),
                      l.get("calendar_version_id"), l.get("calculation_version"), l.get("label_schema_version"),
                      l.get("created_at") or time.time(),
-                     l.get("provider"), l.get("dataset"), l.get("data_vintage_id"), l.get("vendor_evidence_id")))
+                     l.get("provider"), l.get("dataset"), l.get("data_vintage_id"), l.get("vendor_evidence_id"),
+                     l.get("reference_return_from_anchor_close"), l.get("executable_return_from_next_open"),
+                     l.get("entry_price"), l.get("exit_price"), l.get("holding_days"), l.get("transaction_cost"),
+                     l.get("executable_return"),
+                     (None if l.get("stop_loss_triggered") is None else int(bool(l.get("stop_loss_triggered")))),
+                     (None if l.get("take_profit_triggered") is None else int(bool(l.get("take_profit_triggered"))))))
                 if cur.rowcount == 1:
                     counts["inserted_count"] += 1
                 else:
@@ -874,3 +893,29 @@ def get_multitarget_label(label_id):
         r = c.execute("SELECT %s FROM multitarget_labels WHERE label_id=?" % ",".join(MTL_COLS),
                       (label_id,)).fetchone()
     return dict(zip(MTL_COLS, r)) if r else None
+
+
+# ================= 增量11 P0-01：Feature Snapshot 严格关联查询（禁宽泛回退/首条猜测） =================
+def find_feature_snapshot_strict(symbol, anchor_date, source_data_snapshot_id,
+                                 source_data_version, feature_schema_version) -> dict:
+    """严格按 (symbol, anchor_date, source_data_snapshot_id, source_data_version, feature_schema_version)
+    唯一匹配特征快照。返回 {"ok","snapshot","reason","match_count"}。绝不回退、绝不取首条猜测。
+    """
+    _ensure()
+    if not source_data_snapshot_id:
+        return {"ok": False, "snapshot": None, "reason": "missing_source_data_snapshot_id", "match_count": 0}
+    if not source_data_version:
+        return {"ok": False, "snapshot": None, "reason": "missing_source_data_version", "match_count": 0}
+    if not feature_schema_version:
+        return {"ok": False, "snapshot": None, "reason": "missing_feature_schema_version", "match_count": 0}
+    where = ["symbol=?", "anchor_date=?", "source_data_snapshot_id=?", "source_data_version=?", "feature_schema_version=?"]
+    args = [str(symbol), str(anchor_date), str(source_data_snapshot_id), str(source_data_version), str(feature_schema_version)]
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT %s FROM feature_snapshots WHERE %s ORDER BY snapshot_id"
+                         % (",".join(_FS_COLS), " AND ".join(where)), args).fetchall()
+    snaps = [_row_to_snapshot(r) for r in rows]
+    if len(snaps) == 0:
+        return {"ok": False, "snapshot": None, "reason": "feature_snapshot_missing", "match_count": 0}
+    if len(snaps) > 1:
+        return {"ok": False, "snapshot": None, "reason": "feature_snapshot_ambiguous", "match_count": len(snaps)}
+    return {"ok": True, "snapshot": snaps[0], "reason": None, "match_count": 1}
