@@ -2,7 +2,7 @@
 # 单独安装，不并入主 requirements.txt；靠 AGENT_ENABLED 开关启用。
 # 通用 LLM：统一走 OpenAI 兼容协议，换模型/换厂商只改 .env 的 base_url + model，
 #           无需改动代码（DeepSeek / Qwen / OpenAI / vLLM / LiteLLM 均适用）。
-# 已验证于 Python 3.11（arm64），安装日期 2026-12-12。
+# 已验证于 Python 3.11（arm64），锁定/复核日期 2026-12-16。
 langchain==1.6.0
 langchain-core==1.9.4
 langchain-openai==1.8.9          # ChatOpenAI(base_url=...) —— 通用 OpenAI 兼容接入

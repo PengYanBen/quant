@@ -1,10 +1,11 @@
-# Stage2 · T+1 次日价格预测 —— 可选依赖（不并入主 requirements.txt）
+# Stage2 · T+1 次日价格预测 —— 可选依赖（锁定到已验证版本）
 # 第一版统计基准（Monte Carlo / ATR / naive）只依赖主依赖里的 numpy/pandas，无需本文件即可运行。
 # 下列为后续阶段（ARIMA/GARCH/EGARCH/HMM/LightGBM/XGBoost）所需，按需安装：
 #   .venv/bin/pip install -r requirements-prediction.txt
-statsmodels>=0.14        # ARIMA
-arch>=6.0                # GARCH / EGARCH
-hmmlearn>=0.3            # HMM 市场状态
-lightgbm>=4.0            # LightGBM 分位回归
-xgboost>=2.0             # XGBoost 分位回归
-scikit-learn>=1.3        # 预处理/评估工具
+# 已验证于 Python 3.11（arm64），2026-12-16
+statsmodels==0.15.0      # ARIMA
+arch==9.0.0              # GARCH / EGARCH
+hmmlearn==0.3.3          # HMM 市场状态
+lightgbm==4.7.0          # LightGBM 分位回归
+xgboost==3.2.0           # XGBoost 分位回归
+scikit-learn==1.9.1      # 预处理/评估工具
