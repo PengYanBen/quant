@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 
+import numpy as np
 import pandas as pd
 
 from . import horizons as horizons_mod
@@ -152,7 +153,8 @@ MT_CALC_VERSION = "multitarget_label_v1"
 
 
 def _mt_mk(symbol, anchor, hcfg, target, anchor_price, status, reason,
-           cal_id, pdv, adj_ver, snapshot_id, calc_version):
+           cal_id, pdv, adj_ver, snapshot_id, calc_version,
+           provider=None, dataset=None, data_vintage_id=None, vendor_evidence_id=None):
     hid = hcfg["horizon_id"]
     return {
         "label_id": _det(["mtl", symbol, anchor, hid, pdv or "", calc_version]),
@@ -162,19 +164,67 @@ def _mt_mk(symbol, anchor, hcfg, target, anchor_price, status, reason,
         "target_return": None,
         "path_max_high": None, "path_min_low": None, "path_max_date": None, "path_min_date": None,
         "path_max_return": None, "path_min_return": None,
+        "reference_return_from_anchor_close": None, "executable_return_from_next_open": None,
         "label_status": status, "label_reason": reason, "label_available_at": None,
         "price_data_version": pdv, "snapshot_id": snapshot_id, "adjustment_version": adj_ver,
         "calendar_version_id": cal_id, "calculation_version": calc_version,
         "label_schema_version": MT_LABEL_SCHEMA_VERSION,
+        # P0-04（增量10）：Vendor Vintage 证据关联字段（真实关联由调用方传入，缺失即 None，绝不猜测）
+        "provider": provider, "dataset": dataset,
+        "data_vintage_id": data_vintage_id, "vendor_evidence_id": vendor_evidence_id,
     }
 
 
+def _normalize_ohlcv(symbol, df):
+    """Task F1（增量10）：标签计算前的行情标准化（不依赖输入 DataFrame 原始行顺序）。
+
+    - 必需列检查（date/open/high/low/close）；
+    - 按日期升序排序并重置索引（路径按日期位置计算，必须先排序）；
+    - 重复日期拒绝（避免路径被重复行污染）；
+    - OHLC 必须为有限数值、正数，且满足 high>=max(open,close)、low<=min(open,close)。
+    任一项不满足 → 抛 ValueError（fail-closed，不用坏数据算标签）。
+    返回标准化后的 DataFrame（date 为 YYYY-MM-DD 字符串）。
+    """
+    need = ["date", "open", "high", "low", "close"]
+    miss = [c for c in need if c not in df.columns]
+    if miss:
+        raise ValueError("ohlcv_required_columns_missing:%s" % ",".join(miss))
+    d = df.copy()
+    d["date"] = pd.to_datetime(d["date"], errors="coerce")
+    if d["date"].isna().any():
+        raise ValueError("ohlcv_invalid_date_rows=%d" % int(d["date"].isna().sum()))
+    d = d.sort_values("date").reset_index(drop=True)
+    if d["date"].duplicated().any():
+        dups = d["date"][d["date"].duplicated()].dt.strftime("%Y-%m-%d").unique().tolist()
+        raise ValueError("ohlcv_duplicate_dates:%s" % ",".join(dups[:5]))
+    for c in ("open", "high", "low", "close"):
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    finite = (np.isfinite(d["open"]) & np.isfinite(d["high"]) &
+              np.isfinite(d["low"]) & np.isfinite(d["close"]))
+    if (~finite).any():
+        raise ValueError("ohlcv_nonfinite_rows=%d" % int((~finite).sum()))
+    nonpos = (d[["open", "high", "low", "close"]] <= 0).any(axis=1)
+    if nonpos.any():
+        raise ValueError("ohlcv_nonpositive_price_rows=%d" % int(nonpos.sum()))
+    hi_bad = d["high"] + 1e-9 < d[["open", "close"]].max(axis=1)
+    lo_bad = d["low"] - 1e-9 > d[["open", "close"]].min(axis=1)
+    if (hi_bad | lo_bad).any():
+        raise ValueError("ohlcv_relation_violation_rows=%d" % int((hi_bad | lo_bad).sum()))
+    d["date"] = d["date"].dt.strftime("%Y-%m-%d")
+    return d
+
+
 def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
-                               snapshot_id=None, calc_version=MT_CALC_VERSION, calendar_version=None):
+                               snapshot_id=None, calc_version=MT_CALC_VERSION, calendar_version=None,
+                               provider=None, dataset=None, data_vintage_id=None, vendor_evidence_id=None):
     """生成多目标标签：目标日 OHLC（T+N，交易日历）+ 持有期路径 max/min。
 
-    持有期路径区间 = (anchor_date, target_date]（买入于 anchor 收盘后，不把买入日之前数据算入）。
-    目标日由交易日历 next_trading_day(anchor, N) 精确定位，停牌/缺目标日行情 → UNAVAILABLE 并剔除。
+    Task F（增量10）：
+    - F1：先做行情标准化（排序/重复/必需列/有限正数/关系校验），不依赖输入行顺序；
+    - F3：目标日缺 K 线不臆断停牌，标记 missing_bar_unverified / provider_data_gap_or_delisted；
+    - F4：同时给出参考收益(reference_return_from_anchor_close)与可执行收益(executable_return_from_next_open)；
+    - P0-04：携带 provider/dataset/data_vintage_id/vendor_evidence_id 证据关联字段。
+    持有期路径区间 = (anchor_date, target_date]。
     """
     symbol = str(symbol).strip()
     hcfgs = (horizons_mod.resolve_horizons(horizon_ids) if horizon_ids
@@ -186,8 +236,7 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
         cal_id = str(calendar_version)
     pdv = price_data_version(df)
     adj_ver = (dict(getattr(df, "attrs", {}) or {})).get("adjust_factor_version")
-    d = df.copy().reset_index(drop=True)
-    d["date"] = pd.to_datetime(d["date"]).dt.strftime("%Y-%m-%d")
+    d = _normalize_ohlcv(symbol, df)
     rows = {r["date"]: i for i, r in d.iterrows()}
     o = pd.to_numeric(d["open"], errors="coerce").tolist()
     hi = pd.to_numeric(d["high"], errors="coerce").tolist()
@@ -196,34 +245,43 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
     date_max = d["date"].max() if len(d) else None
     if not isinstance(anchor_dates, (list, tuple)):
         anchor_dates = [anchor_dates]
+    ev = dict(provider=provider, dataset=dataset, data_vintage_id=data_vintage_id,
+              vendor_evidence_id=vendor_evidence_id)
+
+    def _mk(*a, **k):
+        r = _mt_mk(*a, **k)
+        r.update(ev)
+        return r
+
     out = []
     for anchor_raw in anchor_dates:
         anchor = _norm_date(anchor_raw)
         if not tcal.is_trading_day(anchor):
             for h in hcfgs:
-                out.append(_mt_mk(symbol, anchor, h, None, None, INVALID, "anchor_not_trading_day", cal_id, pdv, adj_ver, snapshot_id, calc_version))
+                out.append(_mk(symbol, anchor, h, None, None, INVALID, "anchor_not_trading_day", cal_id, pdv, adj_ver, snapshot_id, calc_version))
             continue
         ai = rows.get(anchor)
         if ai is None or cl[ai] is None or pd.isna(cl[ai]) or cl[ai] <= 0:
             for h in hcfgs:
-                out.append(_mt_mk(symbol, anchor, h, None, None, INVALID, "anchor_bar_missing", cal_id, pdv, adj_ver, snapshot_id, calc_version))
+                out.append(_mk(symbol, anchor, h, None, None, INVALID, "anchor_bar_missing", cal_id, pdv, adj_ver, snapshot_id, calc_version))
             continue
         ap = float(cl[ai])
         for hcfg in hcfgs:
             N = int(hcfg["trading_days"])
             target = tcal.next_trading_day(anchor, N)
             if target is None:
-                out.append(_mt_mk(symbol, anchor, hcfg, None, ap, INVALID, "calendar_coverage_insufficient", cal_id, pdv, adj_ver, snapshot_id, calc_version))
+                out.append(_mk(symbol, anchor, hcfg, None, ap, INVALID, "calendar_coverage_insufficient", cal_id, pdv, adj_ver, snapshot_id, calc_version))
                 continue
             target = str(target)
-            rec = _mt_mk(symbol, anchor, hcfg, target, ap, None, None, cal_id, pdv, adj_ver, snapshot_id, calc_version)
+            rec = _mk(symbol, anchor, hcfg, target, ap, None, None, cal_id, pdv, adj_ver, snapshot_id, calc_version)
             if pd.Timestamp(target) > today:
                 rec.update(label_status=PENDING, label_reason="target_not_reached", label_available_at=_close_ts(target))
                 out.append(rec); continue
             ti = rows.get(target)
             if ti is None:
-                reason = ("target_bar_missing_suspension" if (date_max is not None and target <= date_max)
-                          else "target_bar_missing_not_updated_or_delisted")
+                # F3：不臆断停牌；缺目标日 K 线即「未证实缺失」，区分区间内缺口与未更新/退市
+                reason = ("missing_bar_unverified" if (date_max is not None and target <= date_max)
+                          else "provider_data_gap_or_delisted")
                 rec.update(label_status=UNAVAILABLE, label_reason=reason, label_available_at=None)
                 out.append(rec); continue
             if ti <= ai:
@@ -241,11 +299,19 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
                 out.append(rec); continue
             maxh = max(highs); minl = min(lows)
             maxk = seg[highs.index(maxh)]; mink = seg[lows.index(minl)]
+            # F4：参考收益(anchor 收盘买入) vs 可执行收益(anchor 后首个交易日开盘买入)
+            ref_ret = round(float(tc) / ap - 1.0, 6)
+            exec_ret = None
+            nxt = ai + 1
+            if nxt < len(d) and o[nxt] is not None and not pd.isna(o[nxt]) and o[nxt] > 0:
+                exec_ret = round(float(tc) / float(o[nxt]) - 1.0, 6)
             rec.update(
                 label_status=MATURE, label_reason="ok",
                 target_open=round(float(o[ti]), 4), target_high=round(float(hi[ti]), 4),
                 target_low=round(float(lo[ti]), 4), target_close=round(float(tc), 4),
-                target_return=round(float(tc) / ap - 1.0, 6),
+                target_return=ref_ret,
+                reference_return_from_anchor_close=ref_ret,
+                executable_return_from_next_open=exec_ret,
                 path_max_high=round(float(maxh), 4), path_min_low=round(float(minl), 4),
                 path_max_date=d["date"].iloc[maxk], path_min_date=d["date"].iloc[mink],
                 path_max_return=round(float(maxh) / ap - 1.0, 6),

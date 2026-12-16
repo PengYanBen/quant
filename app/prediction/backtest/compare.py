@@ -7,6 +7,11 @@ from ..models import runner
 _MODELS = ("statistical_mc", "atr_baseline", "naive", "lightgbm", "xgboost", "ensemble")
 _TARGETS = ("high", "low", "close")
 
+# 增量10 Task I：区分回测证据级别。本 compare 引擎基于 build_dataset_from_frame（fixture 数据、purpose=backtest），
+# 属于「fixture_backtest」，只能验证工程流程；真正的「strict_pit_backtest」须使用 strict store 的真实快照+Vendor Vintage，
+# 二者不得混淆，fixture 回测通过≠真实历史回测通过。
+BACKTEST_MODE = "fixture_backtest"
+
 def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
     """多模型样本外对比。
 
@@ -26,7 +31,7 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
     if not q.ok:
         metrics = {"error": q.reason or "No data", "data_quality": q.to_dict()}
         repository.save_backtest(bid, code, "error", {"days": days, "mode": "compare"}, metrics, q.reason)
-        return {"id": bid, "code": code, "status": "error", "metrics": metrics}
+        return {"id": bid, "code": code, "status": "error", "backtest_mode": BACKTEST_MODE, "metrics": metrics}
 
     d = df.reset_index(drop=True)
     n = len(d)
@@ -34,7 +39,7 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
     if start >= n - 1:
         metrics = {"error": "Insufficient samples"}
         repository.save_backtest(bid, code, "error", {"days": days, "mode": "compare"}, metrics, "Insufficient samples")
-        return {"id": bid, "code": code, "status": "error", "metrics": metrics}
+        return {"id": bid, "code": code, "status": "error", "backtest_mode": BACKTEST_MODE, "metrics": metrics}
 
     planned = n - 1 - start
     status_uncertain_days = 0
@@ -279,5 +284,5 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
     metrics["_verdict"] = verdict
     metrics["_window"]["execution_status"] = overall
     repository.save_backtest(bid, code, overall, {"days": days, "mc_sims": mc_sims, "mode": "compare"}, metrics)
-    return {"id": bid, "code": code, "status": overall,
+    return {"id": bid, "code": code, "status": overall, "backtest_mode": BACKTEST_MODE,
             "execution_status": overall, "result_quality": result_quality, "metrics": metrics}

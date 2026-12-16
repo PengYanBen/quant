@@ -85,8 +85,14 @@ def init_phase1_tables() -> None:
             label_status TEXT, label_reason TEXT, label_available_at TEXT,
             price_data_version TEXT, snapshot_id TEXT, adjustment_version TEXT,
             calendar_version_id TEXT, calculation_version TEXT, label_schema_version TEXT,
+            provider TEXT, dataset TEXT, data_vintage_id TEXT, vendor_evidence_id TEXT,
             created_at REAL,
             UNIQUE(symbol, anchor_date, horizon, price_data_version, calculation_version))""")
+        # P0-04（增量10）：Vendor Vintage 证据关联列（provider/dataset/data_vintage_id/vendor_evidence_id）
+        _ensure_columns(c, "multitarget_labels", [
+            ("provider", "TEXT"), ("dataset", "TEXT"),
+            ("data_vintage_id", "TEXT"), ("vendor_evidence_id", "TEXT"),
+        ])
         c.execute("CREATE INDEX IF NOT EXISTS idx_mtl_sym ON multitarget_labels(symbol, horizon, anchor_date)")
         c.execute("""CREATE TABLE IF NOT EXISTS calendar_versions(
             version TEXT PRIMARY KEY, source TEXT, coverage_start TEXT, coverage_end TEXT,
@@ -809,7 +815,8 @@ MTL_COLS = ["label_id", "symbol", "anchor_date", "horizon", "target_date", "anch
             "target_open", "target_high", "target_low", "target_close", "target_return",
             "path_max_high", "path_min_low", "path_max_date", "path_min_date", "path_max_return", "path_min_return",
             "label_status", "label_reason", "label_available_at", "price_data_version", "snapshot_id",
-            "adjustment_version", "calendar_version_id", "calculation_version", "label_schema_version", "created_at"]
+            "adjustment_version", "calendar_version_id", "calculation_version", "label_schema_version", "created_at",
+            "provider", "dataset", "data_vintage_id", "vendor_evidence_id"]
 
 
 def save_multitarget_labels(labels) -> dict:
@@ -834,7 +841,8 @@ def save_multitarget_labels(labels) -> dict:
                      l.get("label_status"), l.get("label_reason"), l.get("label_available_at"),
                      l.get("price_data_version"), l.get("snapshot_id"), l.get("adjustment_version"),
                      l.get("calendar_version_id"), l.get("calculation_version"), l.get("label_schema_version"),
-                     l.get("created_at") or time.time()))
+                     l.get("created_at") or time.time(),
+                     l.get("provider"), l.get("dataset"), l.get("data_vintage_id"), l.get("vendor_evidence_id")))
                 if cur.rowcount == 1:
                     counts["inserted_count"] += 1
                 else:

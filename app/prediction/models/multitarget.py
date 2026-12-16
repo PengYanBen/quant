@@ -266,17 +266,33 @@ def build_dataset_from_frame(df, *, symbol, training_cutoff, prediction_cutoff=N
 # ---------------------------------------------------------------
 # Task C：生产严格多目标数据集（从 phase1 Store，带 PIT 证据）
 # ---------------------------------------------------------------
-def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
-                                         prediction_cutoff=None, expected_feature_version=None) -> dict:
-    """从 Phase1 Store 读取多目标快照标签 + 特征/行情快照 + vendor vintage + 日历/复权，逐样本 PIT 校验。
 
-    真实环境当前无三目标快照标签 / vendor vintage → 返回 BLOCKED 且给出**样本级失败原因**，
-    绝不补造、绝不用 fixture 冒充生产。全部证据齐备且过 Strict PIT Gate 才返回 ValidatedMultiTargetDataset。
+def _sha256_feature_values(fv: dict) -> str:
+    """特征值内容指纹（全精度），用于 gate 的 feature_snapshot_content_hash 证据。"""
+    payload = json.dumps({str(k): (None if _bad(v) else repr(float(v))) for k, v in (fv or {}).items()},
+                         sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
+                                         prediction_cutoff=None, expected_feature_version=None,
+                                         min_train_samples=None, signal_time_rule="close") -> dict:
+    """从 Phase1 Store 逐样本构建多目标 Strict PIT 训练数据集（P0-02 / Task C+E · 增量10）。
+
+    逐样本从真实 DB 记录获取：多目标标签、其绑定的行情快照、特征快照、vendor vintage 证据、
+    交易日历版本、复权版本；再用 pit_validation / phase1_training 的**真实验证逻辑**推导
+    pit_validation_status / source_data_pit_status（**绝不硬编码 passed**，绝不补造证据）。
+    任一证据缺失 / 时间越界 / 版本不符 → 该样本 BLOCKED 并给出具体原因；全部通过 + 过 Strict PIT
+    Gate + 满足最低样本量 → 返回 ValidatedMultiTargetDataset。真实环境无 vendor vintage → BLOCKED（如实）。
     """
+    from .. import phase1_store as _ps
+    from .. import phase1_training as _pt
+    from .. import pit_validation as _pv
+    from .. import strict_pit_gate as _g
+
     if training_cutoff is None or str(training_cutoff).strip() == "":
         raise ValueError("training_cutoff 不能为空：正式训练必须提供 training_cutoff")
     N = _parse_horizon_days(horizon_id)
-    from .. import phase1_store as _ps
     try:
         labels = _ps.list_multitarget_labels(symbol=str(symbol), horizon=str(horizon_id))
     except Exception as e:  # noqa
@@ -284,17 +300,29 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
                 "sample_failures": []}
     if not labels:
         return {"trainable": False, "status": "blocked",
-                "reason": "no_multitarget_labels_in_store(symbol=%s,horizon=%s): phase1 尚未持久化 "
-                          "high/low/close 三目标快照标签（label_engine 目前仅 close 单目标）" % (symbol, horizon_id),
+                "reason": "no_multitarget_labels_in_store(symbol=%s,horizon=%s)" % (symbol, horizon_id),
                 "sample_failures": []}
+
     cols = _feature_columns()
+    try:
+        cal_info = _pt._current_calendar_info()
+    except Exception:
+        cal_info = None
+    try:
+        cal_by_id = _ps.calendar_versions_by_id()
+    except Exception:
+        cal_by_id = {}
+    try:
+        cal_versions = _ps.calendar_versions_map()
+    except Exception:
+        cal_versions = {}
+
     samples, failures = [], []
     for l in labels:
-        sid = l.get("symbol"); anc = l.get("anchor_date"); td = l.get("target_date")
+        lid = l.get("label_id"); anc = l.get("anchor_date"); td = l.get("target_date"); sid = l.get("symbol")
 
         def fail(reason):
-            failures.append({"label_id": l.get("label_id"), "anchor_date": anc,
-                             "horizon": l.get("horizon"), "reason": reason})
+            failures.append({"label_id": lid, "anchor_date": anc, "horizon": l.get("horizon"), "reason": reason})
 
         if str(l.get("horizon", "")).upper() != str(horizon_id).upper():
             fail("horizon_mismatch"); continue
@@ -302,65 +330,159 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
             fail("label_not_mature:%s" % l.get("label_status")); continue
         if td is None or str(td) > str(training_cutoff):
             fail("target_after_training_cutoff"); continue
-        la = l.get("label_available_at")
-        if la is None or str(la) > str(training_cutoff):
-            fail("label_not_available_before_cutoff"); continue
-        fs = _ps.find_feature_snapshots(sid, anc)
-        if not fs:
+
+        # --- Feature snapshot：逐样本精确匹配 symbol+anchor(+source_data_version) ---
+        fs_list = _ps.find_feature_snapshots(sid, anc, source_data_version=l.get("price_data_version"))
+        if not fs_list:
+            fs_list = _ps.find_feature_snapshots(sid, anc)
+        if not fs_list:
             fail("feature_snapshot_missing"); continue
-        fs = fs[0]
-        if expected_feature_version and str(fs.get("feature_version")) != str(expected_feature_version):
-            fail("feature_version_mismatch"); continue
+        if expected_feature_version:
+            fs_list = [s0 for s0 in fs_list if str(s0.get("feature_version")) == str(expected_feature_version)]
+            if not fs_list:
+                fail("feature_version_mismatch"); continue
+        fs = fs_list[0]
+
         dsid = l.get("snapshot_id")
         ds = _ps.get_data_snapshot_content(dsid) if dsid else None
         if not ds:
             fail("data_snapshot_missing"); continue
-        vv = _ps.get_vendor_vintage_evidence(l.get("provider") or "unknown", l.get("dataset") or "ohlcv",
-                                             sid, l.get("data_vintage_id"))
-        if not vv:
-            fail("vendor_vintage_evidence_missing"); continue
-        if vv.get("verification_status") != "verified":
-            fail("vendor_vintage_not_verified"); continue
-        vp = vv.get("vendor_published_at")
-        sp_at = "%sT15:00:00+08:00" % anc
-        try:
-            if pd.Timestamp(vp) > pd.Timestamp(sp_at):
-                fail("vendor_published_after_prediction_at"); continue
-        except Exception:
-            fail("vendor_published_at_invalid"); continue
-        if not l.get("adjustment_version"):
-            fail("adjustment_version_missing"); continue
-        if not l.get("calendar_version_id"):
-            fail("calendar_version_id_missing"); continue
-        fv = fs.get("feature_values") or {}
-        if any(c not in fv or _bad(fv.get(c)) for c in cols):
-            fail("feature_values_invalid"); continue
+
         gh = l.get("target_high"); gl = l.get("target_low"); gc = l.get("target_close"); ap = l.get("anchor_price")
         if any(_bad(x) or float(x) <= 0 for x in (gh, gl, gc, ap)):
             fail("target_ohlc_invalid"); continue
+
+        fv = fs.get("feature_values") or {}
+        if any((c not in fv) or _bad(fv.get(c)) for c in cols):
+            fail("feature_values_invalid"); continue
+
+        cvid = l.get("calendar_version_id")
+        if not cvid:
+            fail("calendar_version_id_missing"); continue
+        cal_rec = cal_by_id.get(str(cvid)) if cal_by_id else None
+        if cal_by_id and cal_rec is None:
+            fail("calendar_version_not_found"); continue
+
+        if not l.get("adjustment_version"):
+            fail("adjustment_version_missing"); continue
+
+        sp_at = _pt._sample_prediction_at(anc, signal_time_rule)
+
+        # --- 原始行情 PIT（真实验证推导 status，不硬编码）---
+        parsed = _pt._parse_pdv(l.get("price_data_version"))
+        sd_pit = _pt._validate_source_data_pit(
+            ds, parsed, (prediction_cutoff or training_cutoff), verify_content=True, prediction_at=sp_at)
+
+        # --- Vendor vintage 证据（真实验证）---
+        vv = None
+        vv_reasons = []
+        provider = l.get("provider"); dataset = l.get("dataset"); vid = l.get("data_vintage_id")
+        if provider and vid:
+            vv = _ps.get_vendor_vintage_evidence(provider, dataset or "ohlcv", sid, vid)
+        if not vv:
+            vv_reasons.append("vendor_vintage_evidence_missing")
+        else:
+            if vv.get("verification_status") != "verified":
+                vv_reasons.append("vendor_vintage_not_verified")
+            try:
+                if _pv._to_ts(vv.get("vendor_published_at")) > _pv._to_ts(sp_at):
+                    vv_reasons.append("vendor_published_after_prediction_at")
+            except Exception:
+                vv_reasons.append("vendor_published_at_missing_or_invalid")
+
+        # --- 特征 / 标签 / 日历 PIT（真实验证）---
+        errors = []
+        r = _pv.validate_feature_snapshot_pit(fs, sp_at)
+        if not r["ok"]:
+            errors.extend(r["reasons"])
+        r = _pv.validate_label_availability([l], training_cutoff)
+        if not r["ok"]:
+            errors.extend(r["reasons"])
+        if cal_rec is not None:
+            r = _pv.validate_calendar_authority(
+                [l], calendar_versions=cal_versions, calendar_info=cal_info, prediction_cutoff=sp_at,
+                calendar_versions_by_id=cal_by_id, require_calendar_version_id=True,
+                require_full_content_identity=True)
+            if not r["ok"]:
+                errors.extend(r["reasons"])
+        else:
+            errors.append("calendar_evidence_missing")
+        r = _pv.validate_data_version_evidence(l.get("price_data_version"))
+        if not r["ok"]:
+            errors.append("data_version_evidence_insufficient")
+        for x in sd_pit.get("reasons", []):
+            if x not in errors:
+                errors.append(x)
+        for x in vv_reasons:
+            if x not in errors:
+                errors.append(x)
+
+        # --- 完整证据样本 ---
+        per_feat = ((fs.get("feature_quality") or {}).get("per_feature_available_at") or {})
         ac = float(ap)
-        samples.append({
-            "sample_id": l.get("label_id"), "symbol": sid, "anchor_date": anc, "horizon": l.get("horizon"),
+        sample = {
+            "sample_id": lid, "symbol": sid, "anchor_date": anc, "horizon": l.get("horizon"),
+            "sample_prediction_at": sp_at,
+            "training_cutoff": str(training_cutoff),
+            "prediction_cutoff": (None if prediction_cutoff is None else str(prediction_cutoff)),
             "feature_values": {c: float(fv[c]) for c in cols},
             "label_values": {"high": math.log(float(gh) / ac), "low": math.log(float(gl) / ac),
                              "close": math.log(float(gc) / ac)},
-            "target_date": td, "label_available_at": la, "calendar_version_id": l.get("calendar_version_id"),
-            "source_data_snapshot_id": dsid,
-        })
+            "target_date": td, "label_available_at": l.get("label_available_at"),
+            "calendar_version_id": cvid,
+            "feature_snapshot_id": fs.get("snapshot_id"), "source_data_snapshot_id": dsid, "label_id": lid,
+            "feature_snapshot_available_at": fs.get("available_at"),
+            "per_feature_available_at_evidence": per_feat,
+            "source_data_available_at": sd_pit.get("available_at"),
+            "source_data_fetched_at": ds.get("fetched_at"),
+            "calendar_fetched_at": (cal_rec or {}).get("fetched_at"),
+            "source_data_content_hash": ds.get("content_hash"),
+            "feature_snapshot_content_hash": _sha256_feature_values(fv),
+            "calendar_content_hash": (cal_rec or {}).get("content_hash"),
+            "vendor_vintage_evidence": vv or {},
+            "feature_schema_version": fs.get("feature_schema_version") or fs.get("feature_version"),
+            "label_calculation_version": l.get("calculation_version"),
+            "pit_validation_status": "passed" if not errors else "failed",
+            "source_data_pit_status": sd_pit.get("status", "unknown"),
+            "validation_errors": list(errors),
+        }
+        if errors:
+            fail("strict_pit_sample_failures:" + ";".join(str(e) for e in errors[:8]))
+            continue
+        samples.append(sample)
+
     if failures:
         return {"trainable": False, "status": "blocked", "reason": "strict_pit_sample_failures",
                 "failed_count": len(failures), "eligible_count": len(samples),
-                "sample_failures": failures[:20]}
+                "sample_failures": failures[:30]}
     if len(samples) < 1:
         return {"trainable": False, "status": "blocked", "reason": "no_eligible_samples", "sample_failures": []}
-    X = [[s["feature_values"][c] for c in cols] for s in samples]
-    y = {t: [s["label_values"][t] for s in samples] for t in TARGETS}
-    sample_ids = [s["anchor_date"] for s in samples]
-    provenance = {"symbol": str(symbol), "horizon": str(horizon_id), "horizon_days": N,
-                  "source": "strict_store", "feature_schema_version": _feature_schema_version(),
-                  "label_schema_version": LABEL_SCHEMA_VERSION,
-                  "prediction_cutoff": (None if prediction_cutoff is None else str(prediction_cutoff)),
-                  "label_ids": sorted(str(s["sample_id"]) for s in samples)}
+
+    min_required = int(min_train_samples if min_train_samples is not None
+                       else getattr(pconfig, "PREDICTION_MIN_TRAIN_SAMPLES", 40))
+    if len(samples) < min_required:
+        return {"trainable": False, "status": "blocked",
+                "reason": "insufficient_train_samples(%d<%d)" % (len(samples), min_required),
+                "eligible_count": len(samples), "min_train_samples": min_required, "sample_failures": []}
+
+    X = [[smp["feature_values"][c] for c in cols] for smp in samples]
+    y = {t: [smp["label_values"][t] for smp in samples] for t in TARGETS}
+    sample_ids = [smp["sample_id"] for smp in samples]
+    provenance = {
+        "symbol": str(symbol), "horizon": str(horizon_id), "horizon_days": N, "source": "strict_store",
+        "feature_schema_version": _feature_schema_version(), "label_schema_version": LABEL_SCHEMA_VERSION,
+        "calculation_version": LABEL_SCHEMA_VERSION,
+        "prediction_cutoff": (None if prediction_cutoff is None else str(prediction_cutoff)),
+        "feature_snapshot_ids": sorted(str(smp["feature_snapshot_id"]) for smp in samples),
+        "label_ids": sorted(str(smp["label_id"]) for smp in samples),
+        "data_snapshot_ids": sorted({str(smp["source_data_snapshot_id"]) for smp in samples}),
+        "vendor_evidence_ids": sorted({str((smp.get("vendor_vintage_evidence") or {}).get("evidence_id"))
+                                       for smp in samples
+                                       if (smp.get("vendor_vintage_evidence") or {}).get("evidence_id")}),
+        "calendar_version_ids": sorted({str(smp["calendar_version_id"]) for smp in samples}),
+        "adjustment_versions": sorted({str(l.get("adjustment_version")) for l in labels
+                                       if l.get("adjustment_version")}),
+    }
     fp = matrix_fingerprint(X, y, cols, sample_ids, str(training_cutoff), provenance)
     dataset = {
         "dataset_version": DATASET_VERSION, "symbol": str(symbol), "source": "strict_store",
@@ -370,8 +492,8 @@ def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
         "feature_schema_version": _feature_schema_version(), "label_schema_version": LABEL_SCHEMA_VERSION,
         "n_train": len(samples), "matrix_fingerprint": fp, "provenance": provenance,
         "samples": samples,
+        "pit_mode": "strict_point_in_time", "dataset_complete": True, "excluded_count": 0,
     }
-    from .. import strict_pit_gate as _g
     gate = _g.strict_gate(dataset, mode=_g.STRICT_PIT)
     if not gate.get("gate_passed"):
         return {"trainable": False, "status": "blocked", "reason": "strict_gate_failed",
@@ -432,6 +554,11 @@ class ModelArtifactRegistry:
         receipt = dataset.get("validation_receipt")
         if not dataset.get("_validated") or not isinstance(receipt, dict):
             raise ArtifactError("production_artifact_requires_validation_receipt")
+        # Task D（增量10）：保存时重新执行 assert_dataset（结构+指纹+provenance 校验）
+        try:
+            assert_dataset(dataset)
+        except DatasetError as _e:
+            raise ArtifactError("production_assert_dataset_failed:%s" % _e)
         from .. import strict_pit_gate as _g
         recomputed = _g.strict_gate(dataset, mode=_g.STRICT_PIT)
         if not recomputed.get("gate_passed"):
@@ -480,9 +607,19 @@ class ModelArtifactRegistry:
             "pickle_sha256": sha, "created_at": time.time(),
             "dataset_source": dataset.get("source"),
             "validation_receipt": receipt,
-            "strict_gate_status": (receipt.get("gate_version") if receipt else None),
+            # Task D（增量10）：strict_gate_status 记真实 PASS 状态；gate_version 单独字段（不再把版本混写进状态）
+            "strict_gate_status": ("passed" if receipt else "not_applicable"),
+            "gate_version": (receipt.get("gate_version") if receipt else None),
             "validation_receipt_id": (receipt.get("validation_receipt_id") if receipt else None),
             "dataset_fingerprint": (receipt.get("dataset_fingerprint") if receipt else dataset.get("matrix_fingerprint")),
+            # Task D/E：完整数据集证据绑定（来自 provenance，供加载核验与追溯）
+            "sample_count": dataset.get("n_train"),
+            "snapshot_ids": list((dataset.get("provenance") or {}).get("data_snapshot_ids") or []),
+            "feature_snapshot_ids": list((dataset.get("provenance") or {}).get("feature_snapshot_ids") or []),
+            "label_ids": list((dataset.get("provenance") or {}).get("label_ids") or []),
+            "vendor_evidence_ids": list((dataset.get("provenance") or {}).get("vendor_evidence_ids") or []),
+            "calendar_version_ids": list((dataset.get("provenance") or {}).get("calendar_version_ids") or []),
+            "adjustment_versions": list((dataset.get("provenance") or {}).get("adjustment_versions") or []),
         }
         with open(mani, "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, sort_keys=True); f.flush(); os.fsync(f.fileno())
@@ -517,7 +654,19 @@ class ModelArtifactRegistry:
             if self.purpose == "production":
                 if str(meta.get("dataset_source")) in ("frame_fixture", "manual", "raw_frame"):
                     return None
-                if not meta.get("validation_receipt"):
+                # Task D（增量10）：加载时重新核验验证凭证与指纹（缺任一即拒绝，不当作生产）
+                rc = meta.get("validation_receipt")
+                if not isinstance(rc, dict):
+                    return None
+                if meta.get("strict_gate_status") != "passed":
+                    return None
+                if not meta.get("gate_version"):
+                    return None
+                if not meta.get("matrix_fingerprint"):
+                    return None
+                if meta.get("dataset_fingerprint") != rc.get("dataset_fingerprint"):
+                    return None
+                if meta.get("sample_count") in (None, 0):
                     return None
             if meta.get("model_version") != str(getattr(pconfig, "PREDICTION_MODEL_VERSION", "v1")):
                 return None

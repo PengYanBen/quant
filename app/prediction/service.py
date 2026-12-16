@@ -230,12 +230,66 @@ def train_models(codes, training_cutoff=None, horizon_id="T+1"):
                 out[code] = {"ok": False, "status": res.get("status", "blocked"),
                              "error": "multitarget_strict_dataset_blocked",
                              "reason": res.get("reason"),
+                             "failed_count": res.get("failed_count"),
+                             "sample_failures": res.get("sample_failures"),
                              "horizon": horizon_id,
                              "strict_gate": res.get("strict_gate")}
                 continue
-            # 未来：三目标快照标签齐备时，dataset = res["dataset"]，调用 train_and_persist_artifact。
-            out[code] = {"ok": False, "status": "blocked",
-                         "reason": "multitarget_store_dataset_assembly_pending", "horizon": horizon_id}
+            # ---- P0-01（增量10）：Gate PASS 且数据集可训练 → 真训练 3 目标 × 5 分位 = 15 模型 ----
+            dataset = res["dataset"]
+            try:
+                models, manifest = _mt.train_and_persist_artifact(
+                    dataset, code, kind="lightgbm", purpose="production")
+            except Exception as te:  # noqa
+                out[code] = {"ok": False, "status": "train_failed",
+                             "error": "%s: %s" % (type(te).__name__, te),
+                             "horizon": horizon_id,
+                             "dataset_fingerprint": dataset.get("matrix_fingerprint")}
+                continue
+            # Reload 校验
+            reload_ok = False
+            reloaded = None
+            try:
+                reg = _mt.ModelArtifactRegistry(purpose="production")
+                reloaded = reg.load(code, "lightgbm", expected_fingerprint=dataset.get("matrix_fingerprint"))
+                reload_ok = reloaded is not None
+            except Exception:
+                reload_ok = False
+            # Predict 校验（结构完整性）
+            predict_ok = False
+            predict_error = None
+            try:
+                samples = dataset.get("samples") or []
+                if reloaded is not None and samples:
+                    _m2, _man2 = reloaded
+                    _cols = dataset.get("columns") or []
+                    _row = [float(samples[0]["feature_values"][c]) for c in _cols]
+                    _pres = _mt.predict(_m2, _row, 100.0)
+                    _tgt = _pres[0] if isinstance(_pres, tuple) else _pres
+                    predict_ok = all((t in _tgt) for t in ("high", "low", "close"))
+                    if not predict_ok:
+                        predict_error = "predict_structure_invalid"
+                else:
+                    predict_error = "no_reloaded_models_or_samples"
+            except Exception as pe:  # noqa
+                predict_error = "%s: %s" % (type(pe).__name__, pe)
+            n_models = sum(len(v) for v in (models or {}).values()) if isinstance(models, dict) else 0
+            out[code] = {
+                "ok": bool(reload_ok and predict_ok),
+                "status": "trained" if (reload_ok and predict_ok) else "trained_incomplete",
+                "artifact_id": manifest.get("artifact_id"),
+                "n_models": n_models,
+                "reload_ok": reload_ok,
+                "predict_ok": predict_ok,
+                "predict_error": predict_error,
+                "horizon": horizon_id,
+                "dataset_fingerprint": dataset.get("matrix_fingerprint"),
+                "training_cutoff": dataset.get("training_cutoff"),
+                "training_sample_count": dataset.get("n_train"),
+                "model_version": manifest.get("model_version"),
+                "strict_gate_status": manifest.get("strict_gate_status"),
+                "gate_version": manifest.get("gate_version"),
+            }
         except Exception as e:  # noqa
             out[code] = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
     return {"codes": list(codes), "horizon": horizon_id, "trained": out}

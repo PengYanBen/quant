@@ -47,8 +47,25 @@ def _det(parts) -> str:
                           .encode("utf-8")).hexdigest()[:20]
 
 
-def build_snapshot(symbol, df, anchor_date=None, feature_version=None, computed_at=None) -> dict:
-    """构建单只股票在某 anchor_date 的特征快照。返回 snapshot dict（不写库）。"""
+
+def _to_ts(x):
+    """解析为带时区 Timestamp（Asia/Shanghai）。"""
+    ts = pd.Timestamp(x)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("Asia/Shanghai")
+    else:
+        ts = ts.tz_convert("Asia/Shanghai")
+    return ts
+
+
+def build_snapshot(symbol, df, anchor_date=None, feature_version=None, computed_at=None,
+                   source_data_available_at=None, source_data_snapshot_id=None) -> dict:
+    """构建单只股票在某 anchor_date 的特征快照。返回 snapshot dict（不写库）。
+
+    Task B（增量10）：available_at = max(source_data_available_at, feature_computed_at)，
+    不再无证据地假定 15:00 即全部可用；逐特征给出可用时间证据；并绑定来源行情快照
+    source_data_snapshot_id（真实值由调用方传入，缺失则 None）。
+    """
     symbol = str(symbol).strip()
     d = df.reset_index(drop=True).copy()
     d["date"] = pd.to_datetime(d["date"]).dt.strftime("%Y-%m-%d")
@@ -73,22 +90,39 @@ def build_snapshot(symbol, df, anchor_date=None, feature_version=None, computed_
 
     fv = str(feature_version or feature_schema_version())
     sdv = source_data_version(df)
-    avail_ts = "%s%s" % (anchor_date, MARKET_CLOSE_SUFFIX)   # P1-6：当日收盘后可用
-    per_feature_avail = {k: avail_ts for k in feature_values}   # 价格/技术特征：当日收盘后可用
+
+    # Task B：特征可用时间 = max(原始数据可用时间, 特征计算时间)。
+    # 价格/技术特征基于 anchor 收盘价派生，故 feature_computed_at 最早为 anchor 15:00(+08:00)。
+    feature_computed_ts = _to_ts("%s%s" % (anchor_date, MARKET_CLOSE_SUFFIX))
+    src_ts = None
+    if source_data_available_at:
+        try:
+            src_ts = _to_ts(source_data_available_at)
+        except Exception:
+            src_ts = None
+    avail_ts_obj = feature_computed_ts if src_ts is None else max(feature_computed_ts, src_ts)
+    avail_ts = avail_ts_obj.isoformat()
+    per_feature_avail = {k: avail_ts for k in feature_values}
     quality = {
         "n_features": n_feat, "missing_feature_count": missing,
         "missing_ratio": (round(missing / n_feat, 4) if n_feat else 1.0),
         "ok": missing == 0,
         "per_feature_available_at": per_feature_avail,
-        "event_time_rule": "daily_close_1500",
-        "note": "price/technical 特征基于 anchor_date 收盘，available_at=anchor_date 15:00(+08:00) EOD；"
-                "财务/新闻特征接入时须写入各自真实可用时间。",
+        "event_time_rule": "max(source_data_available_at, feature_computed_at)",
+        "source_data_available_at": (src_ts.isoformat() if src_ts is not None else None),
+        "feature_computed_at": feature_computed_ts.isoformat(),
+        "source_data_snapshot_id": source_data_snapshot_id,
+        "note": "available_at = max(原始行情可用时间, 特征计算时间)；若源数据晚于收盘才可用则取较晚者。",
     }
-    snapshot_id = _det(["fs", symbol, anchor_date, fv, sdv])
+    det_parts = ["fs", symbol, anchor_date, fv, sdv]
+    if source_data_snapshot_id:
+        det_parts.append(str(source_data_snapshot_id))
+    snapshot_id = _det(det_parts)
     return {
         "snapshot_id": snapshot_id, "symbol": symbol, "anchor_date": anchor_date,
         "feature_version": fv, "feature_schema_version": feature_schema_version(),
         "source_data_version": sdv, "source_timestamp": anchor_date,
+        "source_data_snapshot_id": source_data_snapshot_id,
         "available_at": avail_ts, "available_at_date": anchor_date,
         "feature_values": feature_values,
         "feature_quality": quality, "missing_feature_count": missing,

@@ -125,15 +125,44 @@ async def build_labels(body: LabelBuildReq):
         # P1-1：落库日历版本元数据，供后续 Strict PIT 闭环核验
         phase1_store.save_calendar_version(tcal.calendar_info())
         labels = label_engine.compute_labels(body.symbol, df, anchors, horizon_ids=body.horizon_ids)
-        # P0-2：落库数据快照元数据（内容级）
-        _save_data_snapshot(df, body.symbol)
+        # P0-2 / P0-03：落库不可变数据快照（内容级），并捕获 snapshot_id 向下传递
+        dsid = _save_data_snapshot(df, body.symbol)
         counts = phase1_store.save_labels(labels)
         by_status = {}
         for l in labels:
             by_status[l["label_status"]] = by_status.get(l["label_status"], 0) + 1
         persisted = counts.get("inserted_count", 0) + counts.get("reused_count", 0)
+        # ---- P0-03（增量10）：同时生成并持久化多目标标签，绑定 data_snapshot；构建并绑定 feature snapshot ----
+        mt_result = {"counts": None, "by_status": {}, "error": None}
+        try:
+            attrs = dict(getattr(df, "attrs", {}) or {})
+            provider = attrs.get("source") or "unknown"
+            data_vintage_id = attrs.get("data_vintage_id")
+            vendor_evidence_id = attrs.get("vendor_evidence_id")
+            src_avail = attrs.get("fetched_at") or attrs.get("data_asof")
+            # Feature Snapshot 绑定其实际来源 Data Snapshot（source_data_snapshot_id=dsid）
+            for anc in anchors:
+                try:
+                    snap = feature_snapshot.build_snapshot(
+                        body.symbol, df, anchor_date=anc,
+                        source_data_available_at=(src_avail or None),
+                        source_data_snapshot_id=dsid)
+                    phase1_store.save_feature_snapshot(snap)
+                except Exception:
+                    pass
+            mt_labels = label_engine.compute_multitarget_labels(
+                body.symbol, df, anchors, horizon_ids=body.horizon_ids, snapshot_id=dsid,
+                provider=provider, dataset="ohlcv",
+                data_vintage_id=data_vintage_id, vendor_evidence_id=vendor_evidence_id)
+            mt_counts = phase1_store.save_multitarget_labels(mt_labels)
+            for l in mt_labels:
+                mt_result["by_status"][l["label_status"]] = mt_result["by_status"].get(l["label_status"], 0) + 1
+            mt_result["counts"] = mt_counts
+        except Exception as e:  # noqa  不静默吞：错误如实写入响应字段
+            mt_result["error"] = "%s: %s" % (type(e).__name__, e)
         return {"ok": True, "symbol": body.symbol,
-                "count": persisted, "counts": counts, "by_status": by_status, "labels": labels}
+                "count": persisted, "counts": counts, "by_status": by_status, "labels": labels,
+                "data_snapshot_id": dsid, "multitarget": mt_result}
     except ValueError as e:
         return _err(400, str(e))
     except Exception as e:  # noqa
