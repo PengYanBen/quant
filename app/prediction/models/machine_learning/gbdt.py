@@ -54,9 +54,9 @@ def _make_model(kind, q):
                                 learning_rate=0.05, subsample=0.8, colsample_bytree=0.8,
                                 random_state=42, verbosity=0)
     except TypeError:
-        return xgb.XGBRegressor(objective="reg:squarederror",
-                                n_estimators=getattr(pconfig, "PREDICTION_ML_N_EST", 120),
-                                max_depth=3, learning_rate=0.05, random_state=42, verbosity=0)
+        # round3 §7：禁止静默退化为平方误差冒充分位模型，必须 fail-closed
+        raise ValueError("backend_unsupported_quantile: 当前 xgboost 不支持 reg:quantileerror 分位目标，"
+                         "拒绝用平方误差(reg:squarederror)冒充分位模型")
 
 
 def _fit(df, kind):
@@ -117,7 +117,7 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
                 # 增量7：尝试加载经 Strict 训练链持久化的「多目标分位模型」真实产物
                 try:
                     from .. import multitarget as _mt
-                    _r = _mt.ModelArtifactRegistry().load(code, kind)
+                    _r = _mt.ModelArtifactRegistry(purpose="production").load(code, kind)
                     if _r is not None:
                         models = _r[0]
                         source = "multitarget_artifact"

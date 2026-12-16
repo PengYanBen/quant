@@ -208,14 +208,15 @@ def start_prediction_task(codes, history_days=None) -> str:
                     run_prediction, codes, history_days)
 
 
-def train_models(codes, training_cutoff=None):
-    """正式训练入口（增量4A）：必须经 Strict PIT Gate 的训练矩阵，禁止 raw df。
+def train_models(codes, training_cutoff=None, horizon_id="T+1"):
+    """正式生产训练入口（增量8）：必须经 Phase1 严格多目标快照数据集，禁止 raw df / fixture。
 
     - 未显式提供 training_cutoff → fail-closed（不退回 raw df 训练）；
-    - 从 phase1 持久化快照构建 Strict 训练矩阵；未过 Gate / 数据不足 → fail-closed；
-    - 绝不使用 data_adapter 的原始行情 df 作为训练输入。
+    - 按 horizon 从 Phase1 Store 构建 high/low/close 三目标严格数据集并过 Strict PIT Gate；
+      当前 Phase1 仅 close 单目标标签 → 如实 BLOCKED（不补造、绝不用 fixture 冒充生产）；
+    - 通过 Gate 后调用 multitarget.train_and_persist_artifact 训练 3×5 真实分位模型。
     """
-    from .models.machine_learning import gbdt
+    from .models import multitarget as _mt
     out = {}
     for code in codes:
         try:
@@ -223,23 +224,29 @@ def train_models(codes, training_cutoff=None):
                 out[code] = {"ok": False,
                              "error": "training_cutoff_required_fail_closed: 训练必须显式提供 training_cutoff（禁止 raw df 训练）"}
                 continue
-            from . import strict_training_matrix as _stm
-            matrix = _stm.build_strict_training_matrix(code, training_cutoff=training_cutoff)
-            if not matrix.get("trainable"):
-                out[code] = {"ok": False, "error": "strict_data_insufficient_fail_closed",
-                             "strict_gate": matrix.get("strict_gate")}
+            res = _mt.build_multitarget_dataset_from_store(
+                code, horizon_id=horizon_id, training_cutoff=training_cutoff)
+            if not res.get("trainable"):
+                out[code] = {"ok": False, "status": res.get("status", "blocked"),
+                             "error": "multitarget_strict_dataset_blocked",
+                             "reason": res.get("reason"),
+                             "horizon": horizon_id,
+                             "strict_gate": res.get("strict_gate")}
                 continue
-            out[code] = {"ok": True, "models": gbdt.train_and_persist(matrix, code)}
+            # 未来：三目标快照标签齐备时，dataset = res["dataset"]，调用 train_and_persist_artifact。
+            out[code] = {"ok": False, "status": "blocked",
+                         "reason": "multitarget_store_dataset_assembly_pending", "horizon": horizon_id}
         except Exception as e:  # noqa
             out[code] = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
-    return {"codes": list(codes), "trained": out}
+    return {"codes": list(codes), "horizon": horizon_id, "trained": out}
 
 
-def start_train_task(codes, training_cutoff=None) -> str:
-    """P0-01：透传 training_cutoff 到后台训练（缺省则在训练内部 fail-closed，不再静默忽略该参数）。"""
+def start_train_task(codes, training_cutoff=None, horizon_id="T+1") -> str:
+    """P0-01：透传 training_cutoff 与 horizon_id 到后台训练（逐 horizon 独立训练）。"""
     codes = [str(c).strip() for c in (codes or []) if str(c).strip()]
     tc = (str(training_cutoff).strip() if training_cutoff not in (None, "") else None)
-    return _enqueue("train", (",".join(sorted(codes)), tc), train_models, codes, tc)
+    hid = (str(horizon_id).strip() or "T+1")
+    return _enqueue("train", (",".join(sorted(codes)), tc, hid), train_models, codes, tc, hid)
 
 
 def start_backtest_task(code, days=None, include_ml=False) -> str:

@@ -1,18 +1,14 @@
-"""增量7 / P0-01 多目标 Strict 训练→持久化→Reload→预测 闭环验收测试。
+"""增量7/8 · P0-01 多目标 Strict 训练→持久化→Reload→预测 闭环验收 + 产物用途隔离 + CI 可选依赖。
 
-覆盖审查报告要求的真实调用链（不使用底层 _fit 原语走捷径）：
-  build_dataset_from_frame（三目标、无未来泄漏）→ assert_dataset（指纹/重复/结构）
-  → train_quantile_models（15 模型）→ ModelArtifactRegistry.save/load（真实对象+校验）
-  → predict（3×5 分位价）→ gbdt.run_lightgbm 运行时从产物加载预测
-  → Compare 逐 Fold 独立数据集 → /models/train 缺 training_cutoff 返回 400。
-
-明确说明：数据集来源为「工程链路/测试夹具」（fixture_mode），非真实 Vendor Vintage。
+CI 约束（round3）：本文件含依赖 LightGBM/XGBoost 的用例；在未安装可选 ML 后端的 core-pytest 环境下
+这些用例必须 pytest.importorskip 跳过（不是失败），ML Integration 环境则全量真实执行。
+纯数据集/指纹/原始DF拒绝/用途隔离(伪模型)/API 校验等不需要 ML 的用例在任何环境都执行。
 """
 import os
 import sys
 import copy
 import glob
-import shutil
+import inspect
 
 import numpy as np
 import pandas as pd
@@ -29,6 +25,10 @@ from app.prediction import config as pconfig
 
 TARGETS = ("high", "low", "close")
 QUANT = (0.10, 0.25, 0.50, 0.75, 0.90)
+
+
+def _require_ml():
+    pytest.importorskip("lightgbm")
 
 
 def synth(n=400, seed=7):
@@ -58,12 +58,7 @@ def dataset():
                                        fixture_mode=True, min_samples=120)
 
 
-@pytest.fixture(scope="module")
-def trained(dataset):
-    return mt.train_quantile_models(dataset, "lightgbm", n_estimators=15)
-
-
-# ---------------- 三目标 / 五分位 ----------------
+# ---------------- 三目标 / 五分位（数据集无需 ML；训练需 ML）----------------
 def test_three_targets_complete(dataset):
     assert set(dataset["y"].keys()) == set(TARGETS)
     n = len(dataset["X"])
@@ -72,14 +67,16 @@ def test_three_targets_complete(dataset):
     assert dataset["n_train"] == n >= 120
 
 
-def test_each_target_five_quantiles(trained):
+def test_each_target_five_quantiles(dataset):
+    _require_ml()
+    trained = mt.train_quantile_models(dataset, "lightgbm", n_estimators=15)
     for t in TARGETS:
         assert set(trained[t].keys()) == set(QUANT)
         for q in QUANT:
             assert hasattr(trained[t][q], "predict")
 
 
-# ---------------- 拒绝路径 ----------------
+# ---------------- 拒绝路径（无需 ML）----------------
 def test_raw_dataframe_training_rejected():
     df = synth(200, seed=1)
     with pytest.raises(Exception):
@@ -88,13 +85,11 @@ def test_raw_dataframe_training_rejected():
 
 def test_no_future_label_no_future_feature():
     df = synth(300, seed=3)
-    cutoff = str(pd.Timestamp(df["date"].iloc[-6]).strftime("%Y-%m-%d"))  # 留出最后 5 天
+    cutoff = str(pd.Timestamp(df["date"].iloc[-6]).strftime("%Y-%m-%d"))
     ds = mt.build_dataset_from_frame(df, symbol="000001", training_cutoff=cutoff,
                                      fixture_mode=True, min_samples=60)
-    assert all(s <= cutoff for s in ds["sample_ids"])          # 特征锚点不超过截止
+    assert all(s <= cutoff for s in ds["sample_ids"])
     assert ds["last_anchor"] <= cutoff
-    # 最后一个样本的「下一日」不得越过截止
-    assert pd.Timestamp(ds["last_anchor"]) < pd.Timestamp(cutoff) or ds["last_anchor"] == cutoff
 
 
 def test_adjust_mismatch_rejected():
@@ -106,7 +101,7 @@ def test_adjust_mismatch_rejected():
 
 
 def test_insufficient_samples_blocked():
-    df = synth(60, seed=5)   # 太短
+    df = synth(60, seed=5)
     with pytest.raises(mt.DatasetError):
         mt.build_dataset_from_frame(df, symbol="000001", training_cutoff=_cut(df),
                                     fixture_mode=True, min_samples=120)
@@ -126,16 +121,17 @@ def test_matrix_fingerprint_tamper_rejected(dataset):
         mt.assert_dataset(bad)
 
 
-# ---------------- 持久化 / Reload / 预测 ----------------
+# ---------------- 持久化 / Reload / 预测（fixture 用途，需 ML）----------------
 def test_persist_reload_predict(tmp_path, monkeypatch):
+    _require_ml()
     monkeypatch.setattr(pconfig, "PREDICTION_MODEL_DIR", str(tmp_path / "models"))
     df = synth(400, seed=7)
     ds = mt.build_dataset_from_frame(df, symbol="TMTEST", training_cutoff=_cut(df),
                                      fixture_mode=True, min_samples=120)
-    models, man = mt.train_and_persist_artifact(ds, "TMTEST", "lightgbm", n_estimators=15)
+    models, man = mt.train_and_persist_artifact(ds, "TMTEST", "lightgbm", n_estimators=15, purpose="fixture")
     assert man["artifact_id"] and man["targets"] == list(TARGETS) and man["training_sample_count"] == ds["n_train"]
-    # 重启后 Reload（新 registry 实例）
-    reg = mt.ModelArtifactRegistry()
+    assert man["purpose"] == "fixture"
+    reg = mt.ModelArtifactRegistry(purpose="fixture")
     r = reg.load("TMTEST", "lightgbm", expected_fingerprint=ds["matrix_fingerprint"])
     assert r is not None
     rmodels, rman = r
@@ -146,69 +142,105 @@ def test_persist_reload_predict(tmp_path, monkeypatch):
 
 
 def test_corrupt_artifact_rejected(tmp_path, monkeypatch):
+    _require_ml()
     monkeypatch.setattr(pconfig, "PREDICTION_MODEL_DIR", str(tmp_path / "models"))
     df = synth(400, seed=7)
     ds = mt.build_dataset_from_frame(df, symbol="TMCORRUPT", training_cutoff=_cut(df),
                                      fixture_mode=True, min_samples=120)
-    mt.train_and_persist_artifact(ds, "TMCORRUPT", "lightgbm", n_estimators=10)
-    pkls = glob.glob(os.path.join(str(tmp_path / "models"), "TMCORRUPT", "multitarget_lightgbm", "*.pkl"))
+    mt.train_and_persist_artifact(ds, "TMCORRUPT", "lightgbm", n_estimators=10, purpose="fixture")
+    pkls = glob.glob(os.path.join(str(tmp_path / "models"), "fixture", "TMCORRUPT", "multitarget_lightgbm", "*.pkl"))
     assert pkls
     with open(pkls[0], "wb") as f:
         f.write(b"corrupted-bytes")
-    reg = mt.ModelArtifactRegistry()
-    assert reg.load("TMCORRUPT", "lightgbm") is None     # 损坏 → 拒绝
+    reg = mt.ModelArtifactRegistry(purpose="fixture")
+    assert reg.load("TMCORRUPT", "lightgbm") is None
 
 
 def test_feature_schema_mismatch_rejected(tmp_path, monkeypatch):
+    _require_ml()
     import json
     monkeypatch.setattr(pconfig, "PREDICTION_MODEL_DIR", str(tmp_path / "models"))
     df = synth(400, seed=7)
     ds = mt.build_dataset_from_frame(df, symbol="TMSCHEMA", training_cutoff=_cut(df),
                                      fixture_mode=True, min_samples=120)
-    mt.train_and_persist_artifact(ds, "TMSCHEMA", "lightgbm", n_estimators=10)
-    manis = glob.glob(os.path.join(str(tmp_path / "models"), "TMSCHEMA", "multitarget_lightgbm", "*.json"))
+    mt.train_and_persist_artifact(ds, "TMSCHEMA", "lightgbm", n_estimators=10, purpose="fixture")
+    manis = glob.glob(os.path.join(str(tmp_path / "models"), "fixture", "TMSCHEMA", "multitarget_lightgbm", "*.json"))
     manis = [m for m in manis if not m.endswith("latest.json")]
     assert manis
     with open(manis[0], encoding="utf-8") as f:
         meta = json.load(f)
-    meta["feature_columns"] = meta["feature_columns"][:-1]  # 篡改 schema
+    meta["feature_columns"] = meta["feature_columns"][:-1]
     with open(manis[0], "w", encoding="utf-8") as f:
         json.dump(meta, f)
-    reg = mt.ModelArtifactRegistry()
-    assert reg.load("TMSCHEMA", "lightgbm") is None         # Schema 不匹配 → 拒绝
+    reg = mt.ModelArtifactRegistry(purpose="fixture")
+    assert reg.load("TMSCHEMA", "lightgbm") is None
 
 
-# ---------------- 运行时从产物加载（Prediction Runtime 闭环）----------------
-def test_runtime_loads_persisted_artifact(tmp_path, monkeypatch):
+# ---------------- 产物用途隔离（P0，非 ML 用伪模型即可）----------------
+def test_production_save_rejects_fixture_dataset(dataset):
+    fake_models = {t: {} for t in TARGETS}
+    with pytest.raises(mt.ArtifactError):
+        mt.ModelArtifactRegistry(purpose="production").save("ISOPROD", "lightgbm", dataset, fake_models)
+
+
+def test_production_load_isolated_from_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(pconfig, "PREDICTION_MODEL_DIR", str(tmp_path / "models"))
     df = synth(400, seed=7)
-    ds = mt.build_dataset_from_frame(df, symbol="TMRUNTIME", training_cutoff=_cut(df),
+    ds = mt.build_dataset_from_frame(df, symbol="ISOLOAD", training_cutoff=_cut(df),
                                      fixture_mode=True, min_samples=120)
-    mt.train_and_persist_artifact(ds, "TMRUNTIME", "lightgbm", n_estimators=15)
-    out = gbdt.run_lightgbm(df, "TMRUNTIME", use_cache=True)
-    assert out.get("available") is True
-    assert out.get("source") == "multitarget_artifact"
-    assert out.get("targets", {}).get("close", {}).get("p50") is not None
+    fake_models = {t: {} for t in TARGETS}
+    mt.ModelArtifactRegistry(purpose="fixture").save("ISOLOAD", "lightgbm", ds, fake_models)
+    # 生产用途从独立目录读取 → 看不到 fixture 产物
+    assert mt.ModelArtifactRegistry(purpose="production").load("ISOLOAD", "lightgbm") is None
 
 
-# ---------------- Compare 逐 Fold 独立数据集 ----------------
+def test_compare_uses_backtest_purpose_not_production():
+    from app.prediction.backtest import compare
+    src = inspect.getsource(compare.run_compare)
+    assert "build_dataset_from_frame" in src and 'purpose="backtest"' in src
+
+
+# ---------------- 运行时：生产拒绝 fixture 产物（需 ML 造产物）----------------
+def test_runtime_rejects_fixture_artifact(tmp_path, monkeypatch):
+    _require_ml()
+    monkeypatch.setattr(pconfig, "PREDICTION_MODEL_DIR", str(tmp_path / "models"))
+    df = synth(400, seed=7)
+    ds = mt.build_dataset_from_frame(df, symbol="TMRT", training_cutoff=_cut(df),
+                                     fixture_mode=True, min_samples=120)
+    mt.train_and_persist_artifact(ds, "TMRT", "lightgbm", n_estimators=10, purpose="fixture")
+    out = gbdt.run_lightgbm(df, "TMRT", use_cache=True)   # 生产 runtime（production 用途）
+    assert out.get("available") is False                   # 拒绝加载 fixture 产物
+
+
+# ---------------- XGBoost 必须真分位（§7）----------------
+def test_xgboost_uses_quantile_objective():
+    pytest.importorskip("xgboost")
+    m = gbdt._make_model("xgboost", 0.10)
+    p = m.get_params()
+    assert p.get("objective") == "reg:quantileerror"
+    assert abs(float(p.get("quantile_alpha")) - 0.10) < 1e-9
+
+
+def test_lightgbm_uses_quantile_objective():
+    pytest.importorskip("lightgbm")
+    m = gbdt._make_model("lightgbm", 0.25)
+    p = m.get_params()
+    assert p.get("objective") == "quantile"
+    assert abs(float(p.get("alpha")) - 0.25) < 1e-9
+
+
+# ---------------- Compare 逐 Fold 独立数据集（无需 ML）----------------
 def test_compare_per_fold_independent_dataset():
-    # 不同 Fold 截止时间 → 不同矩阵指纹（逐 Fold 独立，不共用未来样本）
     df = synth(300, seed=9)
-    d1 = mt.build_dataset_from_frame(df, symbol="000333", training_cutoff=_cut(df.iloc[:200].copy()) if False else str(pd.Timestamp(df["date"].iloc[199]).strftime("%Y-%m-%d")), fixture_mode=True, min_samples=60)
-    d2 = mt.build_dataset_from_frame(df, symbol="000333", training_cutoff=str(pd.Timestamp(df["date"].iloc[-1]).strftime("%Y-%m-%d")), fixture_mode=True, min_samples=60)
+    c1 = str(pd.Timestamp(df["date"].iloc[199]).strftime("%Y-%m-%d"))
+    c2 = str(pd.Timestamp(df["date"].iloc[-1]).strftime("%Y-%m-%d"))
+    d1 = mt.build_dataset_from_frame(df, symbol="000333", training_cutoff=c1, fixture_mode=True, min_samples=60)
+    d2 = mt.build_dataset_from_frame(df, symbol="000333", training_cutoff=c2, fixture_mode=True, min_samples=60)
     assert d1["matrix_fingerprint"] != d2["matrix_fingerprint"]
     assert d1["n_train"] < d2["n_train"]
 
 
-def test_compare_uses_multitarget_not_raw_df_entry():
-    import inspect
-    from app.prediction.backtest import compare
-    src = inspect.getsource(compare.run_compare)
-    assert "multitarget" in src and "build_dataset_from_frame" in src
-
-
-# ---------------- /models/train API：缺 training_cutoff → 400 ----------------
+# ---------------- /models/train API：缺 training_cutoff → 400（无需 ML）----------------
 def _pred_client():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -219,12 +251,10 @@ def _pred_client():
 
 
 def test_models_train_missing_cutoff_400():
-    c = _pred_client()
-    r = c.post("/api/prediction/models/train", json={"codes": ["600519"]})
+    r = _pred_client().post("/api/prediction/models/train", json={"codes": ["600519"]})
     assert r.status_code == 400
 
 
 def test_models_train_invalid_cutoff_400():
-    c = _pred_client()
-    r = c.post("/api/prediction/models/train", json={"codes": ["600519"], "training_cutoff": "2026-13-40"})
+    r = _pred_client().post("/api/prediction/models/train", json={"codes": ["600519"], "training_cutoff": "2026-13-40"})
     assert r.status_code == 400

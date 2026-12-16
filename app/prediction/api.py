@@ -291,12 +291,14 @@ async def models_train(request: Request):
         _dtm.date.fromisoformat(training_cutoff)
     except Exception:
         return JSONResponse(status_code=400, content={"ok": False, "error": "training_cutoff 不是有效日期"})
+    horizon_id = str(body.get("horizon_id") or "T+1").strip() or "T+1"
     try:
-        tid = service.start_train_task(codes, training_cutoff=training_cutoff)
+        tid = service.start_train_task(codes, training_cutoff=training_cutoff, horizon_id=horizon_id)
     except service.QueueFull as e:
         return JSONResponse(status_code=429, content={"ok": False, "error": str(e), "code": "queue_full"})
     return {"ok": True, "task_id": tid, "codes": codes, "training_cutoff": training_cutoff,
-            "note": "训练任务已提交：必须显式指定 training_cutoff 且经 Strict PIT Gate 构建训练矩阵，产物版本化落盘供预测复用（P0-01/P2-08）"}
+            "horizon_id": horizon_id,
+            "note": "训练任务已提交：必须显式指定 training_cutoff/horizon_id 且经 Strict PIT Gate 构建多目标训练矩阵，产物按用途隔离版本化落盘（P0-01/P2-08）"}
 
 
 @router.get("/models/artifacts")

@@ -207,11 +207,13 @@ def _strict_vintage_evidence(dq, cutoff=None):
     if _fdt is None:
         reasons.append("fetched_at_unparseable")
     if _fdt is not None and cutoff is not None:
+        # P0-02：严格比较，预测时点取交易日收盘 15:00（不放大到次日）；解析/比较失败必须 BLOCKED
         try:
-            if _fdt > (pd.Timestamp(str(cutoff)) + pd.Timedelta(days=1)):
+            _cut_dt = pd.Timestamp(str(cutoff)) + pd.Timedelta(hours=15)
+            if _fdt > _cut_dt:
                 reasons.append("fetched_after_pit_cutoff(fetched=%s > cutoff=%s)" % (fa, cutoff))
-        except Exception:
-            pass
+        except Exception as _ce:
+            reasons.append("cutoff_compare_failed(%s)" % type(_ce).__name__)
     vid = getattr(dq, "data_vintage_id", None)
     vpub = getattr(dq, "vendor_published_at", None)
     if vid in (None, ""):

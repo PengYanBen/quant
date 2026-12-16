@@ -1,21 +1,18 @@
-"""增量7 / P0-01：Strict PIT 多目标分位模型 —— 训练 → 持久化 → Reload → 预测 闭环。
+"""增量7/8 / P0-01：Strict PIT 多目标分位模型 —— 训练 → 持久化 → Reload → 预测 闭环。
 
 目标：high / low / close 三目标 × P10/P25/P50/P75/P90 五分位 = 15 个分位回归模型。
-本模块解决审查报告的三个关键问题：
-  1) 训练矩阵只有单一 adjusted_return 标签 → 现构建 high/low/close 三目标（真实前向收益标签）。
-  2) GBDT 训练后不返回真实模型、不持久化 → 现保存真实模型对象(pickle) + 完整 manifest。
-  3) Compare 仍传原始 DataFrame 给 fit_models → 现可逐 Fold 用本模块构建独立多目标数据集并训练真实模型。
+
+★ 本轮（round3 审查修复）关键变更：
+  - 模型产物按用途隔离：``ModelArtifactRegistry(purpose=production|backtest|fixture)``，
+    各自独立目录与 latest 指针；生产 load 只接受 purpose=production 且拒绝 dataset_source=frame_fixture，
+    生产 save 也拒绝把 frame_fixture 数据集存成生产产物。杜绝回测/夹具产物污染生产模型。
+  - 新增 ``build_multitarget_dataset_from_store()``：生产严格多目标数据集的正式入口。
+    当前 phase1 仅持久化 close 单目标标签、无 high/low/close 三目标快照标签 →
+    如实返回 BLOCKED（fail-closed），绝不补造、绝不用 fixture 冒充生产。
 
 数据来源（两种，均强制「无未来泄漏」）：
-  1) 工程链路 / 测试夹具：``build_dataset_from_frame(df, ..., fixture_mode=True)``
-     用 feature_engineering.build_features/build_labels 在价格帧上**因果**计算三目标前向收益标签；
-     仅使用 anchor_date 与 target_date 均 <= training_cutoff 的样本（严禁未来数据）。
-     注意：这是「工程链路验证」数据来源，明确区别于真实不可变快照/Vendor Vintage。
-  2) 生产 Strict PIT：调用方需提供带完整 PIT 证据的样本（本模块不补造；证据不足→拒绝）。
-
-产物：``ModelArtifactRegistry`` 保存「真实模型对象 + 完整 manifest」，``load`` 时逐项校验
-（artifact 结构 / pickle SHA-256 / model_version / feature_schema / label_schema / feature_columns /
-targets&quantiles 完整），校验通过才返回模型，供 Prediction Runtime 加载预测。
+  1) 工程链路 / 测试夹具：``build_dataset_from_frame(df, ..., fixture_mode=True)``（source=frame_fixture，仅测试）
+  2) 生产 Strict PIT：``build_multitarget_dataset_from_store()``（真实快照标签缺失→BLOCKED）
 """
 from __future__ import annotations
 
@@ -37,6 +34,7 @@ QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
 LABEL_SCHEMA_VERSION = "multitarget_label_v1"
 DATASET_VERSION = "multitarget_dataset_v1"
 ARTIFACT_MANIFEST_VERSION = 1
+VALID_PURPOSES = ("production", "backtest", "fixture")
 
 
 class DatasetError(RuntimeError):
@@ -79,6 +77,10 @@ def _deps_versions():
     return out
 
 
+def _objective_of(kind) -> str:
+    return "quantile" if kind == "lightgbm" else "reg:quantileerror"
+
+
 def matrix_fingerprint(X, y, columns, sample_ids, training_cutoff) -> str:
     payload = {
         "v": DATASET_VERSION, "columns": list(columns),
@@ -117,18 +119,19 @@ def assert_dataset(dataset) -> bool:
 
 
 # ---------------------------------------------------------------
-# 数据集构建
+# 数据集构建（工程链路 / 测试夹具）
 # ---------------------------------------------------------------
 def build_dataset_from_frame(df, *, symbol, training_cutoff, prediction_cutoff=None,
-                             fixture_mode=False, min_samples=120, allow_non_qfq=False) -> dict:
-    """从价格帧因果构建三目标多目标训练数据集（工程链路 / 测试夹具）。
+                             fixture_mode=False, min_samples=120, allow_non_qfq=False,
+                             horizon="T+1") -> dict:
+    """从价格帧因果构建三目标多目标训练数据集（**仅**工程链路 / 测试夹具）。
 
     强制无未来泄漏：仅在 anchor_date（特征日）与 target_date（下一日，标签日）都 <= training_cutoff 时纳入。
     ``fixture_mode`` 必须显式为 True，以明确标注这不是真实不可变快照/Vendor Vintage。
     """
     if not fixture_mode:
         raise DatasetError("build_dataset_from_frame 仅用于工程链路/测试夹具(fixture_mode=True)；"
-                           "生产严格训练必须使用带 PIT 证据的不可变快照样本")
+                           "生产严格训练必须使用 build_multitarget_dataset_from_store()")
     if training_cutoff is None or str(training_cutoff).strip() == "":
         raise ValueError("training_cutoff 不能为空")
     if df is None or len(df) < 2:
@@ -170,6 +173,7 @@ def build_dataset_from_frame(df, *, symbol, training_cutoff, prediction_cutoff=N
     fp = matrix_fingerprint(X, y, cols, sample_ids, cutoff)
     return {
         "dataset_version": DATASET_VERSION, "symbol": str(symbol), "source": "frame_fixture",
+        "horizon": str(horizon),
         "X": X, "y": y, "columns": cols, "sample_ids": sample_ids,
         "training_cutoff": cutoff,
         "prediction_cutoff": (None if prediction_cutoff is None else str(prediction_cutoff)),
@@ -180,6 +184,47 @@ def build_dataset_from_frame(df, *, symbol, training_cutoff, prediction_cutoff=N
         "first_anchor": sample_ids[0], "last_anchor": sample_ids[-1],
         "quantiles": list(QUANTILES), "targets": list(TARGETS),
     }
+
+
+def build_multitarget_dataset_from_store(symbol, *, horizon_id, training_cutoff,
+                                         prediction_cutoff=None, expected_feature_version=None) -> dict:
+    """生产严格多目标数据集的正式入口：从 Phase1 不可变快照 / 成熟标签构建三目标数据集。
+
+    当前 phase1 ``label_engine`` 仅持久化 close 单目标标签（target_price/raw_return/adjusted_return），
+    没有 high/low/close 三目标快照标签。因此本函数在无真实三目标快照标签时**如实返回 BLOCKED**
+    （fail-closed，绝不补造、绝不用 fixture 冒充生产）。当 label_engine 扩展为三目标快照标签后，
+    此处即可组装 ValidatedMultiTargetDataset 并过 Strict PIT Gate。
+    """
+    if training_cutoff is None or str(training_cutoff).strip() == "":
+        raise ValueError("training_cutoff 不能为空：正式训练必须提供 training_cutoff")
+    if horizon_id is None or str(horizon_id).strip() == "":
+        return {"trainable": False, "status": "blocked", "reason": "horizon_id_required"}
+    try:
+        from .. import phase1_training as pt
+        res = pt.build_strict_dataset_from_store(
+            symbol, training_cutoff=training_cutoff, prediction_cutoff=prediction_cutoff,
+            horizon=horizon_id, expected_feature_version=expected_feature_version)
+    except Exception as e:  # noqa
+        return {"trainable": False, "status": "blocked",
+                "reason": "store_build_error:%s: %s" % (type(e).__name__, e)}
+    samples = res.get("samples") or []
+
+    def _has3(s):
+        lv = s.get("label_values") or {}
+        return all(k in lv for k in ("y_high", "y_low", "y_close"))
+
+    gate = res.get("strict_gate")
+    if not samples:
+        return {"trainable": False, "status": "blocked",
+                "reason": "strict_dataset_empty_or_not_eligible", "strict_gate": gate}
+    if not all(_has3(s) for s in samples):
+        return {"trainable": False, "status": "blocked",
+                "reason": "phase1_multitarget_snapshot_labels_unavailable: label_engine 目前仅 close 单目标标签，"
+                          "需扩展 high/low/close 三目标快照标签；生产严格多目标训练暂不可用（不补造、不用 fixture）",
+                "strict_gate": gate}
+    # 未来：三目标快照标签齐备时，在此组装 X/y_multi 并过 Strict Gate 返回 ValidatedMultiTargetDataset
+    return {"trainable": False, "status": "blocked",
+            "reason": "multitarget_store_dataset_assembly_pending", "strict_gate": gate}
 
 
 # ---------------------------------------------------------------
@@ -209,16 +254,20 @@ def train_quantile_models(dataset, kind, n_estimators=None) -> dict:
 
 
 # ---------------------------------------------------------------
-# 模型产物注册表：save / load / validate
+# 模型产物注册表：save / load / validate（按 purpose 隔离）
 # ---------------------------------------------------------------
 class ModelArtifactRegistry:
-    def __init__(self, base_dir=None):
+    def __init__(self, base_dir=None, purpose="production"):
+        if purpose not in VALID_PURPOSES:
+            raise ArtifactError("invalid_purpose:%s" % purpose)
         self.base = base_dir or getattr(pconfig, "PREDICTION_MODEL_DIR", None)
         if not self.base:
             raise ArtifactError("no_model_dir")
+        self.purpose = purpose
 
     def _dir(self, code, kind):
-        d = os.path.join(self.base, str(code), "multitarget_%s" % kind)
+        # 用途隔离：<base>/<purpose>/<code>/multitarget_<kind>
+        d = os.path.join(self.base, self.purpose, str(code), "multitarget_%s" % kind)
         os.makedirs(d, exist_ok=True)
         return d
 
@@ -227,6 +276,7 @@ class ModelArtifactRegistry:
                    "label_schema": dataset.get("label_schema_version"),
                    "feature_schema": dataset.get("feature_schema_version"),
                    "model_version": str(getattr(pconfig, "PREDICTION_MODEL_VERSION", "v1")),
+                   "horizon": dataset.get("horizon"), "purpose": self.purpose,
                    "n": dataset.get("n_train")}
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
@@ -234,6 +284,9 @@ class ModelArtifactRegistry:
     def save(self, code, kind, dataset, models) -> dict:
         if models is None or not isinstance(models, dict) or set(models.keys()) != set(TARGETS):
             raise ArtifactError("no_or_incomplete_models")
+        # P0 隔离：禁止把 fixture 数据集存成生产产物
+        if self.purpose == "production" and str(dataset.get("source")) == "frame_fixture":
+            raise ArtifactError("production_artifact_requires_strict_source: 拒绝将 frame_fixture 数据集保存为生产模型")
         d = self._dir(code, kind)
         aid = self._artifact_id(code, kind, dataset)
         pkl = os.path.join(d, "%s.pkl" % aid)
@@ -248,8 +301,10 @@ class ModelArtifactRegistry:
         os.replace(tmp, pkl)
         manifest = {
             "artifact_manifest_version": ARTIFACT_MANIFEST_VERSION, "artifact_id": aid,
-            "symbol": str(code), "model_type": kind,
+            "symbol": str(code), "model_type": kind, "purpose": self.purpose,
+            "horizon": dataset.get("horizon"),
             "targets": list(TARGETS), "quantiles": list(QUANTILES),
+            "objective": _objective_of(kind),
             "training_cutoff": dataset.get("training_cutoff"),
             "prediction_cutoff": dataset.get("prediction_cutoff"),
             "matrix_fingerprint": dataset.get("matrix_fingerprint"),
@@ -271,7 +326,7 @@ class ModelArtifactRegistry:
         return manifest
 
     def load(self, code, kind, expected_fingerprint=None):
-        """逐项校验（版本/Schema/指纹/pickle SHA-256/结构）后返回 (models, manifest)，否则 None。"""
+        """逐项校验（用途/数据来源/版本/Schema/指纹/pickle SHA-256/结构）后返回 (models, manifest)，否则 None。"""
         d = self._dir(code, kind)
         latest = os.path.join(d, "latest.json")
         if not os.path.exists(latest):
@@ -292,6 +347,11 @@ class ModelArtifactRegistry:
                 meta = json.load(f)
             if meta.get("artifact_manifest_version") != ARTIFACT_MANIFEST_VERSION:
                 return None
+            if meta.get("purpose") != self.purpose:                       # 用途隔离
+                return None
+            # 生产用途：拒绝夹具产物 & 要求 Strict 来源标记
+            if self.purpose == "production" and str(meta.get("dataset_source")) == "frame_fixture":
+                return None
             if meta.get("model_version") != str(getattr(pconfig, "PREDICTION_MODEL_VERSION", "v1")):
                 return None
             if meta.get("label_schema_version") != LABEL_SCHEMA_VERSION:
@@ -304,6 +364,8 @@ class ModelArtifactRegistry:
                 return None
             if list(meta.get("quantiles") or []) != list(QUANTILES):
                 return None
+            if meta.get("model_type") == "xgboost" and meta.get("objective") != "reg:quantileerror":
+                return None                                                   # 拒绝非分位 objective
             if expected_fingerprint is not None and meta.get("matrix_fingerprint") != expected_fingerprint:
                 return None
             with open(pkl, "rb") as f:
@@ -322,7 +384,7 @@ class ModelArtifactRegistry:
 
     def list(self, code=None):
         out = []
-        base = self.base
+        base = os.path.join(self.base, self.purpose)
         try:
             codes = [str(code)] if code else os.listdir(base)
         except Exception:
@@ -368,11 +430,11 @@ def predict_from_frame_last_row(models, manifest, df, rule=None, cross_tol=None)
 # ---------------------------------------------------------------
 # 一站式：训练 + 持久化 + Reload 自校验
 # ---------------------------------------------------------------
-def train_and_persist_artifact(dataset, code, kind, n_estimators=None):
-    """训练 15 模型 → 保存真实产物 → 立即 Reload 校验，返回 (models, manifest)。"""
+def train_and_persist_artifact(dataset, code, kind, n_estimators=None, purpose="production"):
+    """训练 15 模型 → 保存真实产物（按 purpose 隔离）→ 立即 Reload 校验，返回 (models, manifest)。"""
     assert_dataset(dataset)
     models = train_quantile_models(dataset, kind, n_estimators=n_estimators)
-    reg = ModelArtifactRegistry()
+    reg = ModelArtifactRegistry(purpose=purpose)
     manifest = reg.save(code, kind, dataset, models)
     reloaded = reg.load(code, kind, expected_fingerprint=dataset["matrix_fingerprint"])
     if reloaded is None:

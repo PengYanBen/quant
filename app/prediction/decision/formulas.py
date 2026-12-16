@@ -458,7 +458,7 @@ _MAX_TICK_STEPS = 60000
 
 
 def build_exit_plan(buy_price, quantiles, shares, cfg, stop_ref,
-                    horizon_days=None, time_exit_date=None) -> dict:
+                    horizon_days=None, time_exit_date=None, trade_date=None) -> dict:
     """P0-04：由买入价 + 预测分位 + 成本，构建「卖出/退出」决策（不能只有买入区间）。
 
     - take_profit_1 = P75（较乐观终点情景）；take_profit_2 = P90（高分位终点情景）——
@@ -484,11 +484,24 @@ def build_exit_plan(buy_price, quantiles, shares, cfg, stop_ref,
     plan["take_profit_1"] = (round(float(p75), 4) if not _bad_number(p75) else None)
     plan["take_profit_2"] = (round(float(p90), 4) if not _bad_number(p90) else None)
     plan["preferred_sell_price"] = (round(float(p50), 4) if not _bad_number(p50) else None)
+    # P0-04：time_exit_date 优先由交易日历按 horizon 推导（trade_date 作为锚点）
+    if time_exit_date is None and horizon_days is not None and trade_date is not None:
+        try:
+            from .. import trading_calendar as _tcal
+            _te = _tcal.next_trading_day(str(trade_date), int(horizon_days))
+            if _te:
+                time_exit_date = _te
+                plan["time_exit_date"] = _te
+        except Exception:
+            pass
     missing = []
     if plan["stop_loss_price"] is None: missing.append("stop_loss_price")
     if plan["preferred_sell_price"] is None: missing.append("preferred_sell_price(P50)")
     if plan["take_profit_1"] is None: missing.append("take_profit_1(P75)")
     if plan["take_profit_2"] is None: missing.append("take_profit_2(P90)")
+    # P0-04：没有明确 horizon 或 time_exit 时不得 ready（避免无持有期退出规则的"可执行"）
+    if horizon_days is None and not plan.get("time_exit_date"):
+        missing.append("horizon_or_time_exit")
     if missing:
         plan["reasons"] = ["missing:%s" % m for m in missing]
     else:

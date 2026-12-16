@@ -38,7 +38,7 @@ def _ce(**kw):
 
 # ---------------- P0-04：卖出/退出决策 ----------------
 def test_p0_04_exit_plan_ready():
-    r = F.solve_buy_range(**FEAS)
+    r = F.solve_buy_range(horizon_days=3, **FEAS)
     ep = r["exit_plan"]
     assert ep["status"] == "ready"
     assert ep["take_profit_1"] == 120.0            # P75
@@ -59,7 +59,7 @@ def test_p0_04_exit_plan_insufficient_without_p75_p90():
 
 def test_p0_04_build_exit_plan_direct():
     ep = F.build_exit_plan(100.0, {"p50": 110, "p75": 120, "p90": 130}, 1000,
-                           F.TradingCostConfig(), 95.0)
+                           F.TradingCostConfig(), 95.0, horizon_days=3)
     assert ep["status"] == "ready" and ep["take_profit_1"] == 120 and ep["take_profit_2"] == 130
     partial = F.build_exit_plan(100.0, {"p50": 110}, 1000, F.TradingCostConfig(), 95.0)
     assert partial["status"] == "insufficient_evidence"
