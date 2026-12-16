@@ -192,9 +192,38 @@ def _strict_vintage_evidence(dq):
     for a in ("data_snapshot_id", "content_hash", "fetched_at", "adjust_factor_version", "calendar_version_id"):
         if getattr(dq, a, None) in (None, ""):
             reasons.append("missing_%s" % a)
-    if not reasons:
-        return True, []
-    return False, ["historical_vintage_evidence_missing"] + reasons
+    if reasons:
+        return False, ["historical_vintage_evidence_missing"] + reasons
+    # P0-02：字段齐全时进一步做「内容级」校验，防止补几个非空字符串就冒充真实 Vintage。
+    import re as _re
+    ch = str(getattr(dq, "content_hash", "") or "")
+    if not _re.fullmatch(r"[0-9a-fA-F]{64}", ch):
+        reasons.append("content_hash_not_sha256_64hex")
+    fa = str(getattr(dq, "fetched_at", "") or "")
+    try:
+        _fdt = pd.Timestamp(fa)
+    except Exception:
+        _fdt = None
+    if _fdt is None:
+        reasons.append("fetched_at_unparseable")
+    vid = getattr(dq, "data_vintage_id", None)
+    vpub = getattr(dq, "vendor_published_at", None)
+    if vid in (None, ""):
+        reasons.append("missing_data_vintage_id")
+    if vpub in (None, ""):
+        reasons.append("missing_vendor_published_at")
+    else:
+        try:
+            _vdt = pd.Timestamp(vpub)
+        except Exception:
+            _vdt = None
+        if _vdt is None:
+            reasons.append("vendor_published_at_unparseable")
+        elif _fdt is not None and _vdt > _fdt:
+            reasons.append("vendor_published_after_fetched")
+    if reasons:
+        return False, ["historical_vintage_evidence_missing"] + reasons
+    return True, []
 
 
 def compute_horizon_prediction(df, code, name, base_index, hcfg, mode, dq):

@@ -246,14 +246,26 @@ def run():
         check("optional hmm 可用", (mout.get("hmm") or {}).get("available") is True)
     else:
         skip("optional hmm", "hmmlearn 未安装")
+    def _ml_primitive_ok(kind):
+        # P0-01/CI：用底层训练器(_fit->—_predict_targets)验证可选 ML 依赖真实可用，
+        # 不依赖 run_all_models(原始 DataFrame)（生产已 fail-closed，避免绕过 Strict PIT Gate）。
+        from app.prediction.models.machine_learning import gbdt as _gbdt
+        _m, _cc, _xp, _nt = _gbdt._fit(synth(n=400, seed=8), kind)
+        _tg, _qm = _gbdt._predict_targets(_m, _xp, _cc)
+        return (bool(_tg) and set(_tg.keys()) >= {"high", "low", "close"}
+                and all(("p10" in _tg[t] and "p90" in _tg[t]) for t in ("high", "low", "close")))
     if opt("lightgbm"):
-        check("optional lightgbm 可用", (mout.get("lightgbm") or {}).get("available") is True,
-              str((mout.get("lightgbm") or {}).get("error", "")))
+        try:
+            check("optional lightgbm 可用", _ml_primitive_ok("lightgbm"))
+        except Exception as _e:
+            check("optional lightgbm 可用", False, "%s: %s" % (type(_e).__name__, _e))
     else:
         skip("optional lightgbm", "lightgbm 未安装")
     if opt("xgboost"):
-        check("optional xgboost 可用", (mout.get("xgboost") or {}).get("available") is True,
-              str((mout.get("xgboost") or {}).get("error", "")))
+        try:
+            check("optional xgboost 可用", _ml_primitive_ok("xgboost"))
+        except Exception as _e:
+            check("optional xgboost 可用", False, "%s: %s" % (type(_e).__name__, _e))
     else:
         skip("optional xgboost", "xgboost 未安装")
     if has_all:

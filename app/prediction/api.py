@@ -10,7 +10,7 @@ import re
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from . import config, service, repository, models as models_mod
+from . import config, service, repository, models as models_mod, trading_calendar as tcal
 
 router = APIRouter(prefix="/api/prediction", tags=["prediction"])
 
@@ -173,16 +173,27 @@ def actuals(limit: int = 20):
             if asof not in dates:
                 rec.update(status="skipped", skip_reason="asof 不在行情日期内"); records.append(rec); continue
             i = dates.index(asof)
-            if i + 1 >= len(df):
-                rec.update(status="skipped", skip_reason="次日行情未出现"); records.append(rec); continue
+            # P1-03：用权威交易日历精确确定 T+1 目标交易日，不使用「下一条K线」替代
+            target_date = tcal.next_trading_day(asof, 1)
+            rec["target_date"] = target_date
+            if target_date is None:
+                rec.update(status="skipped", skip_reason="交易日历无法确定 T+1 目标交易日"); records.append(rec); continue
             # P1-01(5)：兑现行情也必须可信（东财前复权、非回退），否则拒绝写入
             if config.PREDICTION_REQUIRE_QFQ and (src != "eastmoney" or adj != "qfq" or fb):
                 rec.update(status="skipped",
                            skip_reason="实际行情来源不可信(%s/%s/fallback=%s)" % (src, adj, fb))
                 records.append(rec); continue
-            nxt = df.iloc[i + 1]
+            _date_to_idx = {d: _k for _k, d in enumerate(dates)}
+            ti = _date_to_idx.get(target_date)
+            if ti is None:
+                # P1-03：目标交易日为交易日但个股无该日K线 → 停牌/缺行情，不用更晚日期替代
+                _st = "suspended" if tcal.is_trading_day(target_date) else "missing_actual"
+                rec.update(status=_st,
+                           skip_reason="目标交易日 %s 无个股K线（停牌/缺行情），不使用更晚日期替代" % target_date)
+                records.append(rec); continue
+            nxt = df.iloc[ti]
             actual = {"high": float(nxt["high"]), "low": float(nxt["low"]), "close": float(nxt["close"])}
-            rec["actual"] = actual; rec["actual_date"] = dates[i + 1]
+            rec["actual"] = actual; rec["actual_date"] = target_date
             teval = {}
             for t in ("high", "low", "close"):
                 td = tgt.get(t) or {}
@@ -199,7 +210,7 @@ def actuals(limit: int = 20):
             lo80 = cc.get("interval_80") or [None, None]
             close_err = round(abs(pred_close - actual["close"]), 3) if pred_close is not None else None
             in80 = bool(lo80[0] is not None and lo80[0] <= actual["close"] <= lo80[1])
-            repository.upsert_actual(code, asof, p.get("id"), dates[i + 1], actual,
+            repository.upsert_actual(code, asof, p.get("id"), target_date, actual,
                                       pred_close, close_err, in80, interval_type="nominal_p10_p90")
             persisted += 1
         except Exception as e:
@@ -268,12 +279,19 @@ async def models_train(request: Request):
     codes, err = _validate_codes(body.get("codes"))
     if err:
         return JSONResponse(status_code=400, content={"ok": False, "error": err})
+    # P0-01：训练必须显式指定 training_cutoff（不再被静默忽略）；格式 YYYY-MM-DD
+    training_cutoff = body.get("training_cutoff")
+    if training_cutoff is not None:
+        training_cutoff = str(training_cutoff).strip()
+        import re as _re
+        if not _re.match(r"^\d{4}-\d{2}-\d{2}$", training_cutoff):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "training_cutoff 必须为 YYYY-MM-DD 格式"})
     try:
-        tid = service.start_train_task(codes)
+        tid = service.start_train_task(codes, training_cutoff=training_cutoff)
     except service.QueueFull as e:
         return JSONResponse(status_code=429, content={"ok": False, "error": str(e), "code": "queue_full"})
-    return {"ok": True, "task_id": tid, "codes": codes,
-            "note": "训练任务已提交：产物按(特征版本/data_asof/参数)版本化落盘，供后续预测复用（P2-08）"}
+    return {"ok": True, "task_id": tid, "codes": codes, "training_cutoff": training_cutoff,
+            "note": "训练任务已提交：必须显式指定 training_cutoff 且经 Strict PIT Gate 构建训练矩阵，产物版本化落盘供预测复用（P0-01/P2-08）"}
 
 
 @router.get("/models/artifacts")

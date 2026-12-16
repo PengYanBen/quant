@@ -235,9 +235,11 @@ def train_models(codes, training_cutoff=None):
     return {"codes": list(codes), "trained": out}
 
 
-def start_train_task(codes) -> str:
+def start_train_task(codes, training_cutoff=None) -> str:
+    """P0-01：透传 training_cutoff 到后台训练（缺省则在训练内部 fail-closed，不再静默忽略该参数）。"""
     codes = [str(c).strip() for c in (codes or []) if str(c).strip()]
-    return _enqueue("train", (",".join(sorted(codes)),), train_models, codes)
+    tc = (str(training_cutoff).strip() if training_cutoff not in (None, "") else None)
+    return _enqueue("train", (",".join(sorted(codes)), tc), train_models, codes, tc)
 
 
 def start_backtest_task(code, days=None, include_ml=False) -> str:

@@ -114,6 +114,51 @@ def cost_evidence_confirmed(ev) -> bool:
     return True
 
 
+def cost_evidence_binding(ev, cfg) -> tuple:
+    """P0-03：证据费率与实际计算所用 TradingCostConfig 逐项绑定校验。返回 (ok, issues)。
+
+    规则：证据中「提供了」的数值型成本字段必须与 cfg 完全一致；effective_date 必须存在。
+    证据未提供的字段不臆造（不参与绑定）。用于拒绝「证据对象与实际计费配置不一致」。
+    """
+    d = _ev_dict(ev)
+    if not d:
+        return False, ["no_cost_evidence"]
+    issues = []
+    if not str(d.get("effective_date") or "").strip():
+        issues.append("effective_date_missing")
+    for evk, cfgk in (("commission_rate", "commission_rate"), ("commission_min", "commission_min"),
+                      ("stamp_tax_rate", "stamp_tax_rate"), ("transfer_fee_rate", "transfer_fee_rate"),
+                      ("buy_slippage_rate", "buy_slippage_rate"), ("sell_slippage_rate", "sell_slippage_rate")):
+        v = d.get(evk)
+        if v is None:
+            continue
+        if _bad_number(v):
+            issues.append("invalid_%s" % evk); continue
+        cv = getattr(cfg, cfgk, None)
+        if cv is None or _bad_number(cv) or abs(float(v) - float(cv)) > 1e-12:
+            issues.append("mismatch_%s(evidence=%s,config=%s)" % (evk, v, cv))
+    return (len(issues) == 0), issues
+
+
+def market_rule_matches(ev, board, is_st, security_type="stock") -> tuple:
+    """P0-03：市场规则证据与「实际参与计算」的板块/ST/证券类型绑定校验。返回 (ok, issues)。"""
+    d = _ev_dict(ev)
+    if not market_rule_confirmed(ev):
+        return False, ["market_rule_evidence_missing"]
+    issues = []
+    if str(d.get("board") or "").strip().lower() != str(board or "").strip().lower():
+        issues.append("board_mismatch(evidence=%s,calc=%s)" % (d.get("board"), board))
+    st = str(d.get("st_status") or "").strip().lower()
+    if st:
+        ev_is_st = st in ("st", "*st", "yes", "true", "1")
+        if ev_is_st != bool(is_st):
+            issues.append("st_status_mismatch(evidence=%s,calc_is_st=%s)" % (d.get("st_status"), is_st))
+    ev_sec = str(d.get("security_type") or "").strip().lower()
+    if ev_sec and ev_sec != str(security_type or "").strip().lower():
+        issues.append("security_type_mismatch(evidence=%s,calc=%s)" % (d.get("security_type"), security_type))
+    return (len(issues) == 0), issues
+
+
 # ---------------- 校验 ----------------
 def _bad_number(x) -> bool:
     if x is None:
@@ -396,13 +441,53 @@ def _infeasible(reason, calc_mode=None, trace=None, price_limit_info=None, cfg=N
          "executable": False, "scenarios": None, "solve_trace": trace,
          "price_limit_info": price_limit_info, "cost_config_version": (cfg.version if cfg else None),
          "cost_status": (cfg.cost_status if cfg else None),
-         "order_size_status": order_size_status, "solver_status": solver_status, "reason": reason}
+         "order_size_status": order_size_status, "solver_status": solver_status, "reason": reason,
+         "exit_plan": None, "decision_status": "BLOCKED"}
     if extra:
         d.update(extra)
     return d
 
 
 _MAX_TICK_STEPS = 60000
+
+
+def build_exit_plan(buy_price, quantiles, shares, cfg, stop_ref,
+                    horizon_days=None, time_exit_date=None) -> dict:
+    """P0-04：由买入价 + 预测分位 + 成本，构建「卖出/退出」决策（不能只有买入区间）。
+
+    - take_profit_1 = P75（较乐观终点情景）；take_profit_2 = P90（高分位终点情景）——
+      它们是持有期「终点」情景目标价，不等于持有期间能触及的最高价，也不保证成交；
+    - preferred_sell_price = P50（预测终点中位数）；
+    - stop_loss_price = 求解器独立推导的 stop_ref（非用 P10 冒充）；
+    - breakeven_sell_price = 覆盖双边成本后的保本卖出价；
+    - 缺分位 → status=insufficient_evidence，绝不伪造推荐价。
+    """
+    p50 = quantiles.get("p50"); p75 = quantiles.get("p75"); p90 = quantiles.get("p90")
+    plan = {"horizon_days": horizon_days, "time_exit_date": time_exit_date,
+            "stop_loss_price": (round(float(stop_ref), 4) if not _bad_number(stop_ref) else None),
+            "take_profit_1": None, "take_profit_2": None, "preferred_sell_price": None,
+            "breakeven_sell_price": None, "status": "insufficient_evidence", "reasons": [],
+            "note": "P75/P90 为持有期终点乐观/高分位情景，非持有期间最高价；止盈目标不保证成交。"}
+    if shares and not _bad_number(buy_price) and int(shares) > 0:
+        b = order_buy_cost(int(shares), float(buy_price), cfg)
+        if b.get("valid"):
+            frac = (float(cfg.commission_rate) + float(cfg.stamp_tax_rate)
+                    + float(cfg.transfer_fee_rate) + float(_sell_slip(cfg)))
+            denom = int(shares) * max(1e-9, (1.0 - frac))
+            plan["breakeven_sell_price"] = round(b["total_cost"] / denom, 4)
+    plan["take_profit_1"] = (round(float(p75), 4) if not _bad_number(p75) else None)
+    plan["take_profit_2"] = (round(float(p90), 4) if not _bad_number(p90) else None)
+    plan["preferred_sell_price"] = (round(float(p50), 4) if not _bad_number(p50) else None)
+    missing = []
+    if plan["stop_loss_price"] is None: missing.append("stop_loss_price")
+    if plan["preferred_sell_price"] is None: missing.append("preferred_sell_price(P50)")
+    if plan["take_profit_1"] is None: missing.append("take_profit_1(P75)")
+    if plan["take_profit_2"] is None: missing.append("take_profit_2(P90)")
+    if missing:
+        plan["reasons"] = ["missing:%s" % m for m in missing]
+    else:
+        plan["status"] = "ready"
+    return plan
 
 
 def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=1.5,
@@ -441,6 +526,10 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
         lower = tick
     _market_rule_confirmed = market_rule_confirmed(market_rule_evidence)
     _cost_evidence_confirmed = cost_evidence_confirmed(cost_evidence)
+    # P0-03：把「证据对象」与「实际参与计算的规则/成本配置」绑定校验（拒绝只填字符串冒充证据）
+    _market_rule_ok, _market_rule_issues = market_rule_matches(market_rule_evidence, board, is_st, cfg.security_type)
+    _cost_binding_ok, _cost_binding_issues = (
+        cost_evidence_binding(cost_evidence, cfg) if _cost_evidence_confirmed else (False, ["cost_evidence_unconfirmed"]))
     price_limit_confirmed = (ref_src == "prev_close") and _market_rule_confirmed
     price_limit_info = {"prev_close": (None if _bad_number(prev_close) else float(prev_close)),
                         "limit_pct": limit_pct, "lower": round(lower, 4), "upper": round(upper, 4),
@@ -567,8 +656,12 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
         _exe_reasons.append("cost_status_not_verified(%s)" % cost_status)
     if not _market_rule_confirmed:
         _exe_reasons.append("market_rule_evidence_missing")
+    elif not _market_rule_ok:
+        _exe_reasons.append("market_rule_evidence_mismatch:%s" % ",".join(_market_rule_issues))
     if not _cost_evidence_confirmed:
         _exe_reasons.append("trading_cost_evidence_missing")
+    elif not _cost_binding_ok:
+        _exe_reasons.append("trading_cost_evidence_mismatch:%s" % ",".join(_cost_binding_issues))
     if buy_low is None:
         _exe_reasons.append("entry_lower_bound_not_established")
     if not verified:
@@ -578,7 +671,7 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
         and order_size_status in ("provided_shares", "provided_capital")
         and cost_status in _VERIFIED_COST_STATUS
         and price_limit_confirmed
-        and _cost_evidence_confirmed
+        and _market_rule_ok and _cost_evidence_confirmed and _cost_binding_ok
         and buy_low is not None
         and verified)
     sell = order_sell_proceeds(n, p50, cfg)
@@ -604,4 +697,6 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
             "sell_slippage": sell.get("slippage"), "fixed_fee": bc2.get("fixed"),
         },
         "scenarios": scenarios, "solve_trace": trace, "reason": entry_reason,
+        "exit_plan": build_exit_plan(buy_high, {"p50": p50, "p75": p75, "p90": p90}, n, cfg, st2["stop_ref"]),
+        "decision_status": ("READY" if executable else "ESTIMATE_ONLY"),
     }
