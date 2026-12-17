@@ -1,16 +1,16 @@
-"""增量13.8 · OOS 评估计算服务。
+"""增量13.8/13.9 · OOS 评估计算服务（P1-02：证据指纹 + 不可变/可重试）。
 
 基于真实 prediction_event 的服务器端预测分布 vs 成熟标签的实际行情，计算：
-- high/low/close MAE
-- P10/P25/P50/P75/P90 Pinball Loss（按目标）
-- 80% (P10-P90) / 50% (P25-P75) 覆盖率、80% 区间平均宽度
-- 路径 MAE / MFE（来自标签持有期路径，绝不用终点收益替代）
-- 终点收益 / 参考收益 / 可执行收益（严格分开，不混用）
+- high/low/close MAE；P10/25/50/75/90 Pinball；80%/50% 覆盖率；80% 区间宽度；
+- 路径 MAE/MFE（来自标签持有期路径，绝不用终点收益替代）；终点/参考/可执行收益严格分开。
 
-证据不足（validator 非 ELIGIBLE）→ 只落 BLOCKED 记录，不计算、不伪造。
+P1-02：
+- 每条记录计算 evidence_fingerprint（覆盖实际使用的预测分布/快照/标签内容/模型证据/计算版本）。
+- 幂等键含 evidence_fingerprint + calculation_version：同证据幂等、证据变化→新记录、旧记录保留。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 
 from .. import prediction_events as pe
@@ -64,18 +64,43 @@ def _metrics_from_distribution(dist, label):
     m["coverage_50"] = round(sum(cov50) / len(cov50), 4) if cov50 else None
     m["interval_width_80"] = round(sum(widths) / len(widths), 6) if widths else None
 
-    # 路径指标严格来自标签路径（P0-02 Task3：endpoint P10 != MAE；终点收益 != path MAE/MFE）
+    # 路径指标严格来自标签路径（endpoint P10 != MAE；终点收益 != path MAE/MFE）
     pmin = label.get("path_min_return_from_entry")
     pmax = label.get("path_max_return_from_entry")
     m["path_min_return"] = pmin
     m["path_max_return"] = pmax
-    m["path_mae"] = (abs(float(pmin)) if pmin is not None else None)
-    m["path_mfe"] = (float(pmax) if pmax is not None else None)
-    # 终点/参考/可执行收益严格分开（reference_return 不得冒充 executable_return）
+    # MAE = 最大不利变动（只取负向；pmin 为正说明无不利 → MAE=0，而不是把正收益当负风险）
+    m["path_mae"] = (max(0.0, -float(pmin)) if pmin is not None else None)
+    m["path_mfe"] = (max(0.0, float(pmax)) if pmax is not None else None)
     m["endpoint_return"] = label.get("target_return")
     m["reference_return"] = label.get("reference_return_from_anchor_close")
     m["executable_return"] = label.get("executable_return_from_next_open")
     return m
+
+
+def _evidence_fingerprint(prediction_event_id, event, label, model_info, calculation_version):
+    parts = {
+        "event_id": prediction_event_id,
+        "pred_dist": event.get("pred_distribution_json"),
+        "input_snap": event.get("input_data_snapshot_id"),
+        "feature_snap": event.get("feature_snapshot_id"),
+        "model_name": event.get("model_name"),
+        "model_version": event.get("model_version"),
+        "feature_version": event.get("feature_version"),
+        "calibration_version": event.get("calibration_version"),
+        "label_id": label.get("label_id"),
+        "label_status": label.get("label_status"),
+        "label_pdv": label.get("price_data_version"),
+        "label_available_at": label.get("label_available_at"),
+        "vendor_ev": label.get("vendor_evidence_id") or label.get("data_vintage_id"),
+        "actual": [label.get("target_high"), label.get("target_low"), label.get("target_close")],
+        "path": [label.get("path_min_return_from_entry"), label.get("path_max_return_from_entry")],
+        "train_cutoff": (model_info or {}).get("training_cutoff"),
+        "train_fp": (model_info or {}).get("training_dataset_fingerprint"),
+        "purpose": (model_info or {}).get("artifact_purpose"),
+        "calc": calculation_version,
+    }
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:32]
 
 
 def evaluate(prediction_event_id, label_id, *, expected_symbol=None, expected_horizon=None,
@@ -88,9 +113,14 @@ def evaluate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
     label = v.get("label") or {}
     mi = v.get("model_info") or {}
 
+    # P1-02：证据指纹（同证据幂等；证据变化→新记录）
+    fp = _evidence_fingerprint(prediction_event_id, event, label, mi, calculation_version)
+    attempt = "att-" + hashlib.sha256((fp + "|" + str(evaluator_version)).encode("utf-8")).hexdigest()[:16]
+    eid = repository.make_evaluation_id(prediction_event_id, label_id, evaluator_version, fp, calculation_version)
+
     rec = schemas.empty_record()
     rec.update({
-        "evaluation_id": repository.make_evaluation_id(prediction_event_id, label_id, evaluator_version),
+        "evaluation_id": eid,
         "prediction_event_id": prediction_event_id,
         "label_id": label_id,
         "symbol": event.get("symbol") or label.get("symbol"),
@@ -135,6 +165,9 @@ def evaluate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
             "training_cutoff": mi.get("training_cutoff"),
             "prediction_cutoff": event.get("prediction_cutoff"),
         }),
+        "evidence_fingerprint": fp,
+        "evaluation_attempt_id": attempt,
+        "evidence_revision": 1,
         "calculation_version": calculation_version,
         "evaluator_version": evaluator_version,
         "is_test_fixture": 1 if v.get("is_test_fixture") else 0,

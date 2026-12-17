@@ -1,9 +1,11 @@
-"""增量13.8 · OOS Evaluation 不可变持久化。
+"""增量13.8/13.9 · OOS Evaluation 不可变持久化（P1-02：证据指纹 + 可重试不可变记录）。
 
 表 `oos_evaluations`：
-- 不可变：只 INSERT，重复 (prediction_event_id, label_id, evaluator_version) 幂等返回既有记录，绝不覆盖。
-- 不同 evaluator_version → 不同 evaluation_id → 保留独立历史评估记录。
-- 数据库为 PREDICTION_DB_PATH（与预测库同库、独立表，测试用隔离临时库）。
+- 不可变：只 INSERT；幂等键 = (prediction_event_id, label_id, evaluator_version,
+  evidence_fingerprint, calculation_version)。同一证据指纹+版本重复执行幂等返回既有记录，绝不覆盖。
+- 证据变化（evidence_fingerprint 变）→ 新 evaluation_id → 产生新的独立记录，保留旧记录（含 BLOCKED 历史）。
+- 不同 evaluator_version / calculation_version → 独立历史。
+- 批评估运行记录表 `oos_eval_batch_runs`（批次可追溯）。
 """
 from __future__ import annotations
 
@@ -34,7 +36,6 @@ def _conn():
 
 
 def reset_for_tests():
-    """测试：切换 PREDICTION_DB_PATH 后清空已初始化缓存。"""
     _inited.clear()
 
 
@@ -52,10 +53,16 @@ def init_oos_tables():
                         c.execute("ALTER TABLE oos_evaluations ADD COLUMN %s %s" % (n, t))
                     except Exception:
                         pass
-            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_oos_eval "
-                      "ON oos_evaluations(prediction_event_id, label_id, evaluator_version)")
+            # P1-02：幂等键升级为包含 evidence_fingerprint + calculation_version（旧索引先删后建）
+            c.execute("DROP INDEX IF EXISTS uq_oos_eval")
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_oos_eval_v2 ON oos_evaluations("
+                      "prediction_event_id, label_id, evaluator_version, evidence_fingerprint, calculation_version)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_oos_sym_h ON oos_evaluations(symbol, horizon)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_oos_elig ON oos_evaluations(eligibility_status)")
+            # P1-01：批评估运行记录（可追溯）
+            c.execute("""CREATE TABLE IF NOT EXISTS oos_eval_batch_runs(
+                batch_id TEXT PRIMARY KEY, started_at REAL, finished_at REAL, status TEXT,
+                counts_json TEXT, note TEXT)""")
             c.commit()
         finally:
             c.close()
@@ -67,18 +74,21 @@ def _ensure():
         init_oos_tables()
 
 
-def make_evaluation_id(prediction_event_id, label_id, evaluator_version):
-    raw = "%s|%s|%s" % (prediction_event_id, label_id, evaluator_version)
+def make_evaluation_id(prediction_event_id, label_id, evaluator_version,
+                       evidence_fingerprint=None, calculation_version=None):
+    raw = "%s|%s|%s|%s|%s" % (prediction_event_id, label_id, evaluator_version,
+                              evidence_fingerprint or "", calculation_version or "")
     return "oos-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
 def save_evaluation(record: dict) -> dict:
-    """不可变插入：同 (event,label,evaluator_version) 幂等；返回库中实际记录。"""
+    """不可变插入：同幂等键返回既有记录；证据变 → 新记录。返回库中实际记录。"""
     _ensure()
     rec = dict(record)
     if not rec.get("evaluation_id"):
         rec["evaluation_id"] = make_evaluation_id(
-            rec.get("prediction_event_id"), rec.get("label_id"), rec.get("evaluator_version"))
+            rec.get("prediction_event_id"), rec.get("label_id"), rec.get("evaluator_version"),
+            rec.get("evidence_fingerprint"), rec.get("calculation_version"))
     if rec.get("created_at") is None:
         rec["created_at"] = time.time()
     cols = schemas.OOS_COLUMNS
@@ -157,3 +167,32 @@ def count(eligibility_status=None, include_fixtures=False):
             return int(c.execute(sql, tuple(args)).fetchone()[0])
         finally:
             c.close()
+
+
+# ---- 批评估运行记录（P1-01）----
+def save_batch_run(record: dict) -> dict:
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            c.execute("INSERT OR REPLACE INTO oos_eval_batch_runs"
+                      "(batch_id, started_at, finished_at, status, counts_json, note) "
+                      "VALUES(?,?,?,?,?,?)",
+                      (record.get("batch_id"), record.get("started_at"), record.get("finished_at"),
+                       record.get("status"), record.get("counts_json"), record.get("note")))
+            c.commit()
+        finally:
+            c.close()
+    return record
+
+
+def get_batch_run(batch_id: str):
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            r = c.execute("SELECT batch_id, started_at, finished_at, status, counts_json, note "
+                          "FROM oos_eval_batch_runs WHERE batch_id=?", (batch_id,)).fetchone()
+        finally:
+            c.close()
+    return dict(zip(["batch_id", "started_at", "finished_at", "status", "counts_json", "note"], r)) if r else None
