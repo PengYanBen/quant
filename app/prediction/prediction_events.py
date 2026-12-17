@@ -226,7 +226,7 @@ def get_prediction_event(event_id: str):
     return dict(zip(_EVENT_COLS, r)) if r else None
 
 
-def list_prediction_events(symbol=None, horizon=None, limit=100):
+def list_prediction_events(symbol=None, horizon=None, limit=100, offset=0):
     _ensure()
     where, args = [], []
     if symbol:
@@ -236,7 +236,7 @@ def list_prediction_events(symbol=None, horizon=None, limit=100):
     sql = "SELECT %s FROM prediction_events" % ",".join(_EVENT_COLS)
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY created_at DESC LIMIT ?"; args.append(int(limit))
+    sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"; args.append(int(limit)); args.append(int(offset))
     with _lock:
         c = _conn()
         try:

@@ -897,7 +897,7 @@ def save_multitarget_labels(labels) -> dict:
     return counts
 
 
-def list_multitarget_labels(symbol=None, horizon=None, status=None, limit=200000) -> list:
+def list_multitarget_labels(symbol=None, horizon=None, status=None, limit=200000, offset=0) -> list:
     _ensure()
     where, args = [], []
     if symbol:
@@ -907,10 +907,11 @@ def list_multitarget_labels(symbol=None, horizon=None, status=None, limit=200000
     if status:
         where.append("label_status=?"); args.append(str(status))
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    sql = ("SELECT %s FROM multitarget_labels%s ORDER BY symbol, anchor_date, horizon LIMIT ? OFFSET ?"
+           % (",".join(MTL_COLS), wsql))
     with _lock, _conn() as c:
-        rows = c.execute("SELECT %s FROM multitarget_labels%s ORDER BY symbol, anchor_date, horizon"
-                         % (",".join(MTL_COLS), wsql), args).fetchall()
-    return [dict(zip(MTL_COLS, r)) for r in rows[:int(limit)]]
+        rows = c.execute(sql, args + [int(limit), int(offset)]).fetchall()
+    return [dict(zip(MTL_COLS, r)) for r in rows]
 
 
 def get_multitarget_label(label_id):

@@ -233,6 +233,33 @@ def _strict_formal_model_checks(event, model_info, pred_cut, pcut_ok):
     return block, reject
 
 
+def _verify_input_snapshot(event, pred_cut, pcut_ok):
+    """P0-08：核验【预测输入快照】(event.input_data_snapshot_id)：若存在快照记录，
+    校验 symbol 一致 + 无未来数据泄漏（data_asof <= 预测日）。与标签快照分别核验、互不要求哈希相等。"""
+    issues = []
+    ds_id = str(event.get("input_data_snapshot_id") or "").strip()
+    if not ds_id:
+        return ["input_data_snapshot_id_missing"]
+    try:
+        dsm = ps.get_data_snapshot(ds_id)
+    except Exception:
+        dsm = None
+    if dsm is None:
+        return issues  # 无快照记录：由 feature_snapshot.source_data_snapshot_id 绑定兜底（不新增硬门禁）
+    if str(dsm.get("symbol") or "") != str(event.get("symbol") or ""):
+        issues.append("input_snapshot_symbol_mismatch")
+    data_asof = str(dsm.get("data_asof") or "")
+    pred_date = None
+    if pcut_ok and pred_cut is not None:
+        try:
+            pred_date = pred_cut.date().isoformat()
+        except Exception:
+            pred_date = None
+    if data_asof and pred_date and data_asof > pred_date:
+        issues.append("input_snapshot_future_data_leak(data_asof=%s>pred=%s)" % (data_asof, pred_date))
+    return issues
+
+
 def _verify_label_evidence_formal(label, event, pred_cut, pcut_ok):
     """P0-01 + P0-03：正式 OOS 必须从数据库重读标签证据并核验内容/时间关系。
 
@@ -261,11 +288,25 @@ def _verify_label_evidence_formal(label, event, pred_cut, pcut_ok):
     lc_evid = str(label.get("local_capture_evidence_id") or "").strip()
     ds_id = str(event.get("input_data_snapshot_id") or "").strip()
     pdv = label.get("price_data_version")
+    # P0-08：标签内容哈希必须对照【标签自身的实际 OHLC 快照】(label.snapshot_id)，
+    # 绝不能与【预测输入快照】(event.input_data_snapshot_id) 混为一谈（两者不要求哈希相等）。
+    label_snap_id = str(label.get("snapshot_id") or "").strip()
     try:
-        dsm = ps.get_data_snapshot(ds_id) if ds_id else None
+        label_snap = ps.get_data_snapshot(label_snap_id) if label_snap_id else None
     except Exception:
-        dsm = None
-    dsm_hash = (dsm or {}).get("content_hash")
+        label_snap = None
+    label_ref_hash = (label_snap or {}).get("content_hash")
+    if label_snap is not None:
+        if str(label_snap.get("symbol") or "") != str(label.get("symbol") or sym):
+            block.append("label_snapshot_symbol_mismatch")
+        if label_ref_hash and pdv and str(label_ref_hash) != str(pdv):
+            block.append("label_snapshot_content_hash_vs_price_data_version_mismatch")
+        if label.get("adjustment_version") and label_snap.get("adjust_factor_version") \
+                and str(label.get("adjustment_version")) != str(label_snap.get("adjust_factor_version")):
+            block.append("label_snapshot_adjustment_version_mismatch")
+        if label.get("provider") and label_snap.get("source") \
+                and str(label.get("provider")) != str(label_snap.get("source")):
+            block.append("label_snapshot_provider_mismatch")
 
     if not v_evid and not lc_evid:
         block.append("label_evidence_id_missing")
@@ -301,8 +342,8 @@ def _verify_label_evidence_formal(label, event, pred_cut, pcut_ok):
         if not vhash:
             block.append("vendor_evidence_content_hash_missing")
         else:
-            if dsm_hash and str(vhash) != str(dsm_hash):
-                block.append("vendor_evidence_content_hash_vs_snapshot_mismatch")
+            if label_ref_hash and str(vhash) != str(label_ref_hash):
+                block.append("vendor_evidence_content_hash_vs_label_snapshot_mismatch")
             if pdv and str(vhash) != str(pdv):
                 block.append("vendor_evidence_content_hash_vs_price_data_version_mismatch")
         if label.get("adjustment_version") and vv.get("adjust_factor_version") \
@@ -336,8 +377,8 @@ def _verify_label_evidence_formal(label, event, pred_cut, pcut_ok):
         if not lhash:
             block.append("local_capture_content_hash_missing")
         else:
-            if dsm_hash and str(lhash) != str(dsm_hash):
-                block.append("local_capture_content_hash_vs_snapshot_mismatch")
+            if label_ref_hash and str(lhash) != str(label_ref_hash):
+                block.append("local_capture_content_hash_vs_label_snapshot_mismatch")
             if pdv and str(lhash) != str(pdv):
                 block.append("local_capture_content_hash_vs_price_data_version_mismatch")
         cap_ok, _ = _strict_ts(lce.get("captured_at"))
@@ -478,6 +519,7 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
         _lb_block, _lb_reject = _verify_label_evidence_formal(label, event, pred_cut, pcut_ok)
         reasons_block.extend(_lb_block)
         reasons_reject.extend(_lb_reject)
+        reasons_block.extend(_verify_input_snapshot(event, pred_cut, pcut_ok))
 
     # 标签验证
     if str(label.get("label_status") or "") != "mature":
