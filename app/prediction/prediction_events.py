@@ -338,15 +338,98 @@ def resolve_vendor_evidence(event):
     return (len(issues) == 0), issues, ref
 
 
+def _db_strict_pit(event):
+    """P0-01：从 DB 持久化证据重算「严格 PIT」，返回 (ok, issues, meta)。
+
+    严格 PIT 必要条件（缺一即不通过，绝不从事件 JSON 自报字段取信）：
+      1) input_data_snapshot / feature_snapshot 在 DB 存在，且 feature 绑定该 data snapshot；
+      2) source_record_id 指向一条 vendor_vintage_evidence（不是 local_capture）记录；
+      3) 该证据 verified、verified_at 非空、provider/symbol/dataset 与事件一致、
+         content_hash 与 data snapshot 的 content_hash 一致；
+      4) 该证据 vendor_published_at 不晚于 prediction_cutoff；
+      5) 用 DB 的 vendor_published_at 重新做时间分类必须为 strict_pit_pass。
+    local_capture 证据单独永不升级为 strict（至多 forward_observed）。
+    """
+    from . import phase1_store as ps
+    issues = []
+    dsid = event.get("input_data_snapshot_id")
+    fid = event.get("feature_snapshot_id")
+    src = event.get("source_record_id")
+    sym = event.get("symbol")
+    vendor = event.get("vendor")
+    dsm = ps.get_data_snapshot(dsid) if dsid else None
+    if not dsm:
+        issues.append("data_snapshot_not_found(%s)" % dsid)
+    fs = ps.get_feature_snapshot(fid) if fid else None
+    if not fs:
+        issues.append("feature_snapshot_not_found(%s)" % fid)
+    elif str(fs.get("source_data_snapshot_id") or "") != str(dsid or ""):
+        issues.append("feature_snapshot_source_mismatch")
+    if not src:
+        issues.append("source_record_id_missing")
+        return False, issues, {}
+    vv = ps.get_vendor_vintage_evidence(vendor, "ohlcv", sym, src) if vendor else None
+    if not vv:
+        lce = ps.get_local_capture_evidence(evidence_id=src)
+        if lce:
+            issues.append("only_local_capture_evidence_no_vendor_publish_time")
+        else:
+            issues.append("vendor_vintage_evidence_not_found(source_record_id=%s)" % src)
+        return False, issues, {}
+    if str(vv.get("verification_status") or "").lower() != "verified":
+        issues.append("vendor_evidence_not_verified(%s)" % vv.get("verification_status"))
+    if not vv.get("verified_at"):
+        issues.append("vendor_verified_at_missing")
+    if str(vv.get("provider") or "") != str(vendor or ""):
+        issues.append("vendor_provider_mismatch")
+    if str(vv.get("symbol") or "") != str(sym or ""):
+        issues.append("vendor_symbol_mismatch")
+    if str(vv.get("dataset") or "") != "ohlcv":
+        issues.append("vendor_dataset_mismatch")
+    dsm_hash = (dsm or {}).get("content_hash")
+    vhash = vv.get("content_hash")
+    if not vhash:
+        issues.append("vendor_content_hash_missing")
+    elif dsm_hash and str(vhash) != str(dsm_hash):
+        issues.append("vendor_content_hash_mismatch")
+    vpub_raw = vv.get("vendor_published_at")
+    vpub = _aware(vpub_raw)
+    cutoff = _aware(event.get("prediction_cutoff"))
+    if vpub is None:
+        issues.append("vendor_published_at_missing")
+    elif cutoff is not None and vpub > cutoff:
+        issues.append("vendor_published_after_cutoff")
+    if vpub is not None:
+        reclass = classify_pit_status(
+            data_as_of=event.get("data_as_of"), first_observed_at=event.get("first_observed_at"),
+            vendor_published_at=vpub_raw, fetched_at=event.get("data_fetched_at"),
+            prediction_cutoff=event.get("prediction_cutoff"),
+            feature_available_at=event.get("feature_available_at"),
+            has_trusted_publish_time=True, local_hash_verified=None)
+        if reclass != PIT_STRICT:
+            issues.append("pit_reclassify_not_strict(%s)" % reclass)
+    ok = (len(issues) == 0)
+    meta = {"evidence_type": "vendor_vintage", "data_vintage_id": src,
+            "vendor_published_at": vpub_raw, "evidence_ok": ok}
+    return ok, issues, meta
+
+
 def validate_event_for_formal(event, expected=None, require_vendor_evidence=False,
-                              require_distribution=False) -> tuple:
+                              require_distribution=False, require_db_strict_pit=False) -> tuple:
     """正式验证：重算 PIT + 快照/绑定/时间 + (可选)供应商证据核验 + (可选)分布存在。返回 (ok, issues)。"""
     if not event:
         return False, ["prediction_event_missing"]
     issues = []
-    recomputed = compute_pit_status(_evidence_of(event))
-    if recomputed != PIT_STRICT:
-        issues.append("pit_not_strict_recomputed(%s)" % recomputed)
+    if require_db_strict_pit:
+        # P0-01：严格 PIT 只能由 DB 中持久化、已验证的 vendor vintage 证据重算，
+        # 绝不信任事件 JSON 自报的 trusted_publish_time / verified / 本地 hash。
+        _db_ok, _db_issues, _db_meta = _db_strict_pit(event)
+        if not _db_ok:
+            issues.append("pit_not_strict_from_db(%s)" % ",".join(_db_issues))
+    else:
+        recomputed = compute_pit_status(_evidence_of(event))
+        if recomputed != PIT_STRICT:
+            issues.append("pit_not_strict_recomputed(%s)" % recomputed)
     if not str(event.get("input_data_snapshot_id") or "").strip():
         issues.append("input_data_snapshot_missing")
     if not str(event.get("feature_snapshot_id") or "").strip():

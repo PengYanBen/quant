@@ -365,7 +365,7 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
                         "feature_version": per_horizon[h].get("feature_version")}
             ok_ev, issues = pev.validate_event_for_formal(
                 ev, expected=expected, require_vendor_evidence=require_vendor_evidence,
-                require_distribution=server_bound)
+                require_distribution=server_bound, require_db_strict_pit=bool(server_bound))
             gate_report[h] = {"event_ok": ok_ev, "issues": issues,
                               "prediction_event_id": (ev or {}).get("prediction_event_id")}
             if not ok_ev:
