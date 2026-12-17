@@ -223,6 +223,10 @@ def _record_events(out, code, ctx, started):
                                         component_ids=(_art_ids if mkey == "ensemble" else None))
         if _art and _art.get("model_artifact_id"):
             _art_ids[mkey] = _art["model_artifact_id"]
+        # P1-02：登记审计字段持久化到事件（失败不阻断预测，但缺 artifact_id 会阻断正式 OOS）
+        _reg_status = "registered" if (_art and _art.get("model_artifact_id")) else "failed"
+        _reg_error = None if _reg_status == "registered" else "artifact_registration_failed"
+        _reg_attempted_at = timeutil.now_iso()
         try:
             ev = _pe.create_prediction_event(
                 symbol=code, horizon=horizon,
@@ -235,12 +239,17 @@ def _record_events(out, code, ctx, started):
                 prediction_cutoff=ctx.get("prediction_cutoff"), prediction_status=event_status.DEFAULT_PRODUCED_STATUS,
                 pit_evidence=evidence, prediction_snapshot_id=ctx.get("prediction_snapshot_id"),
                 pred_distribution=dist,
-                model_artifact_id=(_art.get("model_artifact_id") if _art else None))
+                model_artifact_id=(_art.get("model_artifact_id") if _art else None),
+                artifact_registration_status=_reg_status,
+                artifact_registration_error=_reg_error,
+                registration_attempted_at=_reg_attempted_at)
             created.append({"model": mkey, "prediction_event_id": ev["prediction_event_id"],
                             "pit_status": ev["pit_status"], "model_version": mv,
                             "has_distribution": bool(dist),
                             "model_artifact_id": (_art.get("model_artifact_id") if _art else None),
-                            "artifact_registration_status": ("registered" if _art else "failed")})
+                            "artifact_registration_status": _reg_status,
+                            "artifact_registration_error": _reg_error,
+                            "registration_attempted_at": _reg_attempted_at})
         except Exception as e:  # noqa
             created.append({"model": mkey, "error": "%s: %s" % (type(e).__name__, str(e)[:200])})
     return created

@@ -220,7 +220,9 @@ def _normalize_ohlcv(symbol, df):
 def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today=None,
                                snapshot_id=None, calc_version=MT_CALC_VERSION, calendar_version=None,
                                provider=None, dataset=None, data_vintage_id=None, vendor_evidence_id=None,
-                               local_capture_evidence_id=None):
+                               local_capture_evidence_id=None, vendor_published_at=None,
+                               label_observed_at=None, label_availability_source=None,
+                               content_hash=None, evidence_verification_status=None):
     """生成多目标标签：目标日 OHLC（T+N，交易日历）+ 持有期路径 max/min。
 
     Task F（增量10）：
@@ -359,6 +361,24 @@ def compute_multitarget_labels(symbol, df, anchor_dates, horizon_ids=None, today
                 label_available_at=_close_ts(target),
             )
             out.append(rec)
+    # P0-02：若调用方提供了真实证据时间（vendor 发布时间 / 本地采集观测时间），
+    # 以真实可用时间替代固定 15:00（仅 mature/pending），并写入证据关联字段（绝不臆造）。
+    for _r in out:
+        if _r.get("label_status") in (MATURE, PENDING):
+            if vendor_published_at is not None:
+                _r["vendor_published_at"] = vendor_published_at
+            if label_observed_at is not None:
+                _r["label_observed_at"] = label_observed_at
+            if content_hash is not None:
+                _r["content_hash"] = content_hash
+            if evidence_verification_status is not None:
+                _r["evidence_verification_status"] = evidence_verification_status
+            if label_availability_source is not None:
+                _r["label_availability_source"] = label_availability_source
+                if label_availability_source == "vendor_published_at" and vendor_published_at is not None:
+                    _r["label_available_at"] = vendor_published_at
+                elif label_availability_source == "local_capture_observed" and label_observed_at is not None:
+                    _r["label_available_at"] = label_observed_at
     return out
 
 

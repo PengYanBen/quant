@@ -130,14 +130,14 @@ def test_batch_pairs_eligible_idempotent(tmpdb, monkeypatch):
     ev = _event(prediction_event_id="pe-1", data_as_of="2026-06-01")
     lb = _label(label_id="lb-1", anchor_date="2026-06-01")
     _install_batch(monkeypatch, [ev], [lb])
-    run = batch_evaluation_service.run_batch_evaluation(
-        model_info_resolver=lambda e, l: _mi(), fixture_mode=True)
+    run = batch_evaluation_service.run_batch_evaluation_isolated_for_tests(
+        model_info_resolver=lambda e, l: _mi())
     assert run["discovered"] == 1 and run["processed"] == 1 and run["eligible"] == 1
     assert oosrepo.get_batch_run(run["batch_id"]) is not None
     n1 = oosrepo.count(include_fixtures=True)
     # 重复调度幂等：同证据不产生新记录
-    run2 = batch_evaluation_service.run_batch_evaluation(
-        model_info_resolver=lambda e, l: _mi(), fixture_mode=True)
+    run2 = batch_evaluation_service.run_batch_evaluation_isolated_for_tests(
+        model_info_resolver=lambda e, l: _mi())
     assert oosrepo.count(include_fixtures=True) == n1
 
 
@@ -145,7 +145,7 @@ def test_batch_default_no_artifact_blocked(tmpdb, monkeypatch):
     ev = _event(prediction_event_id="pe-2", data_as_of="2026-06-01")
     lb = _label(label_id="lb-2", anchor_date="2026-06-01")
     _install_batch(monkeypatch, [ev], [lb])
-    run = batch_evaluation_service.run_batch_evaluation(fixture_mode=True)  # 无 resolver → 无产物溯源
+    run = batch_evaluation_service.run_batch_evaluation_isolated_for_tests()  # 无 resolver → 无产物溯源
     assert run["discovered"] == 1 and run["processed"] == 1
     assert run["blocked"] >= 1  # artifact_purpose 缺失等 → BLOCKED（诚实）
 
@@ -154,5 +154,5 @@ def test_batch_no_pair_when_date_mismatch(tmpdb, monkeypatch):
     ev = _event(prediction_event_id="pe-3", data_as_of="2026-06-09")
     lb = _label(label_id="lb-3", anchor_date="2026-06-01")  # 日期不匹配
     _install_batch(monkeypatch, [ev], [lb])
-    run = batch_evaluation_service.run_batch_evaluation(fixture_mode=True)
+    run = batch_evaluation_service.run_batch_evaluation_isolated_for_tests()
     assert run["discovered"] == 0 and run["processed"] == 0

@@ -133,16 +133,20 @@ def register_artifact(**kw) -> dict:
     with _lock:
         c = _conn()
         try:
-            row = c.execute("SELECT artifact_content_hash FROM model_artifacts WHERE model_artifact_id=?",
-                            (aid,)).fetchone()
-            if row is not None:
-                existing_hash = row[0]
-                if existing_hash and existing_hash != rec["artifact_content_hash"]:
+            fullrow = c.execute("SELECT %s FROM model_artifacts WHERE model_artifact_id=?"
+                                % ",".join(_COLUMNS), (aid,)).fetchone()
+            if fullrow is not None:
+                existing = dict(zip(_COLUMNS, fullrow))
+                existing_hash = str(existing.get("artifact_content_hash") or "").strip()
+                if not existing_hash:
+                    # P1-01：旧记录哈希为空 → 从现有字段重建后比对；内容不同即冲突（历史产物不可覆盖）
+                    existing_hash = rebuild_content_hash(existing)
+                    if existing_hash and existing_hash != rec["artifact_content_hash"]:
+                        raise ArtifactConflictError("artifact_content_conflict_legacy(%s)" % aid)
+                elif existing_hash != rec["artifact_content_hash"]:
                     raise ArtifactConflictError("artifact_content_conflict(%s)" % aid)
-                # 幂等：返回既有记录
-                full = c.execute("SELECT %s FROM model_artifacts WHERE model_artifact_id=?"
-                                 % ",".join(_COLUMNS), (aid,)).fetchone()
-                return dict(zip(_COLUMNS, full))
+                # 幂等：返回既有记录（不覆盖历史）
+                return existing
             if rec.get("created_at") is None:
                 rec["created_at"] = time.time()
             c.execute("INSERT INTO model_artifacts(%s) VALUES(%s)"
@@ -168,6 +172,33 @@ def get_artifact(model_artifact_id):
         finally:
             c.close()
     return dict(zip(_COLUMNS, row)) if row else None
+
+
+def rebuild_content_hash(rec) -> str:
+    """P1-01：从数据库现有字段重建 artifact_content_hash（排除 id/hash/created）。"""
+    try:
+        return make_content_hash(**dict(rec or {}))
+    except Exception:
+        return None
+
+
+def resolve_artifact_hash_status(art):
+    """P1-01：返回 (status, hash)。
+
+    - 有哈希 → ("ok", hash)。
+    - 哈希为空：若关键字段齐全可重建 → ("rebuilt", rebuilt_hash)；否则 ("legacy_unverified", None)。
+    legacy_unverified 不得进入正式 OOS（由 validator 阻断）。
+    """
+    if art is None:
+        return "missing", None
+    h = str(art.get("artifact_content_hash") or "").strip()
+    if h:
+        return "ok", h
+    rebuilt = rebuild_content_hash(art)
+    require = ("model_name", "model_version", "model_type", "artifact_purpose")
+    if rebuilt and all(str(art.get(k) or "").strip() for k in require):
+        return "rebuilt", rebuilt
+    return "legacy_unverified", None
 
 
 def is_valid_status(s) -> bool:

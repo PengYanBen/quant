@@ -71,11 +71,11 @@ def discover_pairs(symbols=None, horizons=None, max_pairs=2000):
     return pairs
 
 
-def run_batch_evaluation(symbols=None, horizons=None,
-                         evaluator_version=schemas.EVALUATOR_VERSION,
-                         calculation_version=schemas.CALCULATION_VERSION,
-                         fixture_mode=False, model_info_resolver=None, max_pairs=2000):
-    """执行一次批量 OOS 评估。返回批次摘要；逐对幂等（同证据不重复落库）。"""
+def _run_batch_evaluation_impl(symbols=None, horizons=None,
+                               evaluator_version=schemas.EVALUATOR_VERSION,
+                               calculation_version=schemas.CALCULATION_VERSION,
+                               fixture_mode=False, model_info_resolver=None, max_pairs=2000):
+    """内部实现：可携带 fixture_mode。生产入口见 run_batch_evaluation（强制 False）。"""
     batch_id = "batch-" + uuid.uuid4().hex[:16]
     started = time.time()
     counts = {"discovered": 0, "processed": 0, "eligible": 0, "blocked": 0,
@@ -124,3 +124,30 @@ def run_batch_evaluation(symbols=None, horizons=None,
     return {"batch_id": batch_id, "status": status, "started_at": started, "finished_at": finished,
             "evaluator_version": evaluator_version, "calculation_version": calculation_version,
             **counts, "results": results}
+
+
+# ==================== P0-06：生产 / 测试入口隔离 ====================
+def run_batch_evaluation(symbols=None, horizons=None,
+                         evaluator_version=schemas.EVALUATOR_VERSION,
+                         calculation_version=schemas.CALCULATION_VERSION,
+                         model_info_resolver=None, max_pairs=2000):
+    """生产批量评估入口（P0-06）：**固定 fixture_mode=False**。
+
+    调用方无法通过任何参数把正式评估切换成 fixture 模式；fixture 只能经明确隔离的
+    测试入口 run_batch_evaluation_isolated_for_tests 启用。
+    """
+    return _run_batch_evaluation_impl(
+        symbols=symbols, horizons=horizons, evaluator_version=evaluator_version,
+        calculation_version=calculation_version, fixture_mode=False,
+        model_info_resolver=model_info_resolver, max_pairs=max_pairs)
+
+
+def run_batch_evaluation_isolated_for_tests(symbols=None, horizons=None,
+                                            evaluator_version=schemas.EVALUATOR_VERSION,
+                                            calculation_version=schemas.CALCULATION_VERSION,
+                                            model_info_resolver=None, max_pairs=2000):
+    """**仅测试隔离入口**：fixture_mode=True（产出 is_test_fixture=1）。生产代码不得调用。"""
+    return _run_batch_evaluation_impl(
+        symbols=symbols, horizons=horizons, evaluator_version=evaluator_version,
+        calculation_version=calculation_version, fixture_mode=True,
+        model_info_resolver=model_info_resolver, max_pairs=max_pairs)

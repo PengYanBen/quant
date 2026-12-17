@@ -33,6 +33,9 @@ def _label(**over):
          "target_return": 0.02, "reference_return_from_anchor_close": 0.02,
          "executable_return_from_next_open": 0.018, "vendor_evidence_id": "vv1",
          "snapshot_id": "ds1", "price_data_version": "pdv1", "provider": "eastmoney",
+         "dataset": "ohlcv", "data_vintage_id": "vint1", "content_hash": "pdv1",
+         "vendor_published_at": "2026-06-02T15:00:00+08:00",
+         "label_observed_at": "2026-06-02T15:05:00+08:00",
          "label_available_at": "2026-06-02T15:00:00+08:00", "label_availability_source": "vendor_published_at"}
     l.update(over)
     return l
@@ -85,6 +88,19 @@ def tmpdb(tmp_path, monkeypatch):
     monkeypatch.setattr(pe, "classify_evidence_mode", lambda e: {"mode": "STRICT_PIT", "issues": []})
     monkeypatch.setattr(ps, "get_multitarget_label", lambda lid: _label() if lid == "lb-1" else None)
     monkeypatch.setattr(ps, "get_feature_snapshot", lambda sid: _fs() if sid == "fs1" else None)
+    # 14.0c P0-01：正式 OOS 需从数据库重读真实且已验证的 vendor 证据；happy-path 夹具需提供真实证据行
+    if hasattr(ps, "_inited"):
+        try:
+            ps._inited[0] = False
+        except Exception:
+            pass
+    ps.init_phase1_tables()
+    ps.save_vendor_vintage_evidence({
+        "evidence_id": "vv1", "provider": "eastmoney", "dataset": "ohlcv", "symbol": "600000",
+        "data_vintage_id": "vint1", "vendor_published_at": "2026-06-02T15:00:00+08:00",
+        "content_hash": "pdv1", "source": "vendor_api", "adjust_method": "qfq",
+        "adjust_factor_version": "qfq_v1", "schema_version": "v1",
+        "verification_status": "verified", "verified_at": "2026-06-02T15:00:00+08:00"})
     yield
     mar.reset_for_tests()
 

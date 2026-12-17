@@ -68,6 +68,9 @@ def _resolve_model_evidence(event, model_info, require_artifact_provenance):
         if not art:
             block.append("model_artifact_not_found(%s)" % aid)
             return {}, block, reject
+        _hash_status, _resolved_hash = mar.resolve_artifact_hash_status(art)
+        if _hash_status == "legacy_unverified":
+            block.append("artifact_content_hash_legacy_unverified(%s)" % aid)
         if str(art.get("model_name") or "") != str(event.get("model_name") or ""):
             reject.append("artifact_model_name_mismatch(%s!=%s)"
                           % (art.get("model_name"), event.get("model_name")))
@@ -90,7 +93,7 @@ def _resolve_model_evidence(event, model_info, require_artifact_provenance):
             "feature_version": art.get("feature_version"),
             "feature_schema_version": art.get("feature_schema_version"),
             "artifact_purpose": art.get("artifact_purpose"),
-            "artifact_content_hash": art.get("artifact_content_hash"),
+            "artifact_content_hash": (_resolved_hash or art.get("artifact_content_hash")),
             "training_cutoff": art.get("training_cutoff"),
             "training_dataset_fingerprint": art.get("training_dataset_fingerprint"),
             "training_data_available_at": art.get("training_data_available_at"),
@@ -113,7 +116,11 @@ def _resolve_model_evidence(event, model_info, require_artifact_provenance):
 
 
 def _verify_feature_snapshot(event, model_info):
-    """P0-04：从服务端 Feature Snapshot 核验 特征版本/Schema/来源数据快照绑定。"""
+    """P0-04：从服务端 Feature Snapshot 核验 特征版本/Schema/来源数据快照绑定。
+
+    14.0c：Feature Snapshot 的 feature_version / feature_schema_version **必须存在**（NULL→BLOCK），
+    并显式要求 event/artifact/snapshot 三者版本与 schema 完全一致；禁止因 snapshot 字段为空而跳过比较。
+    """
     issues = []
     fid = str(event.get("feature_snapshot_id") or "").strip()
     if not fid:
@@ -125,20 +132,29 @@ def _verify_feature_snapshot(event, model_info):
         issues.append("feature_snapshot_symbol_mismatch")
     if str(fs.get("source_data_snapshot_id") or "") != str(event.get("input_data_snapshot_id") or ""):
         issues.append("feature_snapshot_source_data_mismatch")
-    efv = event.get("feature_version")
-    sfv = fs.get("feature_version")
-    if not str(efv or "").strip():
+
+    efv = str(event.get("feature_version") or "").strip()
+    sfv = str(fs.get("feature_version") or "").strip()
+    art_fv = str(model_info.get("feature_version") or "").strip()
+    art_fsv = str(model_info.get("feature_schema_version") or "").strip()
+    sfsv = str(fs.get("feature_schema_version") or "").strip()
+
+    if not efv:
         issues.append("event_feature_version_missing")
-    elif sfv and str(efv) != str(sfv):
-        issues.append("feature_version_mismatch(event=%s,snapshot=%s)" % (efv, sfv))
-    art_fv = model_info.get("feature_version")
-    if art_fv and sfv and str(art_fv) != str(sfv):
-        issues.append("artifact_feature_version_vs_snapshot_mismatch")
-    art_fsv = model_info.get("feature_schema_version")
-    sfsv = fs.get("feature_schema_version")
-    if not str(art_fsv or "").strip():
+    if not sfv:
+        issues.append("feature_snapshot_feature_version_null")
+    if not art_fv:
+        issues.append("artifact_feature_version_missing")
+    if not sfsv:
+        issues.append("feature_snapshot_feature_schema_version_null")
+    if not art_fsv:
         issues.append("artifact_feature_schema_version_missing")
-    elif sfsv and str(art_fsv) != str(sfsv):
+
+    if efv and sfv and efv != sfv:
+        issues.append("feature_version_mismatch(event=%s,snapshot=%s)" % (efv, sfv))
+    if art_fv and sfv and art_fv != sfv:
+        issues.append("artifact_feature_version_vs_snapshot_mismatch")
+    if art_fsv and sfsv and art_fsv != sfsv:
         issues.append("feature_schema_version_mismatch(artifact=%s,snapshot=%s)" % (art_fsv, sfsv))
     return issues
 
@@ -173,7 +189,9 @@ def _strict_formal_model_checks(event, model_info, pred_cut, pcut_ok):
             reject.append("model_training_cutoff_not_before_prediction(%s>=%s)"
                           % (tc, event.get("prediction_cutoff")))
         tda = model_info.get("training_data_available_at")
-        if tda:
+        if not tda:
+            block.append("model_training_data_available_at_missing")
+        else:
             tda_ok, tda_dt = _strict_ts(tda)
             if not tda_ok:
                 block.append("training_data_available_at_unparseable_or_naive(%s)" % tda)
@@ -194,8 +212,14 @@ def _strict_formal_model_checks(event, model_info, pred_cut, pcut_ok):
             block.append("ensemble_components_missing")
         else:
             for cid in vals:
-                if not mar.get_artifact(cid):
+                cart = mar.get_artifact(cid)
+                if not cart:
                     block.append("ensemble_component_not_found(%s)" % cid)
+                    continue
+                if not mar.is_valid_status(cart.get("status")):
+                    block.append("ensemble_component_status_invalid(%s=%s)" % (cid, cart.get("status")))
+                if str(cart.get("artifact_purpose") or "").strip().lower() != "production":
+                    block.append("ensemble_component_not_production(%s=%s)" % (cid, cart.get("artifact_purpose")))
         if not str(model_info.get("weights_version") or "").strip():
             block.append("ensemble_weights_version_missing")
         if not str(model_info.get("weights_hash") or "").strip():
@@ -206,6 +230,123 @@ def _strict_formal_model_checks(event, model_info, pred_cut, pcut_ok):
         block.append("model_type_missing_or_unknown(%s)" % model_info.get("model_type"))
 
     block.extend(_verify_feature_snapshot(event, model_info))
+    return block, reject
+
+
+def _verify_label_evidence_formal(label, event, pred_cut, pcut_ok):
+    """P0-01 + P0-03：正式 OOS 必须从数据库重读标签证据并核验内容/时间关系。
+
+    - vendor_vintage：get_vendor_vintage_evidence 重读，核验 verified / 字段匹配 / content_hash 与行情快照一致 /
+      vendor_published_at<=label_available_at。
+    - local_capture：get_local_capture_evidence + verify_local_capture_evidence 重算，核验字段/哈希/时间。
+    - label_observed_at 必填且 > prediction_cutoff；label_available_at > prediction_cutoff。
+    绝不使用 label JSON 自报 content_hash 作为权威；绝不把 Local Capture 当 STRICT_PIT 的 vendor 发布时间。
+    """
+    block, reject = [], []
+    sym = str(event.get("symbol") or "")
+    lat = label.get("label_available_at")
+    lat_ok, lat_dt = _strict_ts(lat)
+
+    lob = label.get("label_observed_at")
+    lob_ok, lob_dt = _strict_ts(lob)
+    if not lob:
+        block.append("label_observed_at_missing")
+    elif not lob_ok:
+        block.append("label_observed_at_unparseable_or_naive(%s)" % lob)
+    elif pcut_ok and lob_dt <= pred_cut:
+        reject.append("label_observed_not_after_prediction_cutoff")
+
+    src = str(label.get("label_availability_source") or "")
+    v_evid = str(label.get("vendor_evidence_id") or "").strip()
+    lc_evid = str(label.get("local_capture_evidence_id") or "").strip()
+    ds_id = str(event.get("input_data_snapshot_id") or "").strip()
+    pdv = label.get("price_data_version")
+    try:
+        dsm = ps.get_data_snapshot(ds_id) if ds_id else None
+    except Exception:
+        dsm = None
+    dsm_hash = (dsm or {}).get("content_hash")
+
+    if not v_evid and not lc_evid:
+        block.append("label_evidence_id_missing")
+        return block, reject
+
+    use_vendor = (src == "vendor_published_at") or (bool(v_evid) and not lc_evid)
+    if use_vendor:
+        provider = label.get("provider")
+        dataset = label.get("dataset")
+        data_vintage_id = str(label.get("data_vintage_id") or "").strip()
+        vv = None
+        try:
+            if provider and dataset and sym and data_vintage_id:
+                vv = ps.get_vendor_vintage_evidence(provider, dataset, sym, data_vintage_id)
+        except Exception:
+            vv = None
+        if not vv:
+            block.append("vendor_evidence_db_missing")
+            return block, reject
+        if str(vv.get("evidence_id") or "") != v_evid:
+            block.append("vendor_evidence_id_mismatch")
+        if str(vv.get("verification_status") or "").lower() != "verified":
+            block.append("vendor_evidence_not_verified(%s)" % vv.get("verification_status"))
+        if not vv.get("verified_at"):
+            block.append("vendor_evidence_verified_at_missing")
+        if str(vv.get("symbol") or "") != sym:
+            block.append("vendor_evidence_symbol_mismatch")
+        if provider and str(vv.get("provider") or "") != str(provider):
+            block.append("vendor_evidence_provider_mismatch")
+        if dataset and str(vv.get("dataset") or "") != str(dataset):
+            block.append("vendor_evidence_dataset_mismatch")
+        vhash = vv.get("content_hash")
+        if not vhash:
+            block.append("vendor_evidence_content_hash_missing")
+        else:
+            if dsm_hash and str(vhash) != str(dsm_hash):
+                block.append("vendor_evidence_content_hash_vs_snapshot_mismatch")
+            if pdv and str(vhash) != str(pdv):
+                block.append("vendor_evidence_content_hash_vs_price_data_version_mismatch")
+        if label.get("adjustment_version") and vv.get("adjust_factor_version") \
+                and str(label.get("adjustment_version")) != str(vv.get("adjust_factor_version")):
+            block.append("adjustment_version_mismatch")
+        vp_ok, vp_dt = _strict_ts(vv.get("vendor_published_at"))
+        if not vp_ok:
+            block.append("vendor_published_at_missing_or_naive")
+        elif lat_ok and vp_dt > lat_dt:
+            reject.append("vendor_published_after_label_available")
+    else:
+        lce = None
+        try:
+            lce = ps.get_local_capture_evidence(evidence_id=lc_evid) if lc_evid else None
+        except Exception:
+            lce = None
+        if not lce:
+            block.append("local_capture_evidence_db_missing")
+            return block, reject
+        try:
+            vr = ps.verify_local_capture_evidence(lc_evid)
+        except Exception as e:  # noqa
+            vr = {"ok": False, "reasons": ["verify_error:%s" % type(e).__name__]}
+        if not vr.get("ok"):
+            block.append("local_capture_reverify_failed(%s)" % ",".join(map(str, vr.get("reasons") or [])))
+        if str(lce.get("symbol") or "") != sym:
+            block.append("local_capture_symbol_mismatch")
+        if str(lce.get("verification_status") or "").lower() != "verified":
+            block.append("local_capture_status_not_verified(%s)" % lce.get("verification_status"))
+        lhash = lce.get("content_hash")
+        if not lhash:
+            block.append("local_capture_content_hash_missing")
+        else:
+            if dsm_hash and str(lhash) != str(dsm_hash):
+                block.append("local_capture_content_hash_vs_snapshot_mismatch")
+            if pdv and str(lhash) != str(pdv):
+                block.append("local_capture_content_hash_vs_price_data_version_mismatch")
+        cap_ok, _ = _strict_ts(lce.get("captured_at"))
+        if not cap_ok:
+            block.append("local_capture_captured_at_missing_or_naive")
+        if src != "local_capture_observed":
+            block.append("local_capture_source_inconsistent(%s)" % src)
+        # 正式 OOS 要求 STRICT vendor 发布时间证据；Local Capture 证明力仅限采集时刻之后，绝不可认定为 STRICT_PIT
+        block.append("local_capture_not_eligible_for_strict_pit")
     return block, reject
 
 
@@ -333,6 +474,11 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
             if not (model_info.get("weights_version") or model_info.get("weights_json")):
                 reasons_block.append("ensemble_weights_missing")
 
+    if require_artifact_provenance:
+        _lb_block, _lb_reject = _verify_label_evidence_formal(label, event, pred_cut, pcut_ok)
+        reasons_block.extend(_lb_block)
+        reasons_reject.extend(_lb_reject)
+
     # 标签验证
     if str(label.get("label_status") or "") != "mature":
         reasons_reject.append("label_not_mature(%s)" % label.get("label_status"))
@@ -341,7 +487,8 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
             reasons_block.append("label_field_missing(%s)" % k)
     if not (label.get("calculation_version") or label.get("calculation_rule_version")):
         reasons_block.append("label_calculation_version_missing")
-    actual_ev = label.get("vendor_evidence_id") or label.get("data_vintage_id")
+    actual_ev = (label.get("vendor_evidence_id") or label.get("data_vintage_id")
+                 or label.get("local_capture_evidence_id"))
     if not actual_ev:
         reasons_block.append("label_actual_evidence_missing")
 
