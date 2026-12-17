@@ -66,7 +66,7 @@ def aggregate(symbol=None, horizon=None, model_name=None, model_version=None,
     }
 
 
-def aggregate_grouped(group_by=("horizon", "model_name", "model_version", "feature_version"),
+def aggregate_grouped(group_by=("symbol", "horizon", "model_name", "model_version", "feature_version", "calibration_version"),
                       min_samples=DEFAULT_MIN_SAMPLES, include_fixtures=False):
     recs = repository.list_evaluations(eligibility_status=schemas.ELIGIBLE,
                                        include_fixtures=include_fixtures)

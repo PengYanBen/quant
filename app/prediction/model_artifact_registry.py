@@ -121,6 +121,13 @@ def make_content_hash(**kw) -> str:
 def register_artifact(**kw) -> dict:
     """登记一条模型产物。同 identity 同内容幂等；内容不一致 → ArtifactConflictError。"""
     _ensure()
+    # P0-01：字段别名归一 —— runner 传入 dependency_versions / component_artifact_ids / component_models，
+    # 而表列名为 *_json；此前后缀不一致导致这些字段被静默丢弃（Ensemble 组件ID与依赖版本丢失）。
+    for _alias, _target in (("dependency_versions", "dependency_versions_json"),
+                            ("component_artifact_ids", "component_artifact_ids_json"),
+                            ("component_models", "component_models_json")):
+        if kw.get(_target) is None and kw.get(_alias) is not None:
+            kw[_target] = kw[_alias]
     rec = {c: kw.get(c) for c in _COLUMNS}
     rec = _jsonify(rec)
     if not rec.get("status"):

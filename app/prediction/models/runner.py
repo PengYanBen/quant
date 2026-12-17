@@ -178,10 +178,23 @@ def _register_model_artifact(mkey, m, mv, ctx, component_ids=None):
                         ensemble_algorithm_version="ensemble_static_v1",
                         parameters_hash=_hash_json(m.get("weights") or "static"))
         else:
+            # P0-01：ML 从真实训练记录/manifest 带出训练元数据（缺失即 None → 正式 OOS 会被阻断，诚实）
             base.update(model_family="ML", model_type="ML", provenance_policy="require_training",
                         parameters_hash=_hash_json(_p._ml_hyperparams()),
-                        dependency_versions=_p._deps_versions())
-        return _mar.register_artifact(**base)
+                        dependency_versions=_p._deps_versions(),
+                        feature_version=(m.get("feature_version") or fv),
+                        training_cutoff=m.get("training_cutoff"),
+                        training_dataset_fingerprint=m.get("training_dataset_fingerprint"),
+                        training_data_available_at=m.get("training_data_available_at"))
+        _reg = _mar.register_artifact(**base)
+        # P0-01：登记成功后立即从数据库重读并核验（best-effort）
+        try:
+            _rb = _mar.get_artifact(_reg.get("model_artifact_id"))
+            if _rb:
+                _reg = _rb
+        except Exception:
+            pass
+        return _reg
     except Exception:
         return None
 

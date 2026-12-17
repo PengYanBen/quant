@@ -109,6 +109,7 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
         models = None
         source = "train"
         n_train = None
+        _manifest = None
         if use_cache and code:
             models = persistence.load_bundle(code, kind, fp, dasof)
             if models is not None:
@@ -120,8 +121,9 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
                     _r = _mt.ModelArtifactRegistry(purpose="production").load(code, kind)
                     if _r is not None:
                         models = _r[0]
+                        _manifest = _r[1] or {}
                         source = "multitarget_artifact"
-                        n_train = (_r[1] or {}).get("training_sample_count")
+                        n_train = _manifest.get("training_sample_count")
                 except Exception:
                     pass
         if models is None:
@@ -132,7 +134,14 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
             _, _, xpred, cur_close = _xy(df)
         targets, qmeta = _predict_targets(models, xpred, cur_close)
         return {"available": True, "targets": targets, "n_train": n_train,
-                "quantile_check": qmeta, "source": source}
+                "quantile_check": qmeta, "source": source,
+                # P0-01：从真实持久化产物 manifest 带出训练元数据（供 runner 登记溯源）
+                "training_cutoff": (_manifest or {}).get("training_cutoff"),
+                "training_data_available_at": (_manifest or {}).get("training_data_available_at"),
+                "training_dataset_fingerprint": ((_manifest or {}).get("dataset_fingerprint")
+                                                 or (_manifest or {}).get("matrix_fingerprint")),
+                "feature_schema_version": (_manifest or {}).get("feature_schema_version"),
+                "dependency_versions": (_manifest or {}).get("dependency_versions")}
     except QuantileCrossError as e:
         return {"available": False, "error": str(e), "low_confidence": True}
     except Exception as e:
