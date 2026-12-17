@@ -40,23 +40,39 @@ def _price_sensitivity(r, hpred, cost_cfg):
 
 
 def _buy_price_plan(r):
-    """Section 3：把求解结果拆成 5 个语义清晰的价格（不再把 buy_high 同时当推荐价）。"""
+    """Section 3 / 增量13.3 P1：拆出 legal 涨跌停边界 / reasonable 合理区间 / preferred / max / no_buy。
+
+    - legal_price_limit_low/high：交易合法边界（涨跌停），**不是买入价值判断**。
+    - reasonable_buy_high：= 求解出的最高可行买入价；reasonable_buy_low：缺价值/入场模型依据时返回 null
+      （不得用涨跌停下沿或其他价格冒充合理买入下限）。
+    - preferred_entry_price：缺经验证的入场价值/成交概率模型 → null（**不得直接等于最高可接受价**）。
+    - max_acceptable_buy_price = no_buy_above_price = 求解最高可行价。
+    """
+    pli = r.get("price_limit_info") or {}
+    legal_low = pli.get("lower"); legal_high = pli.get("upper")
     if not r.get("feasible"):
-        return {"reasonable_buy_low": None, "reasonable_buy_high": None,
+        return {"legal_price_limit_low": legal_low, "legal_price_limit_high": legal_high,
+                "reasonable_buy_low": None, "reasonable_buy_high": None,
                 "preferred_entry_price": None, "max_acceptable_buy_price": None,
-                "no_buy_above_price": None, "status": "infeasible", "basis": r.get("reason")}
-    bh = r.get("buy_high"); bl = r.get("buy_low")
+                "no_buy_above_price": None, "status": "infeasible",
+                "preferred_entry_price_reason": "no_feasible_price",
+                "reasonable_buy_low_reason": "no_feasible_price", "basis": r.get("reason")}
+    bh = r.get("buy_high")
     return {
-        "reasonable_buy_low": bl,
+        "legal_price_limit_low": legal_low, "legal_price_limit_high": legal_high,
+        "reasonable_buy_low": None,
+        "reasonable_buy_low_reason": "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，"
+                                     "不以涨跌停下沿或其它价格冒充合理买入下限",
         "reasonable_buy_high": bh,
-        "preferred_entry_price": bh,
+        "preferred_entry_price": None,
+        "preferred_entry_price_reason": "no_validated_entry_model: 缺经验证的入场价值/成交概率模型，"
+                                        "首选挂单价返回 null，不以最高可接受价或区间中点冒充",
         "max_acceptable_buy_price": bh,
         "no_buy_above_price": bh,
-        "status": ("ok" if bl is not None else "range_upper_only"),
+        "status": "max_acceptable_only",
         "basis": "反向求解满足 净收益率≥r_min、最大亏损≤dd_max、净RR≥rr_min、止损可执行(含真实MAE)、"
-                 "整手/资金 的最高买入价 = 最高可接受买入价 = 超过此价不再买入；优先挂单价取该最高可行价；"
-                 "合理区间下限合理买入价需价值依据（buy_low），缺失时仅给上界，不用涨跌停下沿冒充合理价。",
-        "note": "涨跌停是交易合法边界（no_buy 的物理上限另记于 price_limit_info），不是买入价值判断。",
+                 "整手/资金 的最高买入价 = 最高可接受买入价 = 超过此价不再买入；合理区间下限/首选挂单价需价值/入场模型依据，缺失则 null。",
+        "note": "涨跌停是交易合法边界(legal_price_limit_low/high)，不是买入价值判断。",
     }
 
 
@@ -162,6 +178,12 @@ def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
     if r.get("feasible") and not p10_ok:
         r["decision_status"] = DECISION_NA
         r["reason"] = "p10_bearish_net(%s) 超过最大可接受亏损(%s)，拒绝推荐" % (bear, _ceiling)
+    # 增量13.3 P1：期望收益不能直接用 P50。仅当场景来自真实模型分布(scenario_type=model_prediction)才给期望值。
+    _sc = r.get("scenarios") or {}
+    _mp = (_sc.get("scenario_type") == "model_prediction")
+    r["expected_net_return"] = (r.get("net_return") if _mp else None)
+    r["expected_net_profit"] = (((_sc.get("base") or {}).get("net_pnl")) if _mp else None)
+    r["expected_basis"] = "model_prediction" if _mp else "insufficient_distribution_evidence_null"
     return r
 
 

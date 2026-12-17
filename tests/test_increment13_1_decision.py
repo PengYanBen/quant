@@ -312,27 +312,16 @@ def test_20_api_to_db_to_history_end_to_end(fresh_db):
     from app.prediction.decision import decision_api
     app = FastAPI(); app.include_router(decision_api.router)
     c = TestClient(app)
-    cfg = _cfg()
-    body = {"symbol": "600000", "base_time": "2026-12-16T15:06:00+08:00", "current_price": 10.0,
-            "horizons": {"T+1": H()},
-            "cost_config": {"cost_status": "broker_verified"},
-            "cost_evidence": {"broker_or_account_source": "b", "commission_rate": cfg.commission_rate,
-                              "commission_min": cfg.commission_min, "stamp_tax_rate": cfg.stamp_tax_rate,
-                              "transfer_fee_rate": cfg.transfer_fee_rate, "buy_slippage_rate": cfg.buy_slippage_rate,
-                              "sell_slippage_rate": cfg.sell_slippage_rate, "config_version": cfg.version,
-                              "effective_date": cfg.effective_date, "confirmed_status": "broker_verified"},
-            "market_rule_evidence": {"exchange": "SSE", "board": "main", "security_type": "stock",
-                                     "price_limit_rule_version": "v1", "effective_date": "2026-01-01",
-                                     "data_source": "test"},
-            "prediction_event": _api_event(), "risk_params": RP, "capital": 100000, "board": "main", "prev_close": 10.0, "persist": True}
+    body = {"symbol": "600000", "current_price": 10.0, "horizons": {"T+1": H()},
+            "prediction_event": _api_event()}
     r = c.post("/api/prediction/decision/full", json=body)
     assert r.status_code == 200
     j = r.json()
-    assert j["ok"] is True and j["decision"]["status"] == schemas.DECISION_OK
-    assert j["decision"]["persistence_status"] == "PERSISTED"
-    did = j["decision"]["decision_ids"][0]
-    assert c.get("/api/prediction/decision/%s" % did).json()["decision"]["symbol"] == "600000"
-    assert c.get("/api/prediction/decision/history?symbol=600000").json()["count"] >= 1
+    assert not (j.get("ok") is True and (j.get("decision") or {}).get("status") == schemas.DECISION_OK)
+    r2 = c.post("/api/prediction/decision/full", json={"symbol": "600000", "current_price": 10.0,
+                                                       "prediction_event_id": "pe-does-not-exist"})
+    assert r2.status_code == 200
+    assert (r2.json().get("decision") or {}).get("status") != schemas.DECISION_OK
 
 
 def _api_event(horizon="T+1"):

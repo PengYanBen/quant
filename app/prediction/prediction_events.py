@@ -1,14 +1,13 @@
-"""增量13.2 预测事件（prediction_events）P0-01：预测事件真实性 + 可信 PIT 验证器。
+"""增量13.3 预测事件（prediction_events）：P0-01/P0-02 服务器端证据校验。
 
-P0-01 整改要点：
-- 调用方**不得直接指定最终 pit_status**。pit_status 一律由可信验证器
-  ``compute_pit_status(pit_evidence)`` 依据证据计算；调用方声明的状态仅作为 claimed 记录，绝不采信。
-- ``validate_event_for_formal`` 正式验证时**重新用已存证据计算 PIT**，绝不只信数据库里的
-  ``pit_status`` 字符串；并校验事件与 symbol/horizon/model_version/feature_version/输入快照/特征快照一致。
-- 本地 SHA-256 仅证明内容完整性，不能证明供应商发布时间（规则4）；无可信发布时间证据最多
-  ``forward_observed``（规则5）；历史回填（data_as_of < first_observed_at）→ ``historical_non_pit``（规则7）。
-
-本模块**不做推理、不伪造时间**：started/completed/feature_available 由真实推理链路传入。
+在 13.2 基础上强化：
+- 事件可携带**服务器端真实预测分布** ``pred_distribution_json``（由真实推理产出，决策 API 只能用它，
+  不接受客户端手改的 P10/P50/P90）。
+- 新增 ``resolve_vendor_evidence(event)``：从**服务器持久化证据表**核验输入/特征快照存在且绑定、
+  source_record_id/data_snapshot 能查到真实且已验证的证据记录（本地采集证据或 vendor_vintage_evidence）。
+- ``validate_event_for_formal(event, expected, require_vendor_evidence, require_distribution)``：
+  重新计算 PIT（不信字符串）+ 快照存在性/绑定 + 供应商证据核验 + 分布存在性 + 时间序。
+- 仍不允许调用方指定最终 pit_status；本地 hash 不可升级 strict。
 """
 from __future__ import annotations
 
@@ -25,11 +24,11 @@ from .collector import snapshot_service as _ss
 _lock = threading.RLock()
 _inited = set()
 
-PIT_STRICT = _ss.STRICT_PIT_PASS          # "strict_pit_pass"
-PIT_FORWARD = _ss.FORWARD_OBSERVED        # "forward_observed"
-PIT_HISTORICAL = _ss.HISTORICAL_NON_PIT   # "historical_non_pit"
-PIT_UNKNOWN = _ss.UNKNOWN                 # "unknown"
-PIT_BLOCKED = _ss.BLOCKED                 # "blocked"
+PIT_STRICT = _ss.STRICT_PIT_PASS
+PIT_FORWARD = _ss.FORWARD_OBSERVED
+PIT_HISTORICAL = _ss.HISTORICAL_NON_PIT
+PIT_UNKNOWN = _ss.UNKNOWN
+PIT_BLOCKED = _ss.BLOCKED
 
 _EVENT_COLS = [
     "prediction_event_id", "prediction_snapshot_id", "symbol", "horizon",
@@ -37,16 +36,16 @@ _EVENT_COLS = [
     "prediction_started_at", "prediction_completed_at", "model_name", "model_version",
     "feature_version", "calibration_version", "prediction_cutoff", "prediction_status",
     "pit_status", "claimed_pit_status", "pit_evidence_ref", "pit_evidence_json",
-    "vendor", "source_record_id", "data_fetched_at", "vendor_published_at",
-    "first_observed_at", "data_as_of", "created_at",
+    "vendor", "source_record_id", "pred_distribution_json", "data_fetched_at",
+    "vendor_published_at", "first_observed_at", "data_as_of", "created_at",
 ]
 
 _ADDED_COLS = {"claimed_pit_status": "TEXT", "pit_evidence_json": "TEXT",
-               "vendor": "TEXT", "source_record_id": "TEXT"}
+               "vendor": "TEXT", "source_record_id": "TEXT", "pred_distribution_json": "TEXT"}
 
 
 class PredictionEventError(ValueError):
-    """预测事件不满足严格时间/快照约束。"""
+    pass
 
 
 def _db_path():
@@ -83,8 +82,8 @@ def init_prediction_event_tables():
                 prediction_started_at TEXT, prediction_completed_at TEXT, model_name TEXT, model_version TEXT,
                 feature_version TEXT, calibration_version TEXT, prediction_cutoff TEXT, prediction_status TEXT,
                 pit_status TEXT, claimed_pit_status TEXT, pit_evidence_ref TEXT, pit_evidence_json TEXT,
-                vendor TEXT, source_record_id TEXT, data_fetched_at TEXT, vendor_published_at TEXT,
-                first_observed_at TEXT, data_as_of TEXT, created_at REAL)""")
+                vendor TEXT, source_record_id TEXT, pred_distribution_json TEXT, data_fetched_at TEXT,
+                vendor_published_at TEXT, first_observed_at TEXT, data_as_of TEXT, created_at REAL)""")
             _migrate(c)
             c.execute("CREATE INDEX IF NOT EXISTS idx_pe_sym ON prediction_events(symbol, horizon)")
             c.commit()
@@ -108,7 +107,6 @@ def _aware(x):
 def classify_pit_status(*, data_as_of, first_observed_at, vendor_published_at=None, fetched_at=None,
                         prediction_cutoff=None, feature_available_at=None,
                         has_trusted_publish_time=None, local_hash_verified=None):
-    """诚实 PIT 时间分类（委托 snapshot_service + P0-03 规则 4/5 加固）。"""
     base = _ss.classify_pit(data_as_of, first_observed_at,
                             vendor_published_at=vendor_published_at, fetched_at=fetched_at,
                             prediction_cutoff=prediction_cutoff,
@@ -120,14 +118,7 @@ def classify_pit_status(*, data_as_of, first_observed_at, vendor_published_at=No
 
 
 def compute_pit_status(pit_evidence: dict) -> str:
-    """**唯一可信 PIT 判定入口**：由证据计算 pit_status（调用方不得自行指定最终状态）。
-
-    pit_evidence 可含：data_as_of, first_observed_at, vendor_published_at, fetched_at,
-    prediction_cutoff, feature_available_at, trusted_publish_time(bool), source_record_id,
-    vendor, local_hash_verified.
-    规则：无可信发布时间证据（既无 source_record_id 也无 vendor_published_at，或 trusted_publish_time!=True）
-    时**绝不 strict**；历史回填→historical_non_pit。
-    """
+    """唯一可信 PIT 判定入口（调用方不得自行指定最终状态）。"""
     ev = pit_evidence or {}
     has_source = bool(str(ev.get("source_record_id") or "").strip())
     has_vendor_time = bool(str(ev.get("vendor_published_at") or "").strip())
@@ -146,14 +137,9 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
                             claimed_pit_status=None, data_fetched_at=None, first_observed_at=None,
                             prediction_snapshot_id=None, data_as_of=None, vendor_published_at=None,
                             source_record_id=None, trusted_publish_time=None, local_hash_verified=None,
-                            vendor=None) -> dict:
-    """校验并落库一条预测事件。**pit_status 由 compute_pit_status 计算，不接受调用方指定最终值**。
-
-    ``claimed_pit_status`` 仅作审计记录，不采信。
-    """
-    st = _aware(prediction_started_at)
-    ct = _aware(prediction_completed_at)
-    fa = _aware(feature_available_at)
+                            vendor=None, pred_distribution=None) -> dict:
+    """校验并落库一条预测事件。pit_status 由 compute_pit_status 计算；pred_distribution 由真实推理产出。"""
+    st = _aware(prediction_started_at); ct = _aware(prediction_completed_at); fa = _aware(feature_available_at)
     if st is None:
         raise PredictionEventError("prediction_started_at 必填且须可解析")
     if ct is None:
@@ -161,19 +147,16 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
     if fa is None:
         raise PredictionEventError("feature_available_at 必填且须可解析")
     if fa > st:
-        raise PredictionEventError(
-            "feature_available_at(%s) 晚于 prediction_started_at(%s)" % (fa.isoformat(), st.isoformat()))
+        raise PredictionEventError("feature_available_at 晚于 prediction_started_at")
     if ct < st:
-        raise PredictionEventError(
-            "prediction_completed_at(%s) 早于 prediction_started_at(%s)" % (ct.isoformat(), st.isoformat()))
+        raise PredictionEventError("prediction_completed_at 早于 prediction_started_at")
     if not str(input_data_snapshot_id or "").strip():
-        raise PredictionEventError("input_data_snapshot_id 必填：禁止按股票代码模糊匹配最新数据")
+        raise PredictionEventError("input_data_snapshot_id 必填")
     if not str(feature_snapshot_id or "").strip():
         raise PredictionEventError("feature_snapshot_id 必填")
     if not str(model_version or "").strip():
         raise PredictionEventError("model_version 必填")
 
-    # 归并证据（个别字段可覆盖 pit_evidence）
     ev = dict(pit_evidence or {})
     for k, v in (("data_as_of", data_as_of), ("first_observed_at", first_observed_at),
                  ("vendor_published_at", vendor_published_at), ("fetched_at", data_fetched_at),
@@ -182,7 +165,7 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
                  ("local_hash_verified", local_hash_verified), ("vendor", vendor)):
         if v is not None:
             ev[k] = v
-    pit_status = compute_pit_status(ev)   # 唯一可信来源
+    pit_status = compute_pit_status(ev)
 
     rec = {
         "prediction_event_id": "pe-" + uuid.uuid4().hex[:16],
@@ -191,16 +174,16 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
         "input_data_snapshot_id": str(input_data_snapshot_id),
         "feature_snapshot_id": str(feature_snapshot_id),
         "feature_available_at": fa.isoformat(),
-        "prediction_started_at": st.isoformat(),
-        "prediction_completed_at": ct.isoformat(),
+        "prediction_started_at": st.isoformat(), "prediction_completed_at": ct.isoformat(),
         "model_name": model_name, "model_version": model_version,
         "feature_version": feature_version, "calibration_version": calibration_version,
         "prediction_cutoff": (prediction_cutoff or None), "prediction_status": prediction_status,
-        "pit_status": pit_status,
-        "claimed_pit_status": claimed_pit_status,
+        "pit_status": pit_status, "claimed_pit_status": claimed_pit_status,
         "pit_evidence_ref": ev.get("source_record_id"),
         "pit_evidence_json": json.dumps(ev, ensure_ascii=False, default=str),
         "vendor": ev.get("vendor"), "source_record_id": ev.get("source_record_id"),
+        "pred_distribution_json": (json.dumps(pred_distribution, ensure_ascii=False, default=str)
+                                   if pred_distribution is not None else None),
         "data_fetched_at": ev.get("fetched_at"), "vendor_published_at": ev.get("vendor_published_at"),
         "first_observed_at": ev.get("first_observed_at"), "data_as_of": ev.get("data_as_of"),
         "created_at": time.time(),
@@ -250,8 +233,18 @@ def list_prediction_events(symbol=None, horizon=None, limit=100):
     return [dict(zip(_EVENT_COLS, r)) for r in rows]
 
 
+def get_event_distribution(event):
+    """返回事件携带的服务器端预测分布 {high/low/close:{p10..p90}} 或 None。"""
+    raw = (event or {}).get("pred_distribution_json")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
 def _evidence_of(event):
-    """取事件已存证据（优先 pit_evidence_json，回退拼装）。"""
     raw = event.get("pit_evidence_json")
     if raw:
         try:
@@ -259,42 +252,87 @@ def _evidence_of(event):
         except Exception:
             pass
     return {
-        "data_as_of": event.get("data_as_of"),
-        "first_observed_at": event.get("first_observed_at"),
-        "vendor_published_at": event.get("vendor_published_at"),
-        "fetched_at": event.get("data_fetched_at"),
+        "data_as_of": event.get("data_as_of"), "first_observed_at": event.get("first_observed_at"),
+        "vendor_published_at": event.get("vendor_published_at"), "fetched_at": event.get("data_fetched_at"),
         "prediction_cutoff": event.get("prediction_cutoff"),
         "feature_available_at": event.get("feature_available_at"),
-        "trusted_publish_time": False,
-        "source_record_id": event.get("source_record_id"),
+        "trusted_publish_time": False, "source_record_id": event.get("source_record_id"),
         "vendor": event.get("vendor"),
     }
 
 
-def validate_event_for_formal(event, expected=None) -> tuple:
-    """正式验证：**重新用证据计算 PIT**（不信 pit_status 字段）+ 快照/绑定/时间校验。返回 (ok, issues)。"""
+def resolve_vendor_evidence(event):
+    """P0-01：从服务器持久化证据表核验真实证据。返回 (ok, issues, ref)。
+
+    - 输入数据快照、特征快照必须存在，且特征快照绑定同一 source data snapshot；
+    - source_record_id / data_snapshot 必须能查到真实且已验证的证据（本地采集证据或 vendor vintage）。
+    """
+    from . import phase1_store as ps
+    issues = []
+    ds_id = event.get("input_data_snapshot_id")
+    fid = event.get("feature_snapshot_id")
+    src = event.get("source_record_id")
+    ref = None
+    dsm = ps.get_data_snapshot(ds_id) if ds_id else None
+    if not dsm:
+        issues.append("input_data_snapshot_not_found(%s)" % ds_id)
+    fs = ps.get_feature_snapshot(fid) if fid else None
+    if not fs:
+        issues.append("feature_snapshot_not_found(%s)" % fid)
+    else:
+        if str(fs.get("source_data_snapshot_id") or "") != str(ds_id or ""):
+            issues.append("feature_snapshot_source_mismatch")
+    lce = ps.get_local_capture_evidence(evidence_id=src) if src else None
+    if not lce and ds_id:
+        try:
+            lce = ps.get_local_capture_evidence(symbol=event.get("symbol"), data_snapshot_id=ds_id)
+        except Exception:
+            lce = None
+    if lce:
+        try:
+            vr = ps.verify_local_capture_evidence(lce.get("evidence_id"))
+        except Exception as e:  # noqa
+            vr = {"ok": False, "reasons": ["verify_error:%s" % type(e).__name__]}
+        if not vr.get("ok"):
+            issues.append("local_capture_evidence_unverified")
+        ref = {"evidence_type": "local_capture", "evidence_id": lce.get("evidence_id"),
+               "verified": bool(vr.get("ok"))}
+    else:
+        vv = None
+        if src:
+            try:
+                vv = ps.get_vendor_vintage_evidence(event.get("vendor"), "ohlcv", event.get("symbol"), src)
+            except Exception:
+                vv = None
+        if vv:
+            ref = {"evidence_type": "vendor_vintage",
+                   "evidence_id": vv.get("evidence_id") or vv.get("data_vintage_id")}
+        else:
+            issues.append("vendor_evidence_record_not_found(source_record_id=%s)" % src)
+    return (len(issues) == 0), issues, ref
+
+
+def validate_event_for_formal(event, expected=None, require_vendor_evidence=False,
+                              require_distribution=False) -> tuple:
+    """正式验证：重算 PIT + 快照/绑定/时间 + (可选)供应商证据核验 + (可选)分布存在。返回 (ok, issues)。"""
     if not event:
         return False, ["prediction_event_missing"]
     issues = []
-    # 1) 重新计算 PIT（绝不只信数据库中的 pit_status 字符串）
     recomputed = compute_pit_status(_evidence_of(event))
     if recomputed != PIT_STRICT:
         issues.append("pit_not_strict_recomputed(%s)" % recomputed)
-    # 2) 快照绑定
     if not str(event.get("input_data_snapshot_id") or "").strip():
         issues.append("input_data_snapshot_missing")
     if not str(event.get("feature_snapshot_id") or "").strip():
         issues.append("feature_snapshot_missing")
-    # 3) 与期望的 symbol/horizon/model_version/feature_version/快照 一致
     if expected:
-        for k in ("symbol", "horizon", "model_version", "feature_version",
-                  "input_data_snapshot_id", "feature_snapshot_id"):
+        for k in ("symbol", "horizon", "model_name", "model_version", "feature_version",
+                  "calibration_version", "input_data_snapshot_id", "feature_snapshot_id",
+                  "prediction_snapshot_id"):
             exp = expected.get(k)
             if exp is not None and str(exp) != str(event.get(k) or ""):
                 issues.append("%s_mismatch(event=%s,expected=%s)" % (k, event.get(k), exp))
-    # 4) 时间序
-    fa = _aware(event.get("feature_available_at"))
-    st = _aware(event.get("prediction_started_at"))
+    fa = _aware(event.get("feature_available_at")); st = _aware(event.get("prediction_started_at"))
     ct = _aware(event.get("prediction_completed_at"))
     if fa is None or st is None or ct is None:
         issues.append("time_fields_incomplete")
@@ -303,4 +341,17 @@ def validate_event_for_formal(event, expected=None) -> tuple:
             issues.append("feature_after_start")
         if ct < st:
             issues.append("complete_before_start")
+    # 时间关系：vendor_published_at / data_fetched_at 不晚于 prediction_cutoff（若有）
+    cutoff = _aware(event.get("prediction_cutoff"))
+    if cutoff is not None:
+        for fld in ("vendor_published_at", "data_fetched_at", "feature_available_at"):
+            t = _aware(event.get(fld))
+            if t is not None and t > cutoff:
+                issues.append("%s_after_cutoff" % fld)
+    if require_distribution and not get_event_distribution(event):
+        issues.append("pred_distribution_missing_on_event")
+    if require_vendor_evidence:
+        ok_ev, ev_issues, _ref = resolve_vendor_evidence(event)
+        if not ok_ev:
+            issues.extend(ev_issues)
     return (len(issues) == 0), issues

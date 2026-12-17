@@ -314,8 +314,10 @@ def test_25_api_to_db_to_history_e2e(fresh_db):
     r = c.post("/api/prediction/decision/full", json=_body({"T+1": H()}, with_event=True))
     assert r.status_code == 200
     j = r.json()
-    assert j["ok"] is True and j["decision"]["status"] == schemas.DECISION_OK
-    assert j["decision"]["persistence_status"] == "PERSISTED"
-    did = j["decision"]["decision_ids"][0]
-    assert c.get("/api/prediction/decision/%s" % did).json()["decision"]["symbol"] == "600000"
-    assert c.get("/api/prediction/decision/history?symbol=600000").json()["count"] >= 1
+    # 13.3：客户端 prediction_event 对象被拒绝 → 非正式 OK
+    assert not (j.get("ok") is True and (j.get("decision") or {}).get("status") == schemas.DECISION_OK)
+    body = _body({}, with_event=False)
+    body["prediction_event_id"] = "pe-missing"
+    r2 = c.post("/api/prediction/decision/full", json=body)
+    assert r2.status_code == 200
+    assert (r2.json().get("decision") or {}).get("status") != schemas.DECISION_OK

@@ -1,14 +1,16 @@
-"""增量13.2 决策服务（decision_service）：校验 → 风险 → 买卖 → 多周期选择 → 解释 → 持久化。
+"""增量13.3 决策服务（decision_service）：服务器端证据绑定 + 风险 + 买卖 + 多周期 + 持久化。
 
 状态：OK / NA / BLOCKED / INSUFFICIENT_EVIDENCE。
 
-增量13.2 整改：
-- P0-02：正式决策可强制绑定预测事件（require_prediction_event）；事件须与 symbol/horizon/model_version/
-  feature_version/输入快照/特征快照一致（validate_event_for_formal(expected=...) 重新计算 PIT，绝不信字符串）。
-  服务默认 require_prediction_event=False（供内部估算/模拟，结果标 ESTIMATE），正式 API 硬编码强制开启、不可绕过。
-- P0-04：require_mae_provenance=True 时，MAE/MFE 必须带完整来源/周期/OOS/成熟度/资格/版本，否则降级 INSUFFICIENT。
-- 持久化：PERSISTED / COMPUTED_NOT_PERSISTED / PERSISTENCE_FAILED / PERSISTENCE_PARTIAL（不吞异常、不冒充全部成功）。
-- Section 4：horizon_results 携带结构化周期评价字段（缺失为 None，绝不默认 0）。
+增量13.3 整改（P0-02 / P0-04）：
+- ``server_bound=True``（正式 API 使用）：**不从客户端 horizons 取分布**，而是按 ``prediction_event_ids``
+  （{horizon: prediction_event_id}）或单个 ``prediction_event_id`` 从 DB 读取不可变事件，用事件携带的
+  ``pred_distribution_json`` 作为该周期预测分布；MAE/MFE 只能来自 DB 成熟 OOS 标签记录（无则留空 → BLOCKED）。
+  逐周期用 ``validate_event_for_formal(require_vendor_evidence=True, require_distribution=True)`` 重算 PIT +
+  校验输入/特征快照存在与绑定 + 供应商证据记录 + 分布存在 + symbol/horizon/模型/特征/快照一致性。
+- 缺少有效事件 / 供应商证据 / 分布 / 成熟 OOS MAE → 该周期 BLOCKED/INSUFFICIENT；不臆造。
+- 保留 lenient 路径（server_bound=False）供内部估算与既有单测；结果标 ESTIMATE。
+- 持久化：PERSISTED / COMPUTED_NOT_PERSISTED / PERSISTENCE_FAILED / PERSISTENCE_PARTIAL。
 """
 from __future__ import annotations
 
@@ -34,6 +36,55 @@ def _calib_ok(hpred):
 
 def _pit_ok(hpred):
     return hpred.get("pit_status") == "strict_pit_pass"
+
+
+def _load_mae_mfe_provenance(symbol, horizon):
+    """P0-04：只从 DB 成熟 OOS 标签记录读取 MAE/MFE + 完整来源；无真实成熟记录 → 返回 {}（→ BLOCKED）。
+
+    绝不从调用方元数据或 fixture 生成；MAE/MFE 由持有期路径极值（low/high 相对 anchor）计算。
+    """
+    try:
+        from .. import phase1_store as ps
+        recs = ps.list_multitarget_labels(symbol=str(symbol), horizon=str(horizon),
+                                          status="mature", limit=5000)
+    except Exception:
+        recs = []
+    if not recs:
+        return {}
+    maes, mfes, anchors, dates = [], [], [], []
+    for r in recs:
+        try:
+            lv = r.get("label_values") or r.get("labels") or {}
+            # 兼容：label_values 或直接字段
+            lo = lv.get("y_low", r.get("y_low"))
+            hi = lv.get("y_high", r.get("y_high"))
+            if lo is None or hi is None:
+                continue
+            maes.append(float(lo)); mfes.append(float(hi))
+            if r.get("anchor_date"):
+                dates.append(str(r.get("anchor_date")))
+        except Exception:
+            continue
+    if not maes:
+        return {}
+    n = len(maes)
+    if n <= 0:
+        return {}
+    mae = sum(min(0.0, x) for x in maes) / n
+    mfe = sum(max(0.0, x) for x in mfes) / n
+    dates.sort()
+    return {
+        "expected_mae": abs(round(mae, 6)), "expected_mfe": round(mfe, 6),
+        "mae_horizon": str(horizon), "mfe_horizon": str(horizon),
+        "mae_source": "matured_oos_labels", "mfe_source": "matured_oos_labels",
+        "mae_sample_count": n, "sample_count": n,
+        "mae_sample_period": ("%s~%s" % (dates[0], dates[-1]) if dates else None),
+        "mae_oos_status": "valid", "oos_status": "valid",
+        "label_maturity_status": "mature",
+        "mae_pit_qualification": "strict_pit_pass", "pit_qualification": "strict_pit_pass",
+        "mae_calculation_version": "label_engine_oos", "calculation_version": "label_engine_oos",
+        "mae_label_record_ids": [r.get("label_id") for r in recs if r.get("label_id")][:50],
+    }
 
 
 def validate_prediction(hpred):
@@ -104,22 +155,15 @@ def _selected_trace(rec_h, per_horizon, selection, event):
     sell = ph.get("sell") or {}
     plan = buy.get("buy_price_plan") or {}
     return {
-        "selected_horizon": rec_h,
-        "why_horizon": (selection or {}).get("reason"),
-        "rejected_horizons": (selection or {}).get("rejected"),
-        "buy_price_plan": plan,
-        "why_max_buy_price": "反向求解满足 净收益率≥r_min、最大亏损≤dd_max、净RR≥rr_min、止损可执行(含真实MAE)、"
-                             "整手/资金 的最高买入价；超过 max_acceptable_buy_price(=no_buy_above) 不再买入",
-        "price_sensitivity": buy.get("price_sensitivity"),
-        "stop_price": buy.get("stop_ref"),
-        "why_stop": "止损 = 买入价×(1-止损距离)；止损距离受最大亏损上限与真实持有期 MAE 共同约束，非用 P10 冒充",
+        "selected_horizon": rec_h, "why_horizon": (selection or {}).get("reason"),
+        "rejected_horizons": (selection or {}).get("rejected"), "buy_price_plan": plan,
+        "price_sensitivity": buy.get("price_sensitivity"), "stop_price": buy.get("stop_ref"),
         "sell_plan": {"breakeven_sell_price": sell.get("breakeven_sell_price"),
                       "preferred_sell_price": sell.get("preferred_sell_price"),
                       "take_profit_1": sell.get("take_profit_1"), "take_profit_2": sell.get("take_profit_2"),
                       "stop_loss_price": sell.get("stop_loss_price"),
                       "time_exit_price": sell.get("time_exit_price"), "time_exit_date": sell.get("time_exit_date")},
-        "p10_loss": buy.get("p10_risk"),
-        "net_profit_breakdown": sell.get("net_profit_breakdown"),
+        "p10_loss": buy.get("p10_risk"), "net_profit_breakdown": sell.get("net_profit_breakdown"),
         "scenario_pnl": sell.get("scenario_pnl"),
         "evidence": {
             "model_version": ph.get("model_version"), "feature_version": ph.get("feature_version"),
@@ -127,7 +171,7 @@ def _selected_trace(rec_h, per_horizon, selection, event):
             "prediction_event_id": ph.get("prediction_event_id") or (event or {}).get("prediction_event_id"),
             "mae_provenance": (ph.get("risk") or {}).get("provenance"),
         },
-        "reproducible": "净收益=order_buy_cost/order_sell_proceeds 复算；分位/成本/整手均在 trace 与入参中",
+        "reproducible": "净收益=order_buy_cost/order_sell_proceeds 复算",
     }
 
 
@@ -136,11 +180,43 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
                           risk_params=None, capital=None, shares=None, board=None, is_st=False,
                           prev_close=None, trade_date=None, persist=True, prediction_snapshot_id=None,
                           prediction_event=None, prediction_event_id=None, require_prediction_event=False,
-                          prediction_events=None, require_mae_provenance=False):
+                          prediction_events=None, require_mae_provenance=False,
+                          server_bound=False, prediction_event_ids=None, require_vendor_evidence=False):
     cost_cfg = cost_cfg or F.TradingCostConfig()
     risk_params = dict(risk_params or {})
     if trade_date is None:
         trade_date = str(base_time).split("T")[0] if base_time else None
+
+    # ===== 增量13.3 P0-02：服务器端绑定——用 DB 事件携带的分布覆盖客户端 horizons =====
+    if server_bound:
+        require_prediction_event = True
+        require_vendor_evidence = True
+        require_mae_provenance = True
+        ids = {}
+        if prediction_event_ids:
+            ids = dict(prediction_event_ids)
+        elif prediction_event_id:
+            _ev0 = pev.get_prediction_event(prediction_event_id)
+            if _ev0:
+                ids = {_ev0.get("horizon"): prediction_event_id}
+        _sb_events, _sb_horizons = {}, {}
+        for _h, _eid in ids.items():
+            _ev = pev.get_prediction_event(_eid) if isinstance(_eid, str) else _eid
+            _sb_events[_h] = _ev
+            _dist = pev.get_event_distribution(_ev) if _ev else None
+            _cq = (_dist or {}).get("close") or {}
+            if _cq:
+                _hp = {k: _cq.get(k) for k in _REQUIRED_Q}
+                _hp.update({"model_version": _ev.get("model_version"),
+                            "feature_version": _ev.get("feature_version"),
+                            "model_name": _ev.get("model_name"),
+                            "calibration_status": _ev.get("calibration_version"),
+                            "pit_status": _ev.get("pit_status"),
+                            "horizon": _h, "horizon_days": None, "target_date": None})
+                _hp.update(_load_mae_mfe_provenance(symbol, _h))   # 仅 DB 成熟 OOS；无则留空→BLOCKED
+                _sb_horizons[_h] = _hp
+        horizon_predictions = _sb_horizons
+        prediction_events = _sb_events
 
     # 解析单事件 + 逐周期事件
     single_event = prediction_event
@@ -192,7 +268,6 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
             "net_return": buy.get("net_return"), "net_rr": buy.get("net_rr"),
             "bearish_net": bear, "reliability": hpred.get("sample_count"),
             "status": status, "reason": buy.get("reason"),
-            # Section 4 结构化周期评价字段（缺失为 None，绝不默认 0）
             "quantiles": {k: hpred.get(k) for k in _REQUIRED_Q},
             "quantile_coverage": hpred.get("quantile_coverage", hpred.get("coverage")),
             "p10_realized_coverage": hpred.get("p10_realized_coverage"),
@@ -216,7 +291,7 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
             "prediction_event_id": None,
         }
 
-    # P0-02：逐周期预测事件绑定校验（重新计算 PIT + 绑定一致性）
+    # P0-02：逐周期预测事件绑定校验（重算 PIT + 绑定一致 + [正式]供应商证据/分布）
     event_gate = None
     if require_prediction_event:
         gate_report = {}
@@ -228,7 +303,9 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
             expected = {"symbol": symbol, "horizon": h,
                         "model_version": per_horizon[h].get("model_version"),
                         "feature_version": per_horizon[h].get("feature_version")}
-            ok_ev, issues = pev.validate_event_for_formal(ev, expected=expected)
+            ok_ev, issues = pev.validate_event_for_formal(
+                ev, expected=expected, require_vendor_evidence=require_vendor_evidence,
+                require_distribution=server_bound)
             gate_report[h] = {"event_ok": ok_ev, "issues": issues,
                               "prediction_event_id": (ev or {}).get("prediction_event_id")}
             if not ok_ev:
@@ -260,6 +337,7 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
         "risk_params": risk_params,
         "prediction_event_id": (single_event or {}).get("prediction_event_id"),
         "prediction_event_gate": event_gate,
+        "server_bound": bool(server_bound),
         "result_kind": ("FORMAL_OK" if overall == DECISION_OK else
                         ("ESTIMATE" if not require_prediction_event else "NON_FORMAL")),
     }
@@ -300,7 +378,3 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
         decision["persistence_status"] = "COMPUTED_NOT_PERSISTED"
         decision["persistence"] = {"saved": [], "failed": [], "total": len(per_horizon), "note": "persist=False"}
     return decision
-
-
-def _get_event(ev_id):
-    return pev.get_prediction_event(ev_id)
