@@ -63,9 +63,10 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
         sub = d.iloc[:t + 1]
         cur = float(d["close"].iloc[t])
         act = {"high": float(d["high"].iloc[t + 1]), "low": float(d["low"].iloc[t + 1]), "close": float(d["close"].iloc[t + 1])}
-        _dstr = str(d["date"].iloc[t + 1])
-        _status = security_status.get_status(code, trade_date=_dstr)
-        _rule = trading_rules.get_rule(code, trade_date=_dstr, reference_price=cur, status=_status)
+        _pstr = str(d["date"].iloc[t])          # P0-01：as-of 预测时点日期
+        _dstr = str(d["date"].iloc[t + 1])      # 执行/标签日期（仅用于报告，不参与预测）
+        _status = security_status.get_status(code, trade_date=_pstr)
+        _rule = trading_rules.get_rule(code, trade_date=_pstr, reference_price=cur, status=_status)
         if getattr(_rule, "status_uncertain", False):
             status_uncertain_days += 1
             _uf = (getattr(_rule, "status_unknown_fields", "") or "").split(",")
@@ -280,6 +281,11 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
         "model_train_counts": model_train_counts,
         "model_folds": model_folds,
         "model_quality": model_quality,
+        "pit_audit": {
+            "prediction_basis": "as_of_prediction_time",
+            "rule_trade_date_policy": "prediction_time(t)",
+            "future_rows_read": False,
+        },
     }
     metrics["_verdict"] = verdict
     metrics["_window"]["execution_status"] = overall
