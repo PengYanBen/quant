@@ -34,14 +34,15 @@ _EVENT_COLS = [
     "prediction_event_id", "prediction_snapshot_id", "symbol", "horizon",
     "input_data_snapshot_id", "feature_snapshot_id", "feature_available_at",
     "prediction_started_at", "prediction_completed_at", "model_name", "model_version",
-    "feature_version", "calibration_version", "prediction_cutoff", "prediction_status",
+    "model_artifact_id", "feature_version", "calibration_version", "prediction_cutoff", "prediction_status",
     "pit_status", "claimed_pit_status", "pit_evidence_ref", "pit_evidence_json",
     "vendor", "source_record_id", "pred_distribution_json", "data_fetched_at",
     "vendor_published_at", "first_observed_at", "data_as_of", "created_at",
 ]
 
 _ADDED_COLS = {"claimed_pit_status": "TEXT", "pit_evidence_json": "TEXT",
-               "vendor": "TEXT", "source_record_id": "TEXT", "pred_distribution_json": "TEXT"}
+               "vendor": "TEXT", "source_record_id": "TEXT", "pred_distribution_json": "TEXT",
+               "model_artifact_id": "TEXT"}
 
 
 class PredictionEventError(ValueError):
@@ -79,7 +80,7 @@ def init_prediction_event_tables():
             c.execute("""CREATE TABLE IF NOT EXISTS prediction_events(
                 prediction_event_id TEXT PRIMARY KEY, prediction_snapshot_id TEXT, symbol TEXT, horizon TEXT,
                 input_data_snapshot_id TEXT, feature_snapshot_id TEXT, feature_available_at TEXT,
-                prediction_started_at TEXT, prediction_completed_at TEXT, model_name TEXT, model_version TEXT,
+                prediction_started_at TEXT, prediction_completed_at TEXT, model_name TEXT, model_version TEXT, model_artifact_id TEXT,
                 feature_version TEXT, calibration_version TEXT, prediction_cutoff TEXT, prediction_status TEXT,
                 pit_status TEXT, claimed_pit_status TEXT, pit_evidence_ref TEXT, pit_evidence_json TEXT,
                 vendor TEXT, source_record_id TEXT, pred_distribution_json TEXT, data_fetched_at TEXT,
@@ -137,7 +138,7 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
                             claimed_pit_status=None, data_fetched_at=None, first_observed_at=None,
                             prediction_snapshot_id=None, data_as_of=None, vendor_published_at=None,
                             source_record_id=None, trusted_publish_time=None, local_hash_verified=None,
-                            vendor=None, pred_distribution=None) -> dict:
+                            vendor=None, pred_distribution=None, model_artifact_id=None) -> dict:
     """校验并落库一条预测事件。pit_status 由 compute_pit_status 计算；pred_distribution 由真实推理产出。"""
     st = _aware(prediction_started_at); ct = _aware(prediction_completed_at); fa = _aware(feature_available_at)
     if st is None:
@@ -176,6 +177,7 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
         "feature_available_at": fa.isoformat(),
         "prediction_started_at": st.isoformat(), "prediction_completed_at": ct.isoformat(),
         "model_name": model_name, "model_version": model_version,
+        "model_artifact_id": model_artifact_id,
         "feature_version": feature_version, "calibration_version": calibration_version,
         "prediction_cutoff": (prediction_cutoff or None), "prediction_status": prediction_status,
         "pit_status": pit_status, "claimed_pit_status": claimed_pit_status,
