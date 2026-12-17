@@ -32,10 +32,10 @@ def test_p0_01_formal_without_oos_blocked_caller_real_ignored():
 
 
 def test_p0_01_formal_verified_insufficient_and_fingerprint():
-    res = bt.run_decision_backtest([_ev()], {"pe-T+3": _BASE}, eligible_checker=lambda e: True, min_samples=5)
+    res = bt.run_decision_backtest_isolated_for_tests([_ev()], {"pe-T+3": _BASE}, eligible_checker=lambda e: True, min_samples=5)
     assert res["status"] == "INSUFFICIENT" and res["formal_ok"] is False
     assert res["sample_ids"] and res["evidence_fingerprint"]
-    assert res["calculation_version"] == "decision_backtest_v2"
+    assert res["calculation_version"] == "decision_backtest_v3"
 
 
 # ================= P0-02 TP1/TP2 分批卖出 =================
@@ -82,7 +82,7 @@ def test_p0_03_touch_vs_fill_separated():
     assert r["actual_fill_rate"] is None            # 无真实成交证据 -> null
     assert r["historical_touch_rate"] is None
     assert r["fill_evidence_type"] == "daily_ohlc_touch_only"
-    assert r["estimated_fill_probability"] == r["predicted_touch_probability"]
+    assert r["estimated_fill_probability"] is None  # P0-03: 无校准成交模型，绝不复制触及概率
 
 
 # ================= P0-04 MAE/MFE 买入前污染 =================
