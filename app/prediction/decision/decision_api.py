@@ -92,36 +92,71 @@ def _formal_reject(b):
 
 
 def _readiness(dec, rv):
-    """增量13.6：计算能力 vs 推荐资格分级。"""
+    """增量13.6 PR Review P0-01：计算能力 vs 推荐资格分级。
+
+    - NONE / 未知 evidence_mode 绝不 LIVE_READY；
+    - LIVE_OBSERVED 不代表 OOS 已验证，仅当实时决策全部门禁满足(decision_input_ready)才 LIVE_READY，否则 LIVE_ESTIMATE；
+    - STRICT_PIT → HISTORICAL_STRICT（严格历史回测）。
+    """
     st = (dec or {}).get("status")
     mode = (rv or {}).get("evidence_mode")
+    ready = bool((rv or {}).get("decision_input_ready"))
     if st == schemas.DECISION_BLOCKED:
         return "BLOCKED"
     if st == schemas.DECISION_OK:
-        return "HISTORICAL_STRICT" if mode == "STRICT_PIT" else "LIVE_READY"
+        if mode == "STRICT_PIT":
+            return "HISTORICAL_STRICT"
+        if mode == "LIVE_OBSERVED":
+            return "LIVE_READY" if ready else "LIVE_ESTIMATE"
+        return "INSUFFICIENT_EVIDENCE"
     if mode == "LIVE_OBSERVED":
         return "LIVE_ESTIMATE"
     return "INSUFFICIENT_EVIDENCE"
+
+
+def _blocked_dec(reason, extra=None):
+    d = {"status": schemas.DECISION_BLOCKED, "decision_status": schemas.DECISION_BLOCKED,
+         "reason": reason, "blocked_reasons": [reason], "server_bound": True,
+         "decision_grade": "BLOCKED", "readiness": "BLOCKED"}
+    if extra:
+        d.update(extra)
+    return d
 
 
 def _compute_server_bound(b):
     # P0-05：服务器端可信输入解析——不再信任客户端行情/规则/成本
     from .. import prediction_events as _pe
     symbol = b.get("symbol")
-    eid = None
+    # P1-01：收集全部 event id，绝不静默只取第一个
     pei = b.get("prediction_event_ids")
+    eid_list = []
     if isinstance(pei, dict) and pei:
-        eid = next(iter(pei.values()))
-    elif isinstance(b.get("prediction_event_id"), str):
-        eid = b.get("prediction_event_id")
-    ev = _pe.get_prediction_event(eid) if eid else None
+        for k, v in pei.items():
+            if not isinstance(v, str) or not v.strip():
+                return _blocked_dec("invalid_prediction_event_ids_value(horizon=%s)" % k)
+            eid_list.append(v)
+    elif isinstance(b.get("prediction_event_id"), str) and b.get("prediction_event_id").strip():
+        eid_list = [b.get("prediction_event_id")]
+    if not eid_list:
+        return _blocked_dec("prediction_event_id_required")
+    events = [_pe.get_prediction_event(e) for e in eid_list]
+    if any(ev is None for ev in events):
+        return _blocked_dec("prediction_event_not_found")
+    syms = {str(ev.get("symbol") or "") for ev in events}
+    if syms != {str(symbol or "")}:
+        return _blocked_dec("event_symbol_mismatch")
+    # 多周期必须共享同一可信行情快照（禁止不同 snapshot 混合/静默忽略）
+    snap_ids = {str(ev.get("input_data_snapshot_id") or "") for ev in events}
+    if len(snap_ids) > 1:
+        return _blocked_dec("multi_horizon_snapshot_mismatch: 多周期事件必须共享同一可信行情快照")
+    ev = events[0]
     rv = decision_input_resolver.resolve_trusted_inputs(symbol, ev, b.get("risk_params"))
     if not rv.get("ok"):
-        return {"status": schemas.DECISION_BLOCKED, "decision_status": schemas.DECISION_BLOCKED,
-                "symbol": symbol, "reason": "trusted_input_resolution_failed",
-                "blocked_reasons": rv.get("blocked_reasons"), "server_bound": True,
-                "decision_grade": "BLOCKED", "readiness": "BLOCKED",
-                "trusted_input_resolution": {"blocked_reasons": rv.get("blocked_reasons")}}
+        _reasons = rv.get("blocked_reasons") or ["trusted_input_resolution_failed"]
+        return _blocked_dec("trusted_input_resolution_failed",
+                            {"symbol": symbol, "blocked_reasons": _reasons,
+                             "trusted_input_resolution": {"blocked_reasons": rv.get("blocked_reasons"),
+                                                          "date_conflict": rv.get("date_conflict")}})
     dec = decision_service.compute_full_decision(
         symbol=symbol, base_time=b.get("base_time"), current_price=rv["current_price"],
         horizon_predictions={}, cost_cfg=rv["cost_cfg"], cost_evidence=rv["cost_evidence"],
@@ -132,7 +167,19 @@ def _compute_server_bound(b):
         prediction_event_id=b.get("prediction_event_id"))
     if isinstance(dec, dict):
         dec["trusted_input_resolution"] = rv.get("calculation_trace")
-        dec["readiness"] = _readiness(dec, rv)
+        _rd = _readiness(dec, rv)
+        # P0-04：证券状态未知 / 证据未 ready → 绝不 LIVE_READY/HISTORICAL_STRICT
+        if (rv.get("status_uncertain") or not rv.get("decision_input_ready")) and _rd in ("LIVE_READY", "HISTORICAL_STRICT"):
+            _rd = "INSUFFICIENT_EVIDENCE"
+        dec["readiness"] = _rd
+        dec["input_readiness"] = {
+            "market_input_status": rv.get("market_input_status"),
+            "trading_rule_status": rv.get("trading_rule_status"),
+            "cost_config_status": rv.get("cost_config_status"),
+            "trading_price_status": rv.get("trading_price_status"),
+            "status_uncertain": rv.get("status_uncertain"),
+            "decision_input_ready": rv.get("decision_input_ready"),
+        }
     return dec
 
 
