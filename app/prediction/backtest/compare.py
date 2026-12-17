@@ -53,7 +53,12 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
     train_count = 0            # 实际训练批次次数
     _ml_kinds = ("lightgbm", "xgboost")
     model_train_state = {k: {"train_status": "not_trained", "trained_until": None,
-                             "stale_days": 0, "last_error": None} for k in _ml_kinds}
+                             "stale_days": 0, "last_error": None,
+                             # P0-01-C：训练追溯元数据（必须截止到训练/预测时点，不得写成 t+1）
+                             "training_cutoff": None, "training_sample_max_date": None,
+                             "training_dataset_fingerprint": None, "model_artifact_id": None,
+                             "model_version": None, "feature_version": None,
+                             "artifact_purpose": "backtest"} for k in _ml_kinds}
     model_train_counts = {k: 0 for k in _ml_kinds}
     last_ok_idx = {k: -1 for k in _ml_kinds}
     model_folds = {k: [] for k in _ml_kinds}   # 增量7：每 Fold 独立多目标 Strict 数据集训练记录
@@ -63,9 +68,10 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
         sub = d.iloc[:t + 1]
         cur = float(d["close"].iloc[t])
         act = {"high": float(d["high"].iloc[t + 1]), "low": float(d["low"].iloc[t + 1]), "close": float(d["close"].iloc[t + 1])}
-        _dstr = str(d["date"].iloc[t + 1])
-        _status = security_status.get_status(code, trade_date=_dstr)
-        _rule = trading_rules.get_rule(code, trade_date=_dstr, reference_price=cur, status=_status)
+        _pstr = str(d["date"].iloc[t])          # P0-01：as-of 预测时点日期
+        _dstr = str(d["date"].iloc[t + 1])      # 执行/标签日期（仅用于报告，不参与预测）
+        _status = security_status.get_status(code, trade_date=_pstr)
+        _rule = trading_rules.get_rule(code, trade_date=_pstr, reference_price=cur, status=_status)
         if getattr(_rule, "status_uncertain", False):
             status_uncertain_days += 1
             _uf = (getattr(_rule, "status_unknown_fields", "") or "").split(",")
@@ -115,8 +121,15 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
                 if _m is not None:
                     ml_models_cache[_kind] = _m
                     last_ok_idx[_kind] = t
+                    # P0-01-C：训练截止 = 预测时点 _pstr（不是执行日 _dstr）；追溯元数据一致截止到 t
+                    _last_fold = (model_folds[_kind][-1] if model_folds[_kind] else {})
                     model_train_state[_kind].update(
-                        train_status="success", trained_until=_dstr, stale_days=0, last_error=None)
+                        train_status="success", trained_until=_pstr, stale_days=0, last_error=None,
+                        training_cutoff=_pstr, training_sample_max_date=str(d["date"].iloc[t]),
+                        training_dataset_fingerprint=_last_fold.get("matrix_fingerprint"),
+                        model_artifact_id=_last_fold.get("model_artifact_id"),
+                        feature_version=(_last_fold.get("feature_version") or None),
+                        artifact_purpose="backtest")
                     model_train_counts[_kind] += 1
                     _any_new = True
                 else:
@@ -280,6 +293,17 @@ def run_compare(code: str, days=None, mc_sims=2000, refit_interval=None):
         "model_train_counts": model_train_counts,
         "model_folds": model_folds,
         "model_quality": model_quality,
+        "pit_audit": {
+            "prediction_basis": "as_of_prediction_time",
+            "rule_trade_date_policy": "prediction_time(t)",
+            # P0-01-B：拆分明细
+            "future_features_used_for_prediction": False,
+            "future_security_status_used_for_prediction": False,
+            "future_rule_used_for_prediction": False,
+            "future_label_used_for_evaluation": True,
+            "training_cutoff_policy": "training_cutoff == prediction_time(t), never t+1",
+            "label_available_at_policy": "UNKNOWN unless trusted vendor publish / verified local capture evidence exists",
+        },
     }
     metrics["_verdict"] = verdict
     metrics["_window"]["execution_status"] = overall

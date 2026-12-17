@@ -1,0 +1,154 @@
+"""增量13.8 · OOS 评估计算服务。
+
+基于真实 prediction_event 的服务器端预测分布 vs 成熟标签的实际行情，计算：
+- high/low/close MAE
+- P10/P25/P50/P75/P90 Pinball Loss（按目标）
+- 80% (P10-P90) / 50% (P25-P75) 覆盖率、80% 区间平均宽度
+- 路径 MAE / MFE（来自标签持有期路径，绝不用终点收益替代）
+- 终点收益 / 参考收益 / 可执行收益（严格分开，不混用）
+
+证据不足（validator 非 ELIGIBLE）→ 只落 BLOCKED 记录，不计算、不伪造。
+"""
+from __future__ import annotations
+
+import json
+
+from .. import prediction_events as pe
+from . import schemas, repository, validator
+
+_QTILES = (("p10", 0.10), ("p25", 0.25), ("p50", 0.50), ("p75", 0.75), ("p90", 0.90))
+_TARGETS = ("high", "low", "close")
+
+
+def _pinball(actual, q_pred, q):
+    d = actual - q_pred
+    return max(q * d, (q - 1.0) * d)
+
+
+def _metrics_from_distribution(dist, label):
+    m = {}
+    actual = {"high": label.get("target_high"),
+              "low": label.get("target_low"),
+              "close": label.get("target_close")}
+    maes, pinballs = {}, {}
+    for tgt in _TARGETS:
+        qd = (dist or {}).get(tgt) or {}
+        a = actual.get(tgt)
+        if a is None or qd.get("p50") is None:
+            maes[tgt] = None
+            pinballs[tgt] = None
+            continue
+        a = float(a)
+        maes[tgt] = round(abs(float(qd["p50"]) - a), 6)
+        pinballs[tgt] = {k: round(_pinball(a, float(qd[k]), q), 6)
+                         for k, q in _QTILES if qd.get(k) is not None}
+    cov80, cov50, widths = [], [], []
+    for tgt in _TARGETS:
+        qd = (dist or {}).get(tgt) or {}
+        a = actual.get(tgt)
+        if a is None or qd.get("p10") is None or qd.get("p90") is None:
+            continue
+        a = float(a)
+        cov80.append(1.0 if float(qd["p10"]) <= a <= float(qd["p90"]) else 0.0)
+        if qd.get("p25") is not None and qd.get("p75") is not None:
+            cov50.append(1.0 if float(qd["p25"]) <= a <= float(qd["p75"]) else 0.0)
+        widths.append(float(qd["p90"]) - float(qd["p10"]))
+
+    m["high_mae"] = maes["high"]
+    m["low_mae"] = maes["low"]
+    m["close_mae"] = maes["close"]
+    m["high_pinball_json"] = json.dumps(pinballs["high"]) if pinballs["high"] else None
+    m["low_pinball_json"] = json.dumps(pinballs["low"]) if pinballs["low"] else None
+    m["close_pinball_json"] = json.dumps(pinballs["close"]) if pinballs["close"] else None
+    m["coverage_80"] = round(sum(cov80) / len(cov80), 4) if cov80 else None
+    m["coverage_50"] = round(sum(cov50) / len(cov50), 4) if cov50 else None
+    m["interval_width_80"] = round(sum(widths) / len(widths), 6) if widths else None
+
+    # 路径指标严格来自标签路径（P0-02 Task3：endpoint P10 != MAE；终点收益 != path MAE/MFE）
+    pmin = label.get("path_min_return_from_entry")
+    pmax = label.get("path_max_return_from_entry")
+    m["path_min_return"] = pmin
+    m["path_max_return"] = pmax
+    m["path_mae"] = (abs(float(pmin)) if pmin is not None else None)
+    m["path_mfe"] = (float(pmax) if pmax is not None else None)
+    # 终点/参考/可执行收益严格分开（reference_return 不得冒充 executable_return）
+    m["endpoint_return"] = label.get("target_return")
+    m["reference_return"] = label.get("reference_return_from_anchor_close")
+    m["executable_return"] = label.get("executable_return_from_next_open")
+    return m
+
+
+def evaluate(prediction_event_id, label_id, *, expected_symbol=None, expected_horizon=None,
+             model_info=None, evaluator_version=schemas.EVALUATOR_VERSION,
+             calculation_version=schemas.CALCULATION_VERSION, fixture_mode=False):
+    v = validator.validate(prediction_event_id, label_id, expected_symbol=expected_symbol,
+                           expected_horizon=expected_horizon, model_info=model_info,
+                           fixture_mode=fixture_mode)
+    event = v.get("event") or {}
+    label = v.get("label") or {}
+    mi = v.get("model_info") or {}
+
+    rec = schemas.empty_record()
+    rec.update({
+        "evaluation_id": repository.make_evaluation_id(prediction_event_id, label_id, evaluator_version),
+        "prediction_event_id": prediction_event_id,
+        "label_id": label_id,
+        "symbol": event.get("symbol") or label.get("symbol"),
+        "horizon": event.get("horizon") or label.get("horizon"),
+        "model_name": mi.get("model_name"),
+        "model_version": mi.get("model_version"),
+        "model_artifact_id": mi.get("model_artifact_id"),
+        "model_training_cutoff": mi.get("training_cutoff"),
+        "training_dataset_fingerprint": mi.get("training_dataset_fingerprint"),
+        "artifact_purpose": mi.get("artifact_purpose"),
+        "feature_version": event.get("feature_version") or mi.get("feature_version"),
+        "feature_schema_version": mi.get("feature_schema_version"),
+        "calibration_version": event.get("calibration_version"),
+        "prediction_started_at": event.get("prediction_started_at"),
+        "prediction_completed_at": event.get("prediction_completed_at"),
+        "prediction_cutoff": event.get("prediction_cutoff"),
+        "prediction_distribution_json": event.get("pred_distribution_json"),
+        "prediction_input_snapshot_id": event.get("input_data_snapshot_id"),
+        "feature_snapshot_id": event.get("feature_snapshot_id"),
+        "label_date": label.get("anchor_date"),
+        "label_target_date": label.get("target_date"),
+        "label_available_at": label.get("label_available_at"),
+        "label_observed_at": label.get("label_observed_at"),
+        "label_maturity_status": label.get("label_status"),
+        "actual_data_snapshot_id": label.get("snapshot_id"),
+        "actual_data_content_hash": label.get("price_data_version"),
+        "actual_provider": label.get("provider"),
+        "actual_vendor_evidence_id": label.get("vendor_evidence_id"),
+        "actual_local_capture_evidence_id": label.get("local_capture_evidence_id"),
+        "actual_ohlc_json": json.dumps({k: label.get("target_" + k) for k in _TARGETS}),
+        "actual_path_metrics_json": json.dumps({
+            "path_min_return_from_entry": label.get("path_min_return_from_entry"),
+            "path_max_return_from_entry": label.get("path_max_return_from_entry"),
+        }),
+        "pit_status": v.get("evidence_mode"),
+        "label_status": label.get("label_status"),
+        "eligibility_status": v.get("eligibility_status"),
+        "eligibility_reasons_json": json.dumps(v.get("eligibility_reasons") or []),
+        "validation_evidence_json": json.dumps({
+            "evidence_mode": v.get("evidence_mode"),
+            "label_availability_source": v.get("label_availability_source"),
+            "training_cutoff": mi.get("training_cutoff"),
+            "prediction_cutoff": event.get("prediction_cutoff"),
+        }),
+        "calculation_version": calculation_version,
+        "evaluator_version": evaluator_version,
+        "is_test_fixture": 1 if v.get("is_test_fixture") else 0,
+        "sample_date": label.get("target_date") or label.get("anchor_date"),
+    })
+
+    if v.get("eligibility_status") != schemas.ELIGIBLE:
+        rec["evaluation_status"] = schemas.EVAL_NOT_EVALUATED
+        rec["oos_status"] = schemas.OOS_BLOCKED
+        return repository.save_evaluation(rec)
+
+    dist = pe.get_event_distribution(event) or {}
+    rec.update(_metrics_from_distribution(dist, label))
+    rec["evaluation_status"] = schemas.EVAL_EVALUATED
+    rec["oos_status"] = schemas.OOS_VALID
+    rec["label_status"] = "mature"
+    return repository.save_evaluation(rec)

@@ -67,6 +67,44 @@ def _validate_server_bound_spec(pei, pid):
     return None
 
 
+def _load_mae_mfe_provenance_from_oos(symbol, horizon):
+    """P0-02/Task5：正式 MAE/MFE 只来自 OOS Evaluation 聚合（ELIGIBLE 真实样本）。
+
+    无足够的真实 OOS 样本 → 返回 {}（→ risk_analyzer 判 mae_evidence_missing → INSUFFICIENT）。
+    绝不回退到成熟标签冒充 OOS，绝不放宽 risk_analyzer 门禁，绝不硬编码 strict_pit_pass。
+    """
+    try:
+        from ..oos_evaluation import aggregation_service as _agg
+        res = _agg.aggregate(symbol=str(symbol), horizon=str(horizon),
+                             include_fixtures=False,
+                             min_samples=getattr(_agg, "DEFAULT_MIN_SAMPLES", 20))
+    except Exception:
+        return {}
+    if not res or res.get("status") != "OK":
+        return {}
+    agg = res.get("metrics") or {}
+    n = int(res.get("sample_count") or 0)
+    if n <= 0 or agg.get("path_mae") is None:
+        return {}
+    return {
+        "expected_mae": abs(float(agg.get("path_mae"))),
+        "expected_mfe": float(agg.get("path_mfe") or 0.0),
+        "mae_horizon": str(horizon), "mfe_horizon": str(horizon),
+        "mae_source": "out_of_sample", "mfe_source": "out_of_sample",
+        "mae_evidence_detail": "oos_evaluation_aggregate",
+        "mae_sample_count": n, "sample_count": n,
+        "mae_sample_period": res.get("sample_period"),
+        "mae_oos_status": "valid", "oos_status": "valid",
+        "label_maturity_status": "mature",
+        "mae_pit_qualification": "strict_pit", "pit_qualification": "strict_pit",
+        "mae_calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
+        "calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
+        "oos_evaluation_ids": res.get("evaluation_ids", []),
+        "model_versions": res.get("model_versions", []),
+        "feature_versions": res.get("feature_versions", []),
+    }
+
+
 def _load_mae_mfe_provenance(symbol, horizon):
     """P0-04：从 DB 真实成熟标签读取 MAE/MFE（path_min_return_from_entry / path_max_return_from_entry）。
     只读取真实字段并核验成熟度；OOS/PIT 资格只能由真实证据判定，缺失则标记 unverified（→ 风险降级）。
@@ -213,6 +251,95 @@ def _selected_trace(rec_h, per_horizon, selection, event):
     }
 
 
+_HORIZON_DAYS = {"T+1": 1, "T+3": 3, "T+5": 5}
+
+
+def build_server_bound_horizons(symbol, prediction_event_ids, prediction_event_id=None):
+    """P0-01(round2): 从 DB 逐周期读取真实分布并做「周期/绑定/一致性」校验。
+
+    返回 dict: ok / blocked_reason / horizons{h:hpred} / events{h:event} /
+    per_horizon_status{h:{status,...}} / trace。status ∈
+    ok / event_missing / horizon_event_mismatch / distribution_missing。
+    致命（event_missing / horizon_event_mismatch / 跨周期 symbol·snapshot·feature_snapshot·date·version 不一致）→ ok=False。
+    """
+    ids = {}
+    if isinstance(prediction_event_ids, dict) and prediction_event_ids:
+        ids = {k: v for k, v in prediction_event_ids.items() if isinstance(v, str) and v.strip()}
+    elif isinstance(prediction_event_id, str) and prediction_event_id.strip():
+        _ev0 = pev.get_prediction_event(prediction_event_id)
+        if _ev0 is None:
+            return {"ok": False, "blocked_reason": "prediction_event_not_found(%s)" % prediction_event_id,
+                    "horizons": {}, "events": {}, "per_horizon_status": {}, "trace": {"requested": [prediction_event_id]}}
+        ids = {_ev0.get("horizon"): prediction_event_id}
+    if not ids:
+        return {"ok": False, "blocked_reason": "prediction_event_id_required", "horizons": {},
+                "events": {}, "per_horizon_status": {}, "trace": {}}
+
+    events, phs, ok_h = {}, {}, {}
+    for h, eid in ids.items():
+        ev = pev.get_prediction_event(eid)
+        events[h] = ev
+        if ev is None:
+            phs[h] = {"status": "event_missing", "prediction_event_id": eid}; continue
+        if str(ev.get("horizon")) != str(h):
+            phs[h] = {"status": "horizon_event_mismatch", "prediction_event_id": eid,
+                      "event_horizon": ev.get("horizon"), "requested_horizon": h}; continue
+        cq = (pev.get_event_distribution(ev) or {}).get("close") or {}
+        if not cq:
+            phs[h] = {"status": "distribution_missing", "prediction_event_id": eid}; continue
+        phs[h] = {"status": "ok", "prediction_event_id": eid}
+        ok_h[h] = (ev, cq)
+
+    def _blk(reason):
+        return {"ok": False, "blocked_reason": reason, "horizons": {}, "events": events,
+                "per_horizon_status": phs, "trace": {"requested": list(ids)}}
+    for h, st in phs.items():
+        if st["status"] == "event_missing":
+            return _blk("prediction_event_missing(horizon=%s)" % h)
+        if st["status"] == "horizon_event_mismatch":
+            return _blk("horizon_event_mismatch(horizon=%s,event_horizon=%s)" % (h, st["event_horizon"]))
+    exist = [ev for ev in events.values() if ev is not None]
+    if exist:
+        def _d(f):
+            return {str(ev.get(f) or "") for ev in exist}
+        if _d("symbol") != {str(symbol or "")}:
+            return _blk("event_symbol_mismatch")
+        if len(_d("input_data_snapshot_id")) > 1:
+            return _blk("multi_horizon_snapshot_mismatch: 多周期事件必须共享同一可信行情快照")
+        if len(_d("feature_snapshot_id")) > 1:
+            return _blk("multi_horizon_feature_snapshot_mismatch: 多周期事件特征快照不一致")
+        if len(_d("data_as_of")) > 1:
+            return _blk("multi_horizon_date_mismatch: 多周期事件预测日期不一致")
+        if len(_d("feature_version")) > 1:
+            return _blk("multi_horizon_version_mismatch: 多周期事件特征版本不一致")
+
+    horizons = {}
+    for h, (ev, cq) in ok_h.items():
+        _hd = _HORIZON_DAYS.get(h)
+        _tday = ev.get("data_as_of")
+        _td = None
+        try:
+            from .. import trading_calendar as _tc
+            if _hd and _tday:
+                _td = _tc.next_trading_day(str(_tday), _hd)
+        except Exception:
+            _td = None
+        _hp = {k: cq.get(k) for k in _REQUIRED_Q}
+        _hp.update({"model_version": ev.get("model_version"), "feature_version": ev.get("feature_version"),
+                    "model_name": ev.get("model_name"), "calibration_status": ev.get("calibration_version"),
+                    "pit_status": ev.get("pit_status"), "horizon": h, "horizon_days": _hd, "target_date": _td})
+        _hp.update(_load_mae_mfe_provenance_from_oos(symbol, h))  # Task5: 仅用 OOS Evaluation 聚合
+        horizons[h] = _hp
+    if not horizons:
+        return {"ok": False, "blocked_reason": "no_computable_horizon: 所有周期均缺分布",
+                "horizons": {}, "events": events, "per_horizon_status": phs,
+                "trace": {"requested": list(ids), "computed": []}}
+    return {"ok": True, "blocked_reason": None, "horizons": horizons,
+            "events": {h: events[h] for h in horizons}, "per_horizon_status": phs,
+            "trace": {"requested": list(ids), "computed": list(horizons),
+                      "distribution_source": "db_prediction_event.pred_distribution_json"}}
+
+
 def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
                           cost_cfg=None, cost_evidence=None, market_rule_evidence=None,
                           risk_params=None, capital=None, shares=None, board=None, is_st=False,
@@ -233,47 +360,14 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
         _spec_err = _validate_server_bound_spec(prediction_event_ids, prediction_event_id)
         if _spec_err:
             return _blocked_decision(symbol, "invalid_prediction_event_spec: " + _spec_err)
-        ids = {}
-        if isinstance(prediction_event_ids, dict):
-            ids = dict(prediction_event_ids)
-        elif isinstance(prediction_event_id, str) and prediction_event_id.strip():
-            _ev0 = pev.get_prediction_event(prediction_event_id)
-            if _ev0:
-                ids = {_ev0.get("horizon"): prediction_event_id}
-        _sb_events, _sb_horizons = {}, {}
-        _hd_map = {"T+1": 1, "T+3": 3, "T+5": 5}
-        _base_day = trade_date or (str(base_time).split("T")[0] if base_time else None)
-        for _h, _eid in ids.items():
-            if not isinstance(_eid, str) or not _eid.strip():
-                continue
-            _ev = pev.get_prediction_event(_eid)
-            _sb_events[_h] = _ev
-            if not _ev:
-                continue
-            _dist = pev.get_event_distribution(_ev)
-            _cq = (_dist or {}).get("close") or {}
-            if not _cq:
-                continue
-            _hd = _hd_map.get(_h)
-            _tday = _ev.get("data_as_of") or _base_day
-            _td = None
-            try:
-                from .. import trading_calendar as _tc
-                if _hd and _tday:
-                    _td = _tc.next_trading_day(str(_tday), _hd)
-            except Exception:
-                _td = None
-            _hp = {k: _cq.get(k) for k in _REQUIRED_Q}
-            _hp.update({"model_version": _ev.get("model_version"),
-                        "feature_version": _ev.get("feature_version"),
-                        "model_name": _ev.get("model_name"),
-                        "calibration_status": _ev.get("calibration_version"),
-                        "pit_status": _ev.get("pit_status"),
-                        "horizon": _h, "horizon_days": _hd, "target_date": _td})
-            _hp.update(_load_mae_mfe_provenance(symbol, _h))
-            _sb_horizons[_h] = _hp
-        horizon_predictions = _sb_horizons
-        prediction_events = _sb_events
+        if not horizon_predictions:
+            # 直接调用方（未预构建）：用 DB 事件逐周期构建并校验
+            _hb = build_server_bound_horizons(symbol, prediction_event_ids, prediction_event_id)
+            if not _hb.get("ok"):
+                return _blocked_decision(symbol, _hb.get("blocked_reason") or "server_bound_horizon_build_failed")
+            horizon_predictions = _hb["horizons"]
+            prediction_events = _hb["events"]
+        # 否则：调用方已按 DB 事件构建并校验逐周期分布（P0-01 round2），直接使用
 
     # 解析单事件 + 逐周期事件
     single_event = prediction_event

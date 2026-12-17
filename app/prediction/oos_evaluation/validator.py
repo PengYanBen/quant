@@ -1,0 +1,159 @@
+"""增量13.8 · OOS 样本准入验证器。
+
+原则：**不信任调用方传入的 oos_status / pit_status / label_maturity_status / eligible**。
+所有关键事实一律服务器端重读并重算：
+  - 预测事件：prediction_events.get_prediction_event（真实存在、status、分布、cutoff、快照）；
+  - Strict PIT：prediction_events.classify_evidence_mode（DB 重算，不信事件自报字符串）；
+  - 标签：phase1_store.get_multitarget_label（成熟度、字段、证据、可用时间）。
+任何关键时间/证据无法验证 → BLOCKED（fail-closed），绝不放宽。
+"""
+from __future__ import annotations
+
+from .. import prediction_events as pe
+from .. import phase1_store as ps
+from .. import timeutil
+from . import schemas
+
+_VALID_PRED_STATUS = {"ok", "done", "valid", "success", "completed", "ready"}
+
+
+def _aware(x):
+    try:
+        return timeutil.to_aware(x)
+    except Exception:
+        return None
+
+
+def _verdict(status, reasons, event, label, emode, model_info=None, fixture_mode=False):
+    label = label or {}
+    event = event or {}
+    model_info = model_info or {}
+    return {
+        "eligibility_status": status,
+        "eligibility_reasons": list(reasons or []),
+        "evidence_mode": emode,
+        "event": event,
+        "label": label,
+        "model_info": model_info,
+        "label_available_at": label.get("label_available_at"),
+        "label_availability_source": label.get("label_availability_source"),
+        "is_test_fixture": bool(fixture_mode or model_info.get("is_test_fixture")
+                                or event.get("is_test_fixture")),
+    }
+
+
+def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_horizon=None,
+             model_info=None, fixture_mode=False) -> dict:
+    model_info = model_info or {}
+    reasons_block, reasons_reject = [], []
+
+    event = pe.get_prediction_event(prediction_event_id)
+    if not event:
+        return _verdict(schemas.REJECTED, ["prediction_event_missing"], None, None, None)
+    label = ps.get_multitarget_label(label_id)
+    if not label:
+        return _verdict(schemas.REJECTED, ["label_missing"], event, None, None)
+
+    sym = str(event.get("symbol") or "")
+    hor = str(event.get("horizon") or "")
+
+    # ---- 身份匹配（REJECT：明确不合法）----
+    if expected_symbol is not None and str(expected_symbol) != sym:
+        reasons_reject.append("symbol_mismatch_expected(%s!=%s)" % (expected_symbol, sym))
+    if str(label.get("symbol") or "") != sym:
+        reasons_reject.append("label_symbol_mismatch(%s!=%s)" % (label.get("symbol"), sym))
+    if expected_horizon is not None and str(expected_horizon) != hor:
+        reasons_reject.append("horizon_mismatch_expected(%s!=%s)" % (expected_horizon, hor))
+    if str(label.get("horizon") or "") != hor:
+        reasons_reject.append("label_horizon_mismatch(%s!=%s)" % (label.get("horizon"), hor))
+
+    # ---- 预测事件完整性（BLOCK：无法验证）----
+    if str(event.get("prediction_status") or "").lower() not in _VALID_PRED_STATUS:
+        reasons_block.append("prediction_status_invalid(%s)" % event.get("prediction_status"))
+    if not pe.get_event_distribution(event):
+        reasons_block.append("pred_distribution_missing")
+    if not str(event.get("prediction_cutoff") or "").strip():
+        reasons_block.append("prediction_cutoff_missing")
+    if not str(event.get("input_data_snapshot_id") or "").strip() or \
+            not str(event.get("feature_snapshot_id") or "").strip():
+        reasons_block.append("snapshot_ids_missing")
+
+    # ---- Strict PIT 重算（不信事件字符串）----
+    mode = pe.classify_evidence_mode(event) or {}
+    emode = mode.get("mode")
+    if emode != schemas.EVIDENCE_STRICT:
+        if emode == schemas.EVIDENCE_LIVE:
+            reasons_block.append("pit_not_strict_only_live_observed")
+        else:
+            issues = mode.get("issues") or []
+            tail = (": " + ",".join(map(str, issues[:6]))) if issues else ""
+            reasons_block.append("pit_not_strict(%s%s)" % (emode, tail))
+
+    # ---- 模型 OOS 追溯 ----
+    purpose = model_info.get("artifact_purpose")
+    if not purpose:
+        reasons_block.append("model_artifact_purpose_missing")
+    elif str(purpose).lower() in {"fixture", "backtest", "synthetic", "test"}:
+        reasons_block.append("model_not_production_purpose(%s)" % purpose)
+    if not str(model_info.get("model_version") or "").strip():
+        reasons_block.append("model_version_missing")
+
+    pred_cut = _aware(event.get("prediction_cutoff"))
+    if model_info.get("is_statistical_baseline"):
+        if not str(model_info.get("algorithm_version") or "").strip():
+            reasons_block.append("baseline_algorithm_version_missing")
+    else:
+        tc = model_info.get("training_cutoff")
+        fp = model_info.get("training_dataset_fingerprint")
+        if not tc:
+            reasons_block.append("model_training_cutoff_missing")
+        if not fp:
+            reasons_block.append("model_training_fingerprint_missing")
+        tca = _aware(tc)
+        if tca is not None and pred_cut is not None and tca >= pred_cut:
+            reasons_reject.append("model_training_cutoff_not_before_prediction(%s>=%s)"
+                                  % (tc, event.get("prediction_cutoff")))
+
+    # ---- Ensemble：必须可追溯组件与权重，不因组件有记录就自动通过 ----
+    if model_info.get("is_ensemble"):
+        if not model_info.get("components"):
+            reasons_block.append("ensemble_components_missing")
+        if not (model_info.get("weights_version") or model_info.get("weights_json")):
+            reasons_block.append("ensemble_weights_missing")
+
+    # ---- 标签验证 ----
+    if str(label.get("label_status") or "") != "mature":
+        reasons_reject.append("label_not_mature(%s)" % label.get("label_status"))
+    for k in ("symbol", "anchor_date", "horizon", "target_date"):
+        if not str(label.get(k) or "").strip():
+            reasons_block.append("label_field_missing(%s)" % k)
+    if not (label.get("calculation_version") or label.get("calculation_rule_version")):
+        reasons_block.append("label_calculation_version_missing")
+    actual_ev = label.get("vendor_evidence_id") or label.get("data_vintage_id")
+    if not actual_ev:
+        reasons_block.append("label_actual_evidence_missing")
+
+    # P0-01-A：label_available_at 必须来自可信供应商发布时间 / 可核验采集（显式来源），
+    # 不得用交易日 15:00 / 00:00 之类名义时间冒充。
+    lat = label.get("label_available_at")
+    src = label.get("label_availability_source")
+    if not lat:
+        reasons_block.append("label_available_at_missing")
+    elif src not in ("vendor_published_at", "local_capture_observed"):
+        reasons_block.append("label_available_at_unverified_source(%s)" % src)
+
+    # ---- 时间顺序：prediction_cutoff < label_available_at ----
+    lat_a = _aware(lat)
+    if pred_cut is not None and lat_a is not None and pred_cut >= lat_a:
+        reasons_reject.append("prediction_cutoff_not_before_label_available(%s>=%s)"
+                              % (event.get("prediction_cutoff"), lat))
+
+    # ---- 汇总 ----
+    if reasons_reject:
+        status = schemas.REJECTED
+    elif reasons_block:
+        status = schemas.BLOCKED
+    else:
+        status = schemas.ELIGIBLE
+    return _verdict(status, reasons_reject + reasons_block, event, label, emode,
+                    model_info, fixture_mode)

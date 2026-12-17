@@ -22,6 +22,13 @@ router.include_router(_mh_api.router)
 from . import phase1_api as _p1_api  # noqa: E402
 router.include_router(_p1_api.router)
 
+# 增量13.8：OOS Evaluation 只读查询路由（同一 /api/prediction 前缀）
+try:
+    from .oos_evaluation import api as _oos_api  # noqa: E402
+    router.include_router(_oos_api.router)
+except Exception:
+    pass
+
 try:
     repository.init_db()
     repository.mark_stale_tasks()  # P2-04：启动时把上次遗留的 pending/running 标为 interrupted
