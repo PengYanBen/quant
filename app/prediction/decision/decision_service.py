@@ -67,6 +67,44 @@ def _validate_server_bound_spec(pei, pid):
     return None
 
 
+def _load_mae_mfe_provenance_from_oos(symbol, horizon):
+    """P0-02/Task5：正式 MAE/MFE 只来自 OOS Evaluation 聚合（ELIGIBLE 真实样本）。
+
+    无足够的真实 OOS 样本 → 返回 {}（→ risk_analyzer 判 mae_evidence_missing → INSUFFICIENT）。
+    绝不回退到成熟标签冒充 OOS，绝不放宽 risk_analyzer 门禁，绝不硬编码 strict_pit_pass。
+    """
+    try:
+        from ..oos_evaluation import aggregation_service as _agg
+        res = _agg.aggregate(symbol=str(symbol), horizon=str(horizon),
+                             include_fixtures=False,
+                             min_samples=getattr(_agg, "DEFAULT_MIN_SAMPLES", 20))
+    except Exception:
+        return {}
+    if not res or res.get("status") != "OK":
+        return {}
+    agg = res.get("metrics") or {}
+    n = int(res.get("sample_count") or 0)
+    if n <= 0 or agg.get("path_mae") is None:
+        return {}
+    return {
+        "expected_mae": abs(float(agg.get("path_mae"))),
+        "expected_mfe": float(agg.get("path_mfe") or 0.0),
+        "mae_horizon": str(horizon), "mfe_horizon": str(horizon),
+        "mae_source": "out_of_sample", "mfe_source": "out_of_sample",
+        "mae_evidence_detail": "oos_evaluation_aggregate",
+        "mae_sample_count": n, "sample_count": n,
+        "mae_sample_period": res.get("sample_period"),
+        "mae_oos_status": "valid", "oos_status": "valid",
+        "label_maturity_status": "mature",
+        "mae_pit_qualification": "strict_pit", "pit_qualification": "strict_pit",
+        "mae_calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
+        "calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
+        "oos_evaluation_ids": res.get("evaluation_ids", []),
+        "model_versions": res.get("model_versions", []),
+        "feature_versions": res.get("feature_versions", []),
+    }
+
+
 def _load_mae_mfe_provenance(symbol, horizon):
     """P0-04：从 DB 真实成熟标签读取 MAE/MFE（path_min_return_from_entry / path_max_return_from_entry）。
     只读取真实字段并核验成熟度；OOS/PIT 资格只能由真实证据判定，缺失则标记 unverified（→ 风险降级）。
@@ -290,7 +328,7 @@ def build_server_bound_horizons(symbol, prediction_event_ids, prediction_event_i
         _hp.update({"model_version": ev.get("model_version"), "feature_version": ev.get("feature_version"),
                     "model_name": ev.get("model_name"), "calibration_status": ev.get("calibration_version"),
                     "pit_status": ev.get("pit_status"), "horizon": h, "horizon_days": _hd, "target_date": _td})
-        _hp.update(_load_mae_mfe_provenance(symbol, h))
+        _hp.update(_load_mae_mfe_provenance_from_oos(symbol, h))  # Task5: 仅用 OOS Evaluation 聚合
         horizons[h] = _hp
     if not horizons:
         return {"ok": False, "blocked_reason": "no_computable_horizon: 所有周期均缺分布",

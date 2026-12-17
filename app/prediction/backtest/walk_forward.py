@@ -51,15 +51,29 @@ def _predict_day(d, t: int, code: str, mc_sims: int = 2000):
     status = security_status.get_status(code, trade_date=predict_time)
     rule = trading_rules.get_rule(code, trade_date=predict_time, reference_price=cur, status=status)
     r = predict_statistical(sub, code, mc_sims=mc_sims, rule=rule)
+    execution_date = execution_time
     audit = {
+        # P0-01-A：三阶段时间语义，严格区分，不得混用
         "prediction_time": predict_time,
-        "execution_time": execution_time,
-        "label_available_time": execution_time,
+        "prediction_cutoff": predict_time,        # as-of 预测时点（仅用 <= 此日信息）
+        "execution_date": execution_date,         # 目标执行日 = t+1（执行/成交用，非标签可用时间）
+        "execution_time": execution_date,         # 兼容别名
+        "label_date": execution_date,             # 标签对应交易日
+        "label_available_at": None,               # P0-01-A：无供应商发布时间/可核验采集证据 → UNKNOWN，不得用交易日冒充
+        "label_observed_at": None,                # 系统实际观测到标签时间：回测原始 df 无证据 → UNKNOWN
+        "label_availability_status": "UNKNOWN",
+        "label_available_time": None,             # 旧字段保留但不等于执行日
         "rule_trade_date": rule.trade_date,
         "rule_id": rule.rule_id,
         "status_source_trade_date": predict_time,
         "status_uncertain": bool(getattr(rule, "status_uncertain", False)),
         "status_unknown_fields": getattr(rule, "status_unknown_fields", ""),
+        # P0-01-B：明确未来数据用途（替代易混淆的 future_rows_read）
+        "prediction_input_max_date": predict_time,
+        "future_features_used_for_prediction": False,
+        "future_security_status_used_for_prediction": False,
+        "future_rule_used_for_prediction": False,
+        "future_label_used_for_evaluation": True,
     }
     return r, audit
 
@@ -182,10 +196,16 @@ def run_backtest(code: str, days=None, mc_sims=2000):
         "pit_audit": {
             "prediction_basis": "as_of_prediction_time",
             "rule_trade_date_policy": "prediction_time(t)",
-            "future_rows_read": False,
             "audited_days": len(asof_audit),
             "first": (asof_audit[0] if asof_audit else None),
             "last": (asof_audit[-1] if asof_audit else None),
+            # P0-01-B：拆分明细（不再用易混淆的 future_rows_read 作唯一结论）
+            "prediction_input_max_date_policy": "t (prediction_time)",
+            "future_features_used_for_prediction": False,
+            "future_security_status_used_for_prediction": False,
+            "future_rule_used_for_prediction": False,
+            "future_label_used_for_evaluation": True,
+            "label_available_at_policy": "UNKNOWN unless trusted vendor publish / verified local capture evidence exists",
         },
     }
     metrics["_meta"]["execution_status"] = overall
