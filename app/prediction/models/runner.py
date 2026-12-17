@@ -18,6 +18,7 @@ from .. import trading_rules, security_status
 from .. import config as pconfig
 from .. import timeutil
 from .. import prediction_events as _pe
+from .. import event_status
 
 
 def _validate_finalized(targets: dict):
@@ -171,7 +172,7 @@ def _record_events(out, code, ctx, started):
                 feature_snapshot_id=ctx.get("feature_snapshot_id"),
                 model_name=mkey, model_version=mv,
                 feature_version=ctx.get("feature_version"), calibration_version=cal_v,
-                prediction_cutoff=ctx.get("prediction_cutoff"), prediction_status="produced",
+                prediction_cutoff=ctx.get("prediction_cutoff"), prediction_status=event_status.DEFAULT_PRODUCED_STATUS,
                 pit_evidence=evidence, prediction_snapshot_id=ctx.get("prediction_snapshot_id"),
                 pred_distribution=dist)
             created.append({"model": mkey, "prediction_event_id": ev["prediction_event_id"],

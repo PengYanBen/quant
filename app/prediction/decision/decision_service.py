@@ -67,15 +67,21 @@ def _validate_server_bound_spec(pei, pid):
     return None
 
 
-def _load_mae_mfe_provenance_from_oos(symbol, horizon):
-    """P0-02/Task5：正式 MAE/MFE 只来自 OOS Evaluation 聚合（ELIGIBLE 真实样本）。
+def _load_mae_mfe_provenance_from_oos(symbol, horizon, model_name=None, model_version=None,
+                                      feature_version=None, calibration_version=None):
+    """P0-05：正式 MAE/MFE 只来自 OOS Evaluation 聚合，且严格精确匹配
+    symbol+horizon+model_name+model_version+feature_version+calibration_version。
 
-    无足够的真实 OOS 样本 → 返回 {}（→ risk_analyzer 判 mae_evidence_missing → INSUFFICIENT）。
-    绝不回退到成熟标签冒充 OOS，绝不放宽 risk_analyzer 门禁，绝不硬编码 strict_pit_pass。
+    绝不跨模型 / 版本 / 周期混合风险数据；MAE / MFE / sample_count / sample_period
+    任一缺失 → 返回 {}（→ risk_analyzer 判 mae_evidence_missing → INSUFFICIENT）。
+    绝不用 0 / 默认值 / 估算值冒充真实证据，绝不回退成熟标签，绝不放宽门禁。
     """
+    import hashlib as _hashlib
     try:
         from ..oos_evaluation import aggregation_service as _agg
         res = _agg.aggregate(symbol=str(symbol), horizon=str(horizon),
+                             model_name=model_name, model_version=model_version,
+                             feature_version=feature_version, calibration_version=calibration_version,
                              include_fixtures=False,
                              min_samples=getattr(_agg, "DEFAULT_MIN_SAMPLES", 20))
     except Exception:
@@ -84,22 +90,35 @@ def _load_mae_mfe_provenance_from_oos(symbol, horizon):
         return {}
     agg = res.get("metrics") or {}
     n = int(res.get("sample_count") or 0)
-    if n <= 0 or agg.get("path_mae") is None:
+    path_mae = agg.get("path_mae")
+    path_mfe = agg.get("path_mfe")
+    sample_period = res.get("sample_period")
+    # P0-05 Task3：证据缺失一律不通过，绝不用 0 / 默认值冒充
+    if n <= 0 or path_mae is None or path_mfe is None or not sample_period:
         return {}
+    ev_ids = res.get("evaluation_ids", []) or []
+    fp = _hashlib.sha256(("%s|%s|%s|%s|%s|%s|%s" % (
+        symbol, horizon, model_name, model_version, feature_version, calibration_version,
+        ",".join(map(str, ev_ids)))).encode("utf-8")).hexdigest()
+    calc_v = agg.get("calculation_version") or "oos_calculation_v1"
     return {
-        "expected_mae": abs(float(agg.get("path_mae"))),
-        "expected_mfe": float(agg.get("path_mfe") or 0.0),
+        "expected_mae": abs(float(path_mae)),
+        "expected_mfe": abs(float(path_mfe)),
         "mae_horizon": str(horizon), "mfe_horizon": str(horizon),
         "mae_source": "out_of_sample", "mfe_source": "out_of_sample",
         "mae_evidence_detail": "oos_evaluation_aggregate",
         "mae_sample_count": n, "sample_count": n,
-        "mae_sample_period": res.get("sample_period"),
+        "mae_sample_period": sample_period, "sample_period": sample_period,
         "mae_oos_status": "valid", "oos_status": "valid",
         "label_maturity_status": "mature",
         "mae_pit_qualification": "strict_pit", "pit_qualification": "strict_pit",
-        "mae_calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
-        "calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
-        "oos_evaluation_ids": res.get("evaluation_ids", []),
+        "mae_calculation_version": calc_v, "calculation_version": calc_v,
+        "oos_evaluation_ids": ev_ids,
+        "oos_sample_count": n, "oos_sample_period": sample_period,
+        "path_mae": abs(float(path_mae)), "path_mfe": abs(float(path_mfe)),
+        "risk_evidence_model": model_name, "risk_evidence_model_version": model_version,
+        "risk_evidence_feature_version": feature_version,
+        "risk_evidence_fingerprint": fp,
         "model_versions": res.get("model_versions", []),
         "feature_versions": res.get("feature_versions", []),
     }
@@ -328,7 +347,10 @@ def build_server_bound_horizons(symbol, prediction_event_ids, prediction_event_i
         _hp.update({"model_version": ev.get("model_version"), "feature_version": ev.get("feature_version"),
                     "model_name": ev.get("model_name"), "calibration_status": ev.get("calibration_version"),
                     "pit_status": ev.get("pit_status"), "horizon": h, "horizon_days": _hd, "target_date": _td})
-        _hp.update(_load_mae_mfe_provenance_from_oos(symbol, h))  # Task5: 仅用 OOS Evaluation 聚合
+        _hp["prediction_event_id"] = ev.get("prediction_event_id")
+        _hp.update(_load_mae_mfe_provenance_from_oos(
+            symbol, h, model_name=ev.get("model_name"), model_version=ev.get("model_version"),
+            feature_version=ev.get("feature_version"), calibration_version=ev.get("calibration_version")))
         horizons[h] = _hp
     if not horizons:
         return {"ok": False, "blocked_reason": "no_computable_horizon: 所有周期均缺分布",

@@ -1,27 +1,50 @@
-"""增量13.8 · OOS 样本准入验证器。
+"""增量13.9 · OOS 样本准入验证器（P0-01 状态协议统一 + P0-04 时间严格 fail-closed）。
 
 原则：**不信任调用方传入的 oos_status / pit_status / label_maturity_status / eligible**。
 所有关键事实一律服务器端重读并重算：
   - 预测事件：prediction_events.get_prediction_event（真实存在、status、分布、cutoff、快照）；
   - Strict PIT：prediction_events.classify_evidence_mode（DB 重算，不信事件自报字符串）；
   - 标签：phase1_store.get_multitarget_label（成熟度、字段、证据、可用时间）。
+
+P0-01：状态使用统一 event_status 协议（含 "produced"），且合法状态仍需分布+快照齐全。
+P0-04：所有关键时间必须可解析且带时区，不可解析/无时区 → BLOCKED；时间比较绝不因 None 跳过。
 任何关键时间/证据无法验证 → BLOCKED（fail-closed），绝不放宽。
 """
 from __future__ import annotations
 
+import datetime as _dt
+
 from .. import prediction_events as pe
 from .. import phase1_store as ps
 from .. import timeutil
+from .. import event_status
 from . import schemas
 
-_VALID_PRED_STATUS = {"ok", "done", "valid", "success", "completed", "ready"}
 
+def _strict_ts(x):
+    """严格时间解析：返回 (ok, aware_datetime)。
 
-def _aware(x):
+    - epoch 数字 → 视为 UTC（明确时区，不猜测）；
+    - 字符串 → fromisoformat（支持 Z）；**必须带时区**，否则视为不可验证；
+    - 不可解析/空/无时区 → (False, None)。
+    """
+    if x is None or isinstance(x, bool):
+        return False, None
+    if isinstance(x, (int, float)):
+        try:
+            return True, _dt.datetime.fromtimestamp(float(x), tz=_dt.timezone.utc)
+        except Exception:
+            return False, None
+    s = str(x).strip()
+    if not s:
+        return False, None
     try:
-        return timeutil.to_aware(x)
+        dt = _dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
     except Exception:
-        return None
+        return False, None
+    if dt.tzinfo is None:
+        return False, None  # 无时区，不猜测
+    return True, dt
 
 
 def _verdict(status, reasons, event, label, emode, model_info=None, fixture_mode=False):
@@ -67,16 +90,31 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
     if str(label.get("horizon") or "") != hor:
         reasons_reject.append("label_horizon_mismatch(%s!=%s)" % (label.get("horizon"), hor))
 
-    # ---- 预测事件完整性（BLOCK：无法验证）----
-    if str(event.get("prediction_status") or "").lower() not in _VALID_PRED_STATUS:
-        reasons_block.append("prediction_status_invalid(%s)" % event.get("prediction_status"))
+    # ---- P0-01：预测事件状态协议（统一 event_status；失败状态明确拒绝）----
+    pstatus = event.get("prediction_status")
+    if event_status.is_failed_status(pstatus):
+        reasons_block.append("prediction_failed(%s)" % pstatus)
+    elif not event_status.is_producible_status(pstatus):
+        reasons_block.append("prediction_status_invalid(%s)" % pstatus)
+    # 合法状态仍需分布+快照齐全（不允许仅靠白名单放行）
     if not pe.get_event_distribution(event):
         reasons_block.append("pred_distribution_missing")
-    if not str(event.get("prediction_cutoff") or "").strip():
-        reasons_block.append("prediction_cutoff_missing")
     if not str(event.get("input_data_snapshot_id") or "").strip() or \
             not str(event.get("feature_snapshot_id") or "").strip():
         reasons_block.append("snapshot_ids_missing")
+
+    # ---- P0-04：严格时间（预测时间字段）----
+    pcut_ok, pred_cut = _strict_ts(event.get("prediction_cutoff"))
+    if not pcut_ok:
+        reasons_block.append("prediction_cutoff_unparseable_or_naive(%s)" % event.get("prediction_cutoff"))
+    st_ok, pred_start = _strict_ts(event.get("prediction_started_at"))
+    ct_ok, pred_done = _strict_ts(event.get("prediction_completed_at"))
+    if not st_ok:
+        reasons_block.append("prediction_started_at_unparseable_or_naive")
+    if not ct_ok:
+        reasons_block.append("prediction_completed_at_unparseable_or_naive")
+    if st_ok and ct_ok and pred_done < pred_start:
+        reasons_reject.append("prediction_completed_before_started")
 
     # ---- Strict PIT 重算（不信事件字符串）----
     mode = pe.classify_evidence_mode(event) or {}
@@ -98,7 +136,6 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
     if not str(model_info.get("model_version") or "").strip():
         reasons_block.append("model_version_missing")
 
-    pred_cut = _aware(event.get("prediction_cutoff"))
     if model_info.get("is_statistical_baseline"):
         if not str(model_info.get("algorithm_version") or "").strip():
             reasons_block.append("baseline_algorithm_version_missing")
@@ -109,12 +146,22 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
             reasons_block.append("model_training_cutoff_missing")
         if not fp:
             reasons_block.append("model_training_fingerprint_missing")
-        tca = _aware(tc)
-        if tca is not None and pred_cut is not None and tca >= pred_cut:
+        tc_ok, tc_dt = _strict_ts(tc)
+        if tc and not tc_ok:
+            reasons_block.append("training_cutoff_unparseable_or_naive(%s)" % tc)
+        if tc_ok and pcut_ok and tc_dt >= pred_cut:
             reasons_reject.append("model_training_cutoff_not_before_prediction(%s>=%s)"
                                   % (tc, event.get("prediction_cutoff")))
+        # 训练数据可用时间不得晚于训练截止
+        tda = model_info.get("training_data_available_at")
+        if tda:
+            tda_ok, tda_dt = _strict_ts(tda)
+            if not tda_ok:
+                reasons_block.append("training_data_available_at_unparseable_or_naive(%s)" % tda)
+            elif tc_ok and tda_dt > tc_dt:
+                reasons_reject.append("training_data_available_after_training_cutoff")
 
-    # ---- Ensemble：必须可追溯组件与权重，不因组件有记录就自动通过 ----
+    # ---- Ensemble：必须可追溯组件与权重 ----
     if model_info.get("is_ensemble"):
         if not model_info.get("components"):
             reasons_block.append("ensemble_components_missing")
@@ -133,18 +180,28 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
     if not actual_ev:
         reasons_block.append("label_actual_evidence_missing")
 
-    # P0-01-A：label_available_at 必须来自可信供应商发布时间 / 可核验采集（显式来源），
-    # 不得用交易日 15:00 / 00:00 之类名义时间冒充。
+    # label_available_at 必须来自可信来源（P0-01-A / P0-03），且 P0-04 严格可解析带时区
     lat = label.get("label_available_at")
     src = label.get("label_availability_source")
+    lat_ok, lat_dt = _strict_ts(lat)
     if not lat:
         reasons_block.append("label_available_at_missing")
-    elif src not in ("vendor_published_at", "local_capture_observed"):
+    elif not lat_ok:
+        reasons_block.append("label_available_at_unparseable_or_naive(%s)" % lat)
+    if src not in ("vendor_published_at", "local_capture_observed"):
         reasons_block.append("label_available_at_unverified_source(%s)" % src)
 
-    # ---- 时间顺序：prediction_cutoff < label_available_at ----
-    lat_a = _aware(lat)
-    if pred_cut is not None and lat_a is not None and pred_cut >= lat_a:
+    # label_observed_at（若有）必须是真实观测且不早于预测截止
+    lobj = label.get("label_observed_at")
+    if lobj:
+        lo_ok, lo_dt = _strict_ts(lobj)
+        if not lo_ok:
+            reasons_block.append("label_observed_at_unparseable_or_naive(%s)" % lobj)
+        elif pcut_ok and lo_dt < pred_cut:
+            reasons_reject.append("label_observed_before_prediction_cutoff")
+
+    # ---- 时间顺序：prediction_cutoff < label_available_at（严格，两方可解析才比较，否则已 block）----
+    if pcut_ok and lat_ok and pred_cut >= lat_dt:
         reasons_reject.append("prediction_cutoff_not_before_label_available(%s>=%s)"
                               % (event.get("prediction_cutoff"), lat))
 
