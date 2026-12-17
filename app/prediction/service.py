@@ -119,6 +119,7 @@ def predict_one(code: str, history_days=None, mc_sims=None) -> dict:
         return base
     # 增量13.4 P0-03：正常预测入口建立真实数据/特征快照 -> 预测事件（携带真实分布）
     event_ctx = None
+    _obs = None
     _event_status = "not_attempted"
     _fv0 = None
     try:
@@ -131,10 +132,12 @@ def predict_one(code: str, history_days=None, mc_sims=None) -> dict:
         from . import timeutil as _timeutil
         _trade_day = str(q.date_max)
         _s = _snap.observe_and_snapshot(code, df, _trade_day)
+        _obs = _s
         if _s.get("data", {}).get("ok") and _s.get("feature", {}).get("ok"):
             event_ctx = {
                 "input_data_snapshot_id": _s["data"]["data_snapshot_id"],
                 "feature_snapshot_id": _s["feature"]["feature_snapshot_id"],
+                "data_as_of": _s["data"].get("data_as_of"),
                 "feature_available_at": (_s["feature"].get("feature_computed_at")
                                          or _s["data"].get("fetched_at")),
                 "data_fetched_at": _s["data"].get("fetched_at"),
@@ -184,6 +187,15 @@ def predict_one(code: str, history_days=None, mc_sims=None) -> dict:
     base["prediction_events"] = models_out.get("_prediction_events")
     base["prediction_event_status"] = (_event_status if event_ctx is not None
                                        else ("event_persistence_skipped: %s" % _event_status))
+    try:
+        from .prediction_events import build_production_status, EVIDENCE_LIVE
+        _evmode = EVIDENCE_LIVE if (_obs and _obs.get("evidence_verified")) else None
+        base["production_status"] = build_production_status(
+            _obs, prediction_events=models_out.get("_prediction_events"),
+            has_distribution=bool(base.get("targets")), evidence_mode=_evmode)
+    except Exception as _pse:  # noqa
+        base["production_status"] = {"_schema": "production_status_v1",
+                                     "error": "%s: %s" % (type(_pse).__name__, str(_pse)[:200])}
     # P2-02：仅当存在「未过期、版本一致、样本充足」的共形校准时附加校准后区间；
     # 无记录/过期/样本不足/版本不符 -> 退回名义 P10–P90 并如实标注原因（不得静默用旧校准）。
     _fv = None

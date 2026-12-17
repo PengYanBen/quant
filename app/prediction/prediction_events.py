@@ -611,3 +611,53 @@ def validate_event_for_formal(event, expected=None, require_vendor_evidence=Fals
         if not ok_ev:
             issues.extend(ev_issues)
     return (len(issues) == 0), issues
+
+
+# ===== 增量13.6 P0-02：结构化 production_status（PASS/FAIL/UNKNOWN/NOT_APPLICABLE）=====
+PS_PASS = "PASS"; PS_FAIL = "FAIL"; PS_UNKNOWN = "UNKNOWN"; PS_NA = "NOT_APPLICABLE"
+
+
+def build_production_status(obs, prediction_events=None, has_distribution=None, evidence_mode=None,
+                            market_input_status=None):
+    """把正常预测链的采集/快照/事件/分布/证据状态结构化为逐项 PASS/FAIL/UNKNOWN/NOT_APPLICABLE。
+
+    绝不把 UNKNOWN 当 PASS；缺数据如实标注，便于前端区分「行情缺失/快照失败/模型失败/PIT 不合格/OOS 不足」。
+    """
+    obs = obs or {}
+    d = obs.get("data") or {}
+    f = obs.get("feature") or {}
+    data_ok = bool(d.get("ok"))
+    feat_ok = bool(f.get("ok"))
+    ev_list = prediction_events or []
+    ev_ok = bool(ev_list) and not any(isinstance(x, dict) and x.get("error") for x in ev_list)
+    status = {
+        "data_snapshot_status": PS_PASS if data_ok else PS_FAIL,
+        "feature_snapshot_status": PS_PASS if feat_ok else PS_FAIL,
+        "local_capture_status": (PS_PASS if obs.get("evidence_verified") else (PS_FAIL if data_ok else PS_NA)),
+        "vendor_vintage_status": PS_NA,   # 正常前瞻预测链无供应商发布时间证据（strict 需另具）
+        "data_as_of": d.get("data_as_of") or PS_UNKNOWN,
+        "first_observed_at": d.get("first_observed_at") or PS_UNKNOWN,
+        "fetched_at": d.get("fetched_at") or PS_UNKNOWN,
+        "feature_available_at": f.get("feature_computed_at") or PS_UNKNOWN,
+        "prediction_cutoff": obs.get("prediction_at") or PS_UNKNOWN,
+        "pit_qualification": evidence_mode or PS_UNKNOWN,
+        "prediction_event_status": (PS_PASS if ev_ok else (PS_FAIL if ev_list else PS_UNKNOWN)),
+        "distribution_status": (PS_PASS if has_distribution else (PS_UNKNOWN if has_distribution is None else PS_FAIL)),
+        "market_input_status": market_input_status or PS_NA,
+        "cost_config_status": PS_NA,
+        "trading_rule_status": PS_NA,
+    }
+    if not data_ok or not feat_ok:
+        readiness = "BLOCKED"
+    elif evidence_mode == EVIDENCE_STRICT:
+        readiness = "HISTORICAL_STRICT"
+    elif evidence_mode == EVIDENCE_LIVE:
+        readiness = "LIVE_ESTIMATE"
+    else:
+        readiness = "INSUFFICIENT_EVIDENCE"
+    status["decision_readiness"] = readiness
+    blocked = [k for k in ("data_snapshot_status", "feature_snapshot_status", "local_capture_status",
+                           "prediction_event_status", "distribution_status") if status.get(k) == PS_FAIL]
+    status["blocked_reasons"] = blocked
+    status["_schema"] = "production_status_v1"
+    return status
