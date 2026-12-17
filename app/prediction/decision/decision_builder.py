@@ -178,12 +178,17 @@ def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
     if r.get("feasible") and not p10_ok:
         r["decision_status"] = DECISION_NA
         r["reason"] = "p10_bearish_net(%s) 超过最大可接受亏损(%s)，拒绝推荐" % (bear, _ceiling)
-    # 增量13.3 P1：期望收益不能直接用 P50。仅当场景来自真实模型分布(scenario_type=model_prediction)才给期望值。
+    # 增量13.4 P1：P10/P50/P90 独立情景；期望收益不得用 P50 冒充。
     _sc = r.get("scenarios") or {}
-    _mp = (_sc.get("scenario_type") == "model_prediction")
-    r["expected_net_return"] = (r.get("net_return") if _mp else None)
-    r["expected_net_profit"] = (((_sc.get("base") or {}).get("net_pnl")) if _mp else None)
-    r["expected_basis"] = "model_prediction" if _mp else "insufficient_distribution_evidence_null"
+    _bear = _sc.get("bearish") or {}; _base = _sc.get("base") or {}; _bull = _sc.get("bullish") or {}
+    r["p10_net_return"] = _bear.get("net_return"); r["p50_net_return"] = _base.get("net_return"); r["p90_net_return"] = _bull.get("net_return")
+    r["p10_net_profit"] = _bear.get("net_pnl"); r["p50_net_profit"] = _base.get("net_pnl"); r["p90_net_profit"] = _bull.get("net_pnl")
+    # net_return 是 P50 情景净收益（明确非期望）；期望收益仅在完整概率分布/有依据 OOS 权重下才计算
+    _has_full_dist = bool(r.get("distribution_method") and r.get("distribution_weights"))
+    r["expected_net_return"] = (r.get("expected_net_return") if _has_full_dist else None)
+    r["expected_net_profit"] = (r.get("expected_net_profit") if _has_full_dist else None)
+    r["expected_basis"] = ("full_distribution" if _has_full_dist
+                           else "insufficient_distribution_evidence_null")
     return r
 
 

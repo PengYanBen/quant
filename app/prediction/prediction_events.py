@@ -262,53 +262,79 @@ def _evidence_of(event):
 
 
 def resolve_vendor_evidence(event):
-    """P0-01：从服务器持久化证据表核验真实证据。返回 (ok, issues, ref)。
+    """P0-02：严格核验真实供应商/本地证据（状态/verified_at/哈希/来源/快照绑定，且必须是事件声明的确切证据）。
 
-    - 输入数据快照、特征快照必须存在，且特征快照绑定同一 source data snapshot；
-    - source_record_id / data_snapshot 必须能查到真实且已验证的证据（本地采集证据或 vendor vintage）。
+    禁止只因同 symbol/快照存在另一条有效记录就接受事件声明的 source_record_id。
     """
     from . import phase1_store as ps
     issues = []
     ds_id = event.get("input_data_snapshot_id")
     fid = event.get("feature_snapshot_id")
     src = event.get("source_record_id")
+    sym = event.get("symbol")
+    cutoff = _aware(event.get("prediction_cutoff"))
     ref = None
     dsm = ps.get_data_snapshot(ds_id) if ds_id else None
     if not dsm:
         issues.append("input_data_snapshot_not_found(%s)" % ds_id)
+    dsm_hash = (dsm or {}).get("content_hash")
     fs = ps.get_feature_snapshot(fid) if fid else None
     if not fs:
         issues.append("feature_snapshot_not_found(%s)" % fid)
-    else:
-        if str(fs.get("source_data_snapshot_id") or "") != str(ds_id or ""):
-            issues.append("feature_snapshot_source_mismatch")
-    lce = ps.get_local_capture_evidence(evidence_id=src) if src else None
-    if not lce and ds_id:
-        try:
-            lce = ps.get_local_capture_evidence(symbol=event.get("symbol"), data_snapshot_id=ds_id)
-        except Exception:
-            lce = None
+    elif str(fs.get("source_data_snapshot_id") or "") != str(ds_id or ""):
+        issues.append("feature_snapshot_source_mismatch")
+    if not src:
+        issues.append("source_record_id_missing")
+        return False, issues, ref
+    lce = ps.get_local_capture_evidence(evidence_id=src)
     if lce:
+        if str(lce.get("data_snapshot_id") or "") != str(ds_id or ""):
+            issues.append("local_capture_snapshot_mismatch")
+        if str(lce.get("symbol") or "") != str(sym or ""):
+            issues.append("local_capture_symbol_mismatch")
         try:
-            vr = ps.verify_local_capture_evidence(lce.get("evidence_id"))
+            vr = ps.verify_local_capture_evidence(src)
         except Exception as e:  # noqa
             vr = {"ok": False, "reasons": ["verify_error:%s" % type(e).__name__]}
         if not vr.get("ok"):
             issues.append("local_capture_evidence_unverified")
-        ref = {"evidence_type": "local_capture", "evidence_id": lce.get("evidence_id"),
-               "verified": bool(vr.get("ok"))}
-    else:
-        vv = None
-        if src:
-            try:
-                vv = ps.get_vendor_vintage_evidence(event.get("vendor"), "ohlcv", event.get("symbol"), src)
-            except Exception:
-                vv = None
-        if vv:
-            ref = {"evidence_type": "vendor_vintage",
-                   "evidence_id": vv.get("evidence_id") or vv.get("data_vintage_id")}
-        else:
-            issues.append("vendor_evidence_record_not_found(source_record_id=%s)" % src)
+        lce_hash = lce.get("content_hash")
+        if not lce_hash or (dsm_hash and lce_hash != dsm_hash):
+            issues.append("local_capture_hash_mismatch")
+        if str(lce.get("verification_status") or "").lower() != "verified":
+            issues.append("local_capture_status_not_verified(%s)" % lce.get("verification_status"))
+        ref = {"evidence_type": "local_capture", "evidence_id": src,
+               "verified": bool(vr.get("ok")), "content_hash": lce_hash}
+        return (len(issues) == 0), issues, ref
+    vv = ps.get_vendor_vintage_evidence(event.get("vendor"), "ohlcv", sym, src)
+    if not vv:
+        issues.append("vendor_evidence_record_not_found(source_record_id=%s)" % src)
+        return False, issues, ref
+    if str(vv.get("verification_status") or "").lower() != "verified":
+        issues.append("vendor_evidence_status_not_verified(%s)" % vv.get("verification_status"))
+    if not vv.get("verified_at"):
+        issues.append("vendor_evidence_verified_at_missing")
+    if str(vv.get("provider") or "") != str(event.get("vendor") or ""):
+        issues.append("vendor_provider_mismatch")
+    if str(vv.get("dataset") or "") != "ohlcv":
+        issues.append("vendor_dataset_mismatch")
+    if str(vv.get("symbol") or "") != str(sym or ""):
+        issues.append("vendor_symbol_mismatch")
+    if str(vv.get("data_vintage_id") or "") != str(src):
+        issues.append("vendor_data_vintage_id_mismatch")
+    vhash = vv.get("content_hash")
+    if not vhash:
+        issues.append("vendor_content_hash_missing")
+    elif dsm_hash and vhash != dsm_hash:
+        issues.append("vendor_content_hash_mismatch")
+    vp = _aware(vv.get("vendor_published_at"))
+    if vp is None:
+        issues.append("vendor_published_at_missing")
+    elif cutoff is not None and vp > cutoff:
+        issues.append("vendor_published_after_cutoff")
+    ref = {"evidence_type": "vendor_vintage", "evidence_id": src,
+           "verified": str(vv.get("verification_status") or "").lower() == "verified",
+           "content_hash": vhash, "vendor_published_at": vv.get("vendor_published_at")}
     return (len(issues) == 0), issues, ref
 
 

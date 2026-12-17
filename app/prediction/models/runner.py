@@ -140,7 +140,6 @@ def _record_events(out, code, ctx, started):
     completed = timeutil.now_iso()
     ctx = dict(ctx or {})
     started = started or completed
-    mv = ctx.get("model_version") or "unknown"
     horizon = ctx.get("horizon", "T+1")
     evidence = ctx.get("pit_evidence") or {
         "data_as_of": ctx.get("data_as_of"), "first_observed_at": ctx.get("first_observed_at"),
@@ -151,10 +150,18 @@ def _record_events(out, code, ctx, started):
         "trusted_publish_time": ctx.get("trusted_publish_time"),
         "local_hash_verified": ctx.get("local_hash_verified"), "vendor": ctx.get("vendor"),
     }
+    _mv_map = dict(ctx.get("model_versions") or {})
+    _cal_map = dict(ctx.get("calibration_versions") or {})
     for mkey in ("statistical_mc", "lightgbm", "xgboost", "ensemble"):
         m = out.get(mkey)
         if not (isinstance(m, dict) and m.get("available")):
             continue
+        # 每个模型使用自己的版本（不回填通用版本给所有模型）
+        mv = (_mv_map.get(mkey) or m.get("model_version")
+              or (ctx.get("model_version") if len(_mv_map) == 0 else None)
+              or getattr(pconfig, "PREDICTION_MODEL_VERSION", None) or "unknown")
+        cal_v = _cal_map.get(mkey) or m.get("calibration_version") or ctx.get("calibration_version")
+        dist = m.get("targets")   # 真实模型预测分布（P10..P90 × high/low/close）
         try:
             ev = _pe.create_prediction_event(
                 symbol=code, horizon=horizon,
@@ -163,11 +170,13 @@ def _record_events(out, code, ctx, started):
                 input_data_snapshot_id=ctx.get("input_data_snapshot_id"),
                 feature_snapshot_id=ctx.get("feature_snapshot_id"),
                 model_name=mkey, model_version=mv,
-                feature_version=ctx.get("feature_version"), calibration_version=ctx.get("calibration_version"),
+                feature_version=ctx.get("feature_version"), calibration_version=cal_v,
                 prediction_cutoff=ctx.get("prediction_cutoff"), prediction_status="produced",
-                pit_evidence=evidence, prediction_snapshot_id=ctx.get("prediction_snapshot_id"))
+                pit_evidence=evidence, prediction_snapshot_id=ctx.get("prediction_snapshot_id"),
+                pred_distribution=dist)
             created.append({"model": mkey, "prediction_event_id": ev["prediction_event_id"],
-                            "pit_status": ev["pit_status"]})
+                            "pit_status": ev["pit_status"], "model_version": mv,
+                            "has_distribution": bool(dist)})
         except Exception as e:  # noqa
             created.append({"model": mkey, "error": "%s: %s" % (type(e).__name__, str(e)[:200])})
     return created

@@ -117,10 +117,48 @@ def predict_one(code: str, history_days=None, mc_sims=None) -> dict:
                      "baselines": {}, "consistency": {}, "meta": {}})
         repository.save_prediction(base)
         return base
+    # 增量13.4 P0-03：正常预测入口建立真实数据/特征快照 -> 预测事件（携带真实分布）
+    event_ctx = None
+    _event_status = "not_attempted"
+    _fv0 = None
+    try:
+        from .models import persistence as _pers0
+        _fv0 = _pers0.feature_version()
+    except Exception:
+        _fv0 = None
+    try:
+        from .collector import snapshot_service as _snap
+        from . import timeutil as _timeutil
+        _trade_day = str(q.date_max)
+        _s = _snap.observe_and_snapshot(code, df, _trade_day)
+        if _s.get("data", {}).get("ok") and _s.get("feature", {}).get("ok"):
+            event_ctx = {
+                "input_data_snapshot_id": _s["data"]["data_snapshot_id"],
+                "feature_snapshot_id": _s["feature"]["feature_snapshot_id"],
+                "feature_available_at": (_s["feature"].get("feature_computed_at")
+                                         or _s["data"].get("fetched_at")),
+                "data_fetched_at": _s["data"].get("fetched_at"),
+                "prediction_cutoff": _timeutil.now_iso(),
+                "first_observed_at": _s["data"].get("first_observed_at"),
+                "vendor_published_at": _s["data"].get("vendor_published_at"),
+                "source_record_id": _s.get("local_capture_evidence_id"),
+                "trusted_publish_time": False,   # 本地采集证据 ≠ 严格发布时间 → forward_observed
+                "local_hash_verified": _s.get("evidence_verified"),
+                "model_version": getattr(config, "PREDICTION_MODEL_VERSION", None),
+                "feature_version": _fv0,
+                "calibration_version": None,
+                "horizon": "T+1",
+                "vendor": _s["data"].get("source"),
+            }
+            _event_status = "snapshot_ready"
+        else:
+            _event_status = "snapshot_failed"
+    except Exception as _se:  # noqa
+        _event_status = "snapshot_error: %s" % type(_se).__name__
     try:
         from .models.runner import run_all_models
-        # P1-02：把已获取的名称传入 runner 用于实时 ST 近似识别（不额外触网）
-        models_out = run_all_models(df, code, mc_sims=mc_sims, name=base.get("name"))
+        models_out = run_all_models(df, code, mc_sims=mc_sims, name=base.get("name"),
+                                    event_context=event_ctx)
     except Exception as e:  # noqa
         models_out = {"statistical_mc": {"available": False,
                                          "error": "%s: %s" % (type(e).__name__, e)}}
@@ -143,6 +181,9 @@ def predict_one(code: str, history_days=None, mc_sims=None) -> dict:
         "ensemble_targets": ens.get("targets"),
         "ensemble_available": bool(ens.get("available")),
     })
+    base["prediction_events"] = models_out.get("_prediction_events")
+    base["prediction_event_status"] = (_event_status if event_ctx is not None
+                                       else ("event_persistence_skipped: %s" % _event_status))
     # P2-02：仅当存在「未过期、版本一致、样本充足」的共形校准时附加校准后区间；
     # 无记录/过期/样本不足/版本不符 -> 退回名义 P10–P90 并如实标注原因（不得静默用旧校准）。
     _fv = None

@@ -38,52 +38,90 @@ def _pit_ok(hpred):
     return hpred.get("pit_status") == "strict_pit_pass"
 
 
-def _load_mae_mfe_provenance(symbol, horizon):
-    """P0-04：只从 DB 成熟 OOS 标签记录读取 MAE/MFE + 完整来源；无真实成熟记录 → 返回 {}（→ BLOCKED）。
+def _blocked_decision(symbol, reason):
+    return {"status": DECISION_BLOCKED, "symbol": symbol, "base_time": None, "current_price": None,
+            "reason": reason, "horizon_results": {}, "per_horizon": {},
+            "selection": {"recommended": None, "ranking": [], "rejected": [], "reason": reason},
+            "explanation": {"reason": reason}, "decision_grade": "BLOCKED", "server_bound": True,
+            "persistence_status": "COMPUTED_NOT_PERSISTED", "decision_ids": [], "result_kind": "BLOCKED"}
 
-    绝不从调用方元数据或 fixture 生成；MAE/MFE 由持有期路径极值（low/high 相对 anchor）计算。
+
+def _validate_server_bound_spec(pei, pid):
+    """P0-01：严格校验 event id 规格（防嵌套对象/数组/None/空串/非法周期）。返回错误或 None。"""
+    _VALID = ("T+1", "T+3", "T+5")
+    if pei is not None:
+        if not isinstance(pei, dict):
+            return "prediction_event_ids_must_be_dict"
+        if not pei:
+            return "prediction_event_ids_empty"
+        for k, v in pei.items():
+            if k not in _VALID:
+                return "invalid_horizon_key(%s)" % (k,)
+            if not isinstance(v, str) or not str(v).strip():
+                return "event_id_must_be_nonempty_string(horizon=%s)" % k
+    if pid is not None:
+        if not isinstance(pid, str) or not str(pid).strip():
+            return "prediction_event_id_must_be_nonempty_string"
+    if pei is None and pid is None:
+        return "prediction_event_id_required"
+    return None
+
+
+def _load_mae_mfe_provenance(symbol, horizon):
+    """P0-04：从 DB 真实成熟标签读取 MAE/MFE（path_min_return_from_entry / path_max_return_from_entry）。
+    只读取真实字段并核验成熟度；OOS/PIT 资格只能由真实证据判定，缺失则标记 unverified（→ 风险降级）。
+    绝不硬编码 strict_pit_pass，绝不从 label_status=mature 直接推导 OOS 通过。
     """
     try:
         from .. import phase1_store as ps
-        recs = ps.list_multitarget_labels(symbol=str(symbol), horizon=str(horizon),
-                                          status="mature", limit=5000)
+        recs = ps.list_multitarget_labels(symbol=str(symbol), horizon=str(horizon), status="mature", limit=5000)
     except Exception:
         recs = []
     if not recs:
         return {}
-    maes, mfes, anchors, dates = [], [], [], []
+    maes, mfes, dates, label_ids, ev_ids, calc_rules = [], [], [], [], [], []
     for r in recs:
         try:
-            lv = r.get("label_values") or r.get("labels") or {}
-            # 兼容：label_values 或直接字段
-            lo = lv.get("y_low", r.get("y_low"))
-            hi = lv.get("y_high", r.get("y_high"))
+            if str(r.get("label_status")) != "mature":
+                continue
+            lo = r.get("path_min_return_from_entry")
+            hi = r.get("path_max_return_from_entry")
             if lo is None or hi is None:
                 continue
             maes.append(float(lo)); mfes.append(float(hi))
             if r.get("anchor_date"):
                 dates.append(str(r.get("anchor_date")))
+            if r.get("label_id"):
+                label_ids.append(r.get("label_id"))
+            ev = r.get("vendor_evidence_id") or r.get("local_capture_evidence_id")
+            if ev:
+                ev_ids.append(ev)
+            if r.get("calculation_rule_version"):
+                calc_rules.append(r.get("calculation_rule_version"))
         except Exception:
             continue
-    if not maes:
-        return {}
     n = len(maes)
     if n <= 0:
         return {}
     mae = sum(min(0.0, x) for x in maes) / n
     mfe = sum(max(0.0, x) for x in mfes) / n
     dates.sort()
+    prov_complete = (len(ev_ids) == n and len(calc_rules) == n)
+    # 标签本身无 OOS 评估标记 → 一律 unverified（需真实 OOS 评估另证，不自动 PASS）
+    oos_status = "unverified"
+    pit_status = ("evidence_linked" if prov_complete else "unverified")
     return {
         "expected_mae": abs(round(mae, 6)), "expected_mfe": round(mfe, 6),
         "mae_horizon": str(horizon), "mfe_horizon": str(horizon),
-        "mae_source": "matured_oos_labels", "mfe_source": "matured_oos_labels",
+        "mae_source": "matured_label_path", "mfe_source": "matured_label_path",
         "mae_sample_count": n, "sample_count": n,
         "mae_sample_period": ("%s~%s" % (dates[0], dates[-1]) if dates else None),
-        "mae_oos_status": "valid", "oos_status": "valid",
+        "mae_oos_status": oos_status, "oos_status": oos_status,
         "label_maturity_status": "mature",
-        "mae_pit_qualification": "strict_pit_pass", "pit_qualification": "strict_pit_pass",
-        "mae_calculation_version": "label_engine_oos", "calculation_version": "label_engine_oos",
-        "mae_label_record_ids": [r.get("label_id") for r in recs if r.get("label_id")][:50],
+        "mae_pit_qualification": pit_status, "pit_qualification": pit_status,
+        "mae_calculation_version": (calc_rules[0] if calc_rules else "unknown"),
+        "calculation_version": (calc_rules[0] if calc_rules else "unknown"),
+        "mae_label_record_ids": label_ids[:50], "mae_evidence_ids": ev_ids[:50],
     }
 
 
@@ -187,34 +225,53 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
     if trade_date is None:
         trade_date = str(base_time).split("T")[0] if base_time else None
 
-    # ===== 增量13.3 P0-02：服务器端绑定——用 DB 事件携带的分布覆盖客户端 horizons =====
+    # ===== 增量13.4 P0-01/P0-02：严格服务器端绑定（拒绝嵌套对象；DB 读取真实分布；交易日历退出）=====
     if server_bound:
         require_prediction_event = True
         require_vendor_evidence = True
         require_mae_provenance = True
+        _spec_err = _validate_server_bound_spec(prediction_event_ids, prediction_event_id)
+        if _spec_err:
+            return _blocked_decision(symbol, "invalid_prediction_event_spec: " + _spec_err)
         ids = {}
-        if prediction_event_ids:
+        if isinstance(prediction_event_ids, dict):
             ids = dict(prediction_event_ids)
-        elif prediction_event_id:
+        elif isinstance(prediction_event_id, str) and prediction_event_id.strip():
             _ev0 = pev.get_prediction_event(prediction_event_id)
             if _ev0:
                 ids = {_ev0.get("horizon"): prediction_event_id}
         _sb_events, _sb_horizons = {}, {}
+        _hd_map = {"T+1": 1, "T+3": 3, "T+5": 5}
+        _base_day = trade_date or (str(base_time).split("T")[0] if base_time else None)
         for _h, _eid in ids.items():
-            _ev = pev.get_prediction_event(_eid) if isinstance(_eid, str) else _eid
+            if not isinstance(_eid, str) or not _eid.strip():
+                continue
+            _ev = pev.get_prediction_event(_eid)
             _sb_events[_h] = _ev
-            _dist = pev.get_event_distribution(_ev) if _ev else None
+            if not _ev:
+                continue
+            _dist = pev.get_event_distribution(_ev)
             _cq = (_dist or {}).get("close") or {}
-            if _cq:
-                _hp = {k: _cq.get(k) for k in _REQUIRED_Q}
-                _hp.update({"model_version": _ev.get("model_version"),
-                            "feature_version": _ev.get("feature_version"),
-                            "model_name": _ev.get("model_name"),
-                            "calibration_status": _ev.get("calibration_version"),
-                            "pit_status": _ev.get("pit_status"),
-                            "horizon": _h, "horizon_days": None, "target_date": None})
-                _hp.update(_load_mae_mfe_provenance(symbol, _h))   # 仅 DB 成熟 OOS；无则留空→BLOCKED
-                _sb_horizons[_h] = _hp
+            if not _cq:
+                continue
+            _hd = _hd_map.get(_h)
+            _tday = _ev.get("data_as_of") or _base_day
+            _td = None
+            try:
+                from .. import trading_calendar as _tc
+                if _hd and _tday:
+                    _td = _tc.next_trading_day(str(_tday), _hd)
+            except Exception:
+                _td = None
+            _hp = {k: _cq.get(k) for k in _REQUIRED_Q}
+            _hp.update({"model_version": _ev.get("model_version"),
+                        "feature_version": _ev.get("feature_version"),
+                        "model_name": _ev.get("model_name"),
+                        "calibration_status": _ev.get("calibration_version"),
+                        "pit_status": _ev.get("pit_status"),
+                        "horizon": _h, "horizon_days": _hd, "target_date": _td})
+            _hp.update(_load_mae_mfe_provenance(symbol, _h))
+            _sb_horizons[_h] = _hp
         horizon_predictions = _sb_horizons
         prediction_events = _sb_events
 
@@ -251,11 +308,14 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
 
         evidence_ok = (F.cost_evidence_confirmed(cost_evidence)
                        and F.market_rule_confirmed(market_rule_evidence))
+        sell_ok = bool(sell and sell.get("time_exit_date") and sell.get("preferred_sell_price")
+                       and sell.get("stop_loss_price"))
         if reasons:
             status = DECISION_INSUFFICIENT
         elif buy.get("decision_status") == DECISION_NA:
             status = DECISION_NA
-        elif buy.get("decision_status") == "READY" and _calib_ok(hpred) and _pit_ok(hpred) and evidence_ok:
+        elif (buy.get("decision_status") == "READY" and _calib_ok(hpred) and _pit_ok(hpred)
+              and evidence_ok and sell_ok):
             status = DECISION_OK
         elif buy.get("feasible"):
             status = DECISION_INSUFFICIENT
@@ -341,6 +401,16 @@ def compute_full_decision(symbol, base_time, current_price, horizon_predictions,
         "result_kind": ("FORMAL_OK" if overall == DECISION_OK else
                         ("ESTIMATE" if not require_prediction_event else "NON_FORMAL")),
     }
+    if overall == DECISION_OK:
+        _recp = per_horizon.get(selection.get("recommended")) or {}
+        _pl = (_recp.get("buy") or {}).get("buy_price_plan") or {}
+        decision["decision_grade"] = ("ENTRY_RANGE_READY"
+            if (_pl.get("reasonable_buy_low") is not None and _pl.get("preferred_entry_price") is not None)
+            else "MAX_ACCEPTABLE_ONLY")
+    elif overall == DECISION_BLOCKED:
+        decision["decision_grade"] = "BLOCKED"
+    else:
+        decision["decision_grade"] = "INSUFFICIENT_EVIDENCE"
     rec_h = selection.get("recommended")
     if rec_h and rec_h in per_horizon:
         decision["calculation_trace"] = _selected_trace(rec_h, per_horizon, selection,

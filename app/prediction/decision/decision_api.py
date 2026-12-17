@@ -1,10 +1,9 @@
-"""增量13.3 买卖决策 API（P0-01/P0-02 服务器端证据绑定 + Section 5 契约）。
+"""增量13.4 买卖决策 API（P0-01/P0-02 严格服务器端绑定 + Section 5 契约）。
 
 正式接口 /full /buy /sell：
-- **只接受** ``prediction_event_ids``（{horizon: prediction_event_id}）或单个 ``prediction_event_id``；
-  后端从数据库读取不可变事件 + 事件携带的真实预测分布 + 供应商证据（server_bound）。
-- **拒绝**客户端直接提交的 ``prediction_event`` 对象与 ``horizons`` 预测分布（防止伪造 PIT/分布）。
-- 缺有效事件 / 供应商证据 / 分布 / 成熟 OOS MAE → BLOCKED，不返回正式 OK，客户端无法绕过。
+- **只接受** ``prediction_event_ids``（严格 dict：key∈{T+1,T+3,T+5}，value 为非空字符串 event id）或单个
+  ``prediction_event_id``（非空字符串）；**拒绝**任何嵌套对象/数组/None/空串/非法周期 key、
+  ``prediction_event`` 对象、``horizons`` 分布。后端从 DB 读取不可变事件与真实分布，客户端无法绕过。
 GET /schema 五区域契约；GET /horizons /history /{id} 不变。
 """
 from __future__ import annotations
@@ -17,6 +16,8 @@ from . import decision_service, decision_repository, schemas
 from .formulas import TradingCostConfig, TradingCostEvidence, MarketRuleEvidence
 
 router = APIRouter(prefix="/api/prediction/decision", tags=["decision"])
+
+_VALID_HORIZONS = ("T+1", "T+3", "T+5")
 
 
 def _mk_cfg(d):
@@ -53,16 +54,38 @@ def _blocked(reason):
             "decision": {"status": schemas.DECISION_BLOCKED, "reason": reason}, "reason": reason}
 
 
+def _validate_event_spec(b):
+    """P0-01：严格校验 prediction_event_ids / prediction_event_id 类型。返回错误原因或 None。"""
+    pei = b.get("prediction_event_ids")
+    if pei is not None:
+        if not isinstance(pei, dict):
+            return "prediction_event_ids_must_be_dict"
+        if not pei:
+            return "prediction_event_ids_empty"
+        for k, v in pei.items():
+            if k not in _VALID_HORIZONS:
+                return "invalid_horizon_key(%s)" % (k,)
+            if not isinstance(v, str) or not str(v).strip():
+                return "event_id_must_be_nonempty_string(horizon=%s)" % k
+    pid = b.get("prediction_event_id")
+    if pid is not None:
+        if not isinstance(pid, str) or not str(pid).strip():
+            return "prediction_event_id_must_be_nonempty_string"
+    return None
+
+
 def _formal_reject(b):
-    """P0-01/P0-02：正式接口拒绝客户端预测载荷；只允许 prediction_event_id(s)。"""
+    """正式接口：拒绝客户端预测载荷；只允许严格类型的服务器端 event id。"""
     if isinstance(b.get("prediction_event"), dict):
         return _blocked("client_prediction_payload_forbidden_for_formal: 正式决策只接受 prediction_event_id / "
                         "prediction_event_ids，拒绝客户端提交的 prediction_event 对象")
     if isinstance(b.get("horizons"), dict) and b.get("horizons"):
-        return _blocked("client_distribution_forbidden_for_formal: 正式决策不接受客户端传入的 horizons 预测分布，"
-                        "请改传服务器端 prediction_event_id(s)")
+        return _blocked("client_distribution_forbidden_for_formal: 正式决策不接受客户端传入的 horizons 预测分布")
     if not b.get("prediction_event_ids") and not b.get("prediction_event_id"):
         return _blocked("prediction_event_id_required: 正式决策必须提供服务器端 prediction_event_id 或 prediction_event_ids")
+    err = _validate_event_spec(b)
+    if err:
+        return _blocked("invalid_prediction_event_spec: " + err)
     if not b.get("symbol") or b.get("current_price") is None:
         return _blocked("missing symbol/current_price")
     return None
@@ -91,21 +114,25 @@ def horizons():
 def schema():
     return {
         "ok": True, "formula_version": schemas.FORMULA_VERSION,
-        "formal_request": {"prediction_event_ids": "{horizon: prediction_event_id} 或",
-                           "prediction_event_id": "单个事件 id",
-                           "forbidden": "prediction_event 对象 / horizons 分布（正式接口拒绝）"},
+        "formal_request": {"prediction_event_ids": "{T+1|T+3|T+5: prediction_event_id(str)}",
+                           "prediction_event_id": "单个事件 id(str)",
+                           "forbidden": "prediction_event 对象 / horizons 分布 / 嵌套对象 / 数组 / null / 空串 / 非法周期 key"},
+        "decision_grades": ["EXECUTABLE", "ENTRY_RANGE_READY", "MAX_ACCEPTABLE_ONLY",
+                            "BLOCKED", "INSUFFICIENT_EVIDENCE"],
         "regions": {
-            "1_horizon_comparison": ["horizon", "status", "quantiles", "net_return", "expected_net_return",
-                                     "net_rr", "mae", "mfe", "loss_probability", "quantile_coverage",
-                                     "p50_prediction_error", "max_drawdown", "reason"],
+            "1_horizon_comparison": ["horizon", "status", "quantiles", "p10_net_return", "p50_net_return",
+                                     "p90_net_return", "expected_net_return", "net_rr", "mae", "mfe",
+                                     "loss_probability", "quantile_coverage", "p50_prediction_error",
+                                     "max_drawdown", "reason"],
             "2_buy_analysis": ["legal_price_limit_low", "legal_price_limit_high", "reasonable_buy_low",
                                "reasonable_buy_high", "preferred_entry_price", "max_acceptable_buy_price",
                                "no_buy_above_price", "order_shares", "order_amount", "remaining_cash",
-                               "buy_range_basis", "price_sensitivity"],
+                               "buy_range_basis", "price_sensitivity", "entry_range_status"],
             "3_sell_analysis": ["breakeven_sell_price", "preferred_sell_price", "take_profit_1", "take_profit_2",
                                 "stop_loss_price", "time_exit_price", "time_exit_date", "risk_notes"],
-            "4_return_risk": ["net_profit_breakdown", "scenario_pnl", "expected_net_profit", "expected_net_return",
-                              "mae", "mfe", "max_drawdown", "risk_reward_ratio"],
+            "4_return_risk": ["net_profit_breakdown", "scenario_pnl", "p10_net_profit", "p50_net_profit",
+                              "p90_net_profit", "expected_net_profit", "expected_net_return", "mae", "mfe",
+                              "max_drawdown", "risk_reward_ratio"],
             "5_decision_evidence": ["prediction_event_id", "prediction_snapshot_id", "input_data_snapshot_id",
                                     "feature_snapshot_id", "model_name", "model_version", "feature_version",
                                     "calibration_version", "pit_status", "mae_provenance", "sample_count",
@@ -133,7 +160,7 @@ async def buy(request: Request):
     if rej:
         return rej
     dec = _compute_server_bound(b)
-    return {"ok": True, "decision_status": dec.get("status"),
+    return {"ok": True, "decision_status": dec.get("status"), "decision_grade": dec.get("decision_grade"),
             "recommended_horizon": dec.get("selection", {}).get("recommended"),
             "horizon_results": dec.get("horizon_results", {}), "selection": dec.get("selection"),
             "buy_plans": {h: ((ph.get("buy") or {}).get("buy_price_plan") or {})
@@ -149,7 +176,7 @@ async def sell(request: Request):
         return rej
     dec = _compute_server_bound(b)
     sells = {h: (ph.get("sell") or {}) for h, ph in dec.get("per_horizon", {}).items()}
-    return {"ok": True, "decision_status": dec.get("status"),
+    return {"ok": True, "decision_status": dec.get("status"), "decision_grade": dec.get("decision_grade"),
             "recommended_horizon": dec.get("selection", {}).get("recommended"),
             "sell_plans": sells, "decision": dec}
 
