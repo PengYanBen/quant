@@ -12,7 +12,7 @@ from dataclasses import fields as _dc_fields
 
 from fastapi import APIRouter, Request
 
-from . import decision_service, decision_repository, schemas
+from . import decision_service, decision_repository, schemas, decision_input_resolver
 from .formulas import TradingCostConfig, TradingCostEvidence, MarketRuleEvidence
 
 router = APIRouter(prefix="/api/prediction/decision", tags=["decision"])
@@ -86,22 +86,54 @@ def _formal_reject(b):
     err = _validate_event_spec(b)
     if err:
         return _blocked("invalid_prediction_event_spec: " + err)
-    if not b.get("symbol") or b.get("current_price") is None:
-        return _blocked("missing symbol/current_price")
+    if not b.get("symbol"):
+        return _blocked("missing symbol: 正式决策必须提供 symbol（行情由服务器端解析，不再信任客户端 current_price）")
     return None
 
 
+def _readiness(dec, rv):
+    """增量13.6：计算能力 vs 推荐资格分级。"""
+    st = (dec or {}).get("status")
+    mode = (rv or {}).get("evidence_mode")
+    if st == schemas.DECISION_BLOCKED:
+        return "BLOCKED"
+    if st == schemas.DECISION_OK:
+        return "HISTORICAL_STRICT" if mode == "STRICT_PIT" else "LIVE_READY"
+    if mode == "LIVE_OBSERVED":
+        return "LIVE_ESTIMATE"
+    return "INSUFFICIENT_EVIDENCE"
+
+
 def _compute_server_bound(b):
-    return decision_service.compute_full_decision(
-        symbol=b["symbol"], base_time=b.get("base_time"), current_price=float(b["current_price"]),
-        horizon_predictions={}, cost_cfg=_mk_cfg(b.get("cost_config")),
-        cost_evidence=_mk_cost_ev(b.get("cost_evidence")),
-        market_rule_evidence=_mk_rule_ev(b.get("market_rule_evidence")),
-        risk_params=b.get("risk_params") or {}, capital=b.get("capital"), shares=b.get("shares"),
-        board=b.get("board"), is_st=bool(b.get("is_st")), prev_close=b.get("prev_close"),
-        trade_date=b.get("trade_date"), persist=bool(b.get("persist", True)),
+    # P0-05：服务器端可信输入解析——不再信任客户端行情/规则/成本
+    from .. import prediction_events as _pe
+    symbol = b.get("symbol")
+    eid = None
+    pei = b.get("prediction_event_ids")
+    if isinstance(pei, dict) and pei:
+        eid = next(iter(pei.values()))
+    elif isinstance(b.get("prediction_event_id"), str):
+        eid = b.get("prediction_event_id")
+    ev = _pe.get_prediction_event(eid) if eid else None
+    rv = decision_input_resolver.resolve_trusted_inputs(symbol, ev, b.get("risk_params"))
+    if not rv.get("ok"):
+        return {"status": schemas.DECISION_BLOCKED, "decision_status": schemas.DECISION_BLOCKED,
+                "symbol": symbol, "reason": "trusted_input_resolution_failed",
+                "blocked_reasons": rv.get("blocked_reasons"), "server_bound": True,
+                "decision_grade": "BLOCKED", "readiness": "BLOCKED",
+                "trusted_input_resolution": {"blocked_reasons": rv.get("blocked_reasons")}}
+    dec = decision_service.compute_full_decision(
+        symbol=symbol, base_time=b.get("base_time"), current_price=rv["current_price"],
+        horizon_predictions={}, cost_cfg=rv["cost_cfg"], cost_evidence=rv["cost_evidence"],
+        market_rule_evidence=rv["market_rule_evidence"], risk_params=rv["risk_params"],
+        capital=b.get("capital"), shares=b.get("shares"), board=rv["board"], is_st=rv["is_st"],
+        prev_close=rv["prev_close"], trade_date=rv["trade_date"], persist=bool(b.get("persist", True)),
         server_bound=True, prediction_event_ids=b.get("prediction_event_ids"),
         prediction_event_id=b.get("prediction_event_id"))
+    if isinstance(dec, dict):
+        dec["trusted_input_resolution"] = rv.get("calculation_trace")
+        dec["readiness"] = _readiness(dec, rv)
+    return dec
 
 
 @router.get("/horizons")
