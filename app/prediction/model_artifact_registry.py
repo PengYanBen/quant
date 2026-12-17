@@ -1,14 +1,14 @@
-"""增量14.0 · P0-02 模型产物溯源注册表（服务端可查询，SQLite）。
+"""增量14.0b · P0-02 模型产物溯源注册表（服务端可查询，SQLite；加固版）。
 
-区别于 models/multitarget.ModelArtifactRegistry（文件型 pickle 产物），本模块提供 **SQLite 可查询**
-的模型产物溯源表 model_artifacts：OOS Validator 依据 Prediction Event 的 model_artifact_id
-**服务端反查真实产物**，核验身份/训练/特征/用途/Ensemble，绝不相信调用方自报 model_info。
-
-- 不可变：只 INSERT OR IGNORE；同一 identity 幂等。
-- model_artifact_id 由 identity+内容确定性派生。
-- 字段覆盖规格要求：identity / purpose / algorithm_version / parameters_hash / training_cutoff /
-  training_dataset_fingerprint / training_data_available_at / feature_version / feature_schema_version /
-  artifact_content_hash / dependency_versions / ensemble(components/weights) / status / created_at。
+在 14.0 基础上加固：
+- 显式 `model_family` / `model_type`（ML / STATISTICAL / ENSEMBLE）/ `provenance_policy`，
+  **不再靠"字段是否为空"推断模型类型**。
+- 区分 **artifact identity**（model_artifact_id：name+version+type+purpose）与 **artifact content hash**
+  （规范化 JSON 全字段 SHA-256）。
+- 同一 identity：
+  - 内容完全一致 → 幂等返回既有记录；
+  - 内容不一致 → 抛 ArtifactConflictError（明确冲突，禁止静默覆盖/静默返回旧内容）。
+- 新模型版本 → 新 identity → 新产物 ID；历史产物不可变保留。
 """
 from __future__ import annotations
 
@@ -24,14 +24,24 @@ _lock = threading.RLock()
 _inited = set()
 
 VALID_STATUSES = ("active", "valid", "production")
+VALID_MODEL_TYPES = ("ML", "STATISTICAL", "ENSEMBLE")
 
 _COLUMNS = [
-    "model_artifact_id", "model_name", "model_version", "artifact_purpose", "algorithm_version",
-    "parameters_hash", "training_cutoff", "training_dataset_fingerprint", "training_data_available_at",
+    "model_artifact_id", "model_name", "model_version", "model_family", "model_type",
+    "artifact_purpose", "provenance_policy", "algorithm_version", "parameters_hash",
+    "training_cutoff", "training_dataset_fingerprint", "training_data_available_at",
     "feature_version", "feature_schema_version", "artifact_content_hash", "dependency_versions_json",
     "component_artifact_ids_json", "component_models_json", "weights_version", "weights_hash",
     "ensemble_algorithm_version", "status", "created_at",
 ]
+# identity = 决定"这是哪个产物"的字段
+_IDENTITY_FIELDS = ("model_name", "model_version", "model_type", "artifact_purpose")
+# content = 其余全部实质字段（用于内容哈希/冲突检测）
+_CONTENT_FIELDS = [c for c in _COLUMNS if c not in ("model_artifact_id", "artifact_content_hash", "created_at")]
+
+
+class ArtifactConflictError(RuntimeError):
+    """同一 artifact identity 出现内容不一致（篡改/冲突）。"""
 
 
 def _db_path():
@@ -55,12 +65,22 @@ def init_artifact_tables():
         try:
             c.execute("""CREATE TABLE IF NOT EXISTS model_artifacts(
                 model_artifact_id TEXT PRIMARY KEY, model_name TEXT, model_version TEXT,
-                artifact_purpose TEXT, algorithm_version TEXT, parameters_hash TEXT,
-                training_cutoff TEXT, training_dataset_fingerprint TEXT, training_data_available_at TEXT,
+                model_family TEXT, model_type TEXT, artifact_purpose TEXT, provenance_policy TEXT,
+                algorithm_version TEXT, parameters_hash TEXT, training_cutoff TEXT,
+                training_dataset_fingerprint TEXT, training_data_available_at TEXT,
                 feature_version TEXT, feature_schema_version TEXT, artifact_content_hash TEXT,
                 dependency_versions_json TEXT, component_artifact_ids_json TEXT, component_models_json TEXT,
                 weights_version TEXT, weights_hash TEXT, ensemble_algorithm_version TEXT,
                 status TEXT, created_at REAL)""")
+            # 兼容旧库补列
+            existing = {row[1] for row in c.execute("PRAGMA table_info(model_artifacts)").fetchall()}
+            for col in ("model_family", "model_type", "provenance_policy", "provenance_policy",
+                        "weights_hash", "ensemble_algorithm_version"):
+                if col not in existing:
+                    try:
+                        c.execute("ALTER TABLE model_artifacts ADD COLUMN %s TEXT" % col)
+                    except Exception:
+                        pass
             c.execute("CREATE INDEX IF NOT EXISTS idx_art_ident ON model_artifacts(model_name, model_version)")
             c.commit()
         finally:
@@ -73,40 +93,67 @@ def _ensure():
         init_artifact_tables()
 
 
+def _jsonify(rec):
+    for jk, v in (("dependency_versions_json", rec.get("dependency_versions_json")),
+                  ("component_artifact_ids_json", rec.get("component_artifact_ids_json")),
+                  ("component_models_json", rec.get("component_models_json"))):
+        if rec.get(jk) is None and v is not None:
+            rec[jk] = v
+    for jk in ("dependency_versions_json", "component_artifact_ids_json", "component_models_json"):
+        v = rec.get(jk)
+        if isinstance(v, (dict, list)):
+            rec[jk] = json.dumps(v, ensure_ascii=False, sort_keys=True, default=str)
+    return rec
+
+
 def make_artifact_id(**kw) -> str:
-    parts = [str(kw.get(k) or "") for k in (
-        "model_name", "model_version", "artifact_purpose", "algorithm_version", "parameters_hash",
-        "training_dataset_fingerprint", "feature_version", "component_artifact_ids_json", "weights_hash")]
+    parts = [str(kw.get(k) or "") for k in _IDENTITY_FIELDS]
     return "art-" + hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
+def make_content_hash(**kw) -> str:
+    payload = {c: (kw.get(c) if not isinstance(kw.get(c), (dict, list))
+                   else json.dumps(kw.get(c), ensure_ascii=False, sort_keys=True, default=str))
+               for c in _CONTENT_FIELDS}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def register_artifact(**kw) -> dict:
-    """登记一条模型产物（不可变，同 identity 幂等）。返回库中记录。"""
+    """登记一条模型产物。同 identity 同内容幂等；内容不一致 → ArtifactConflictError。"""
     _ensure()
     rec = {c: kw.get(c) for c in _COLUMNS}
-    for jk, v in (("dependency_versions_json", kw.get("dependency_versions")),
-                  ("component_artifact_ids_json", kw.get("component_artifact_ids")),
-                  ("component_models_json", kw.get("component_models"))):
-        if rec.get(jk) is None and v is not None:
-            rec[jk] = json.dumps(v, ensure_ascii=False, sort_keys=True, default=str)
+    rec = _jsonify(rec)
+    if not rec.get("status"):
+        rec["status"] = "active"
     if not rec.get("model_artifact_id"):
         rec["model_artifact_id"] = make_artifact_id(**rec)
-    if rec.get("status") is None:
-        rec["status"] = "active"
-    if rec.get("created_at") is None:
-        rec["created_at"] = time.time()
-    cols = _COLUMNS
+    rec["artifact_content_hash"] = make_content_hash(**rec)
+    aid = rec["model_artifact_id"]
+
     with _lock:
         c = _conn()
         try:
-            c.execute("INSERT OR IGNORE INTO model_artifacts(%s) VALUES(%s)"
-                      % (",".join(cols), ",".join(["?"] * len(cols))), tuple(rec.get(x) for x in cols))
+            row = c.execute("SELECT artifact_content_hash FROM model_artifacts WHERE model_artifact_id=?",
+                            (aid,)).fetchone()
+            if row is not None:
+                existing_hash = row[0]
+                if existing_hash and existing_hash != rec["artifact_content_hash"]:
+                    raise ArtifactConflictError("artifact_content_conflict(%s)" % aid)
+                # 幂等：返回既有记录
+                full = c.execute("SELECT %s FROM model_artifacts WHERE model_artifact_id=?"
+                                 % ",".join(_COLUMNS), (aid,)).fetchone()
+                return dict(zip(_COLUMNS, full))
+            if rec.get("created_at") is None:
+                rec["created_at"] = time.time()
+            c.execute("INSERT INTO model_artifacts(%s) VALUES(%s)"
+                      % (",".join(_COLUMNS), ",".join(["?"] * len(_COLUMNS))),
+                      tuple(rec.get(x) for x in _COLUMNS))
             c.commit()
-            row = c.execute("SELECT %s FROM model_artifacts WHERE model_artifact_id=?"
-                            % ",".join(cols), (rec["model_artifact_id"],)).fetchone()
+            full = c.execute("SELECT %s FROM model_artifacts WHERE model_artifact_id=?"
+                             % ",".join(_COLUMNS), (aid,)).fetchone()
         finally:
             c.close()
-    return dict(zip(cols, row)) if row else rec
+    return dict(zip(_COLUMNS, full))
 
 
 def get_artifact(model_artifact_id):
@@ -125,3 +172,7 @@ def get_artifact(model_artifact_id):
 
 def is_valid_status(s) -> bool:
     return str(s or "").strip().lower() in VALID_STATUSES
+
+
+def is_valid_model_type(t) -> bool:
+    return str(t or "").strip().upper() in VALID_MODEL_TYPES

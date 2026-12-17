@@ -98,6 +98,17 @@ def _evidence_fingerprint(prediction_event_id, event, label, model_info, calcula
         "train_cutoff": (model_info or {}).get("training_cutoff"),
         "train_fp": (model_info or {}).get("training_dataset_fingerprint"),
         "purpose": (model_info or {}).get("artifact_purpose"),
+        "model_artifact_id": (model_info or {}).get("model_artifact_id") or event.get("model_artifact_id"),
+        "artifact_content_hash": (model_info or {}).get("artifact_content_hash"),
+        "parameters_hash": (model_info or {}).get("parameters_hash"),
+        "model_type": (model_info or {}).get("model_type"),
+        "provenance_policy": (model_info or {}).get("provenance_policy"),
+        "feature_schema_version": (model_info or {}).get("feature_schema_version") or event.get("feature_schema_version"),
+        "component_artifact_ids": (model_info or {}).get("components"),
+        "weights_hash": (model_info or {}).get("weights_hash"),
+        "label_observed_at": label.get("label_observed_at"),
+        "local_capture_ev": label.get("local_capture_evidence_id"),
+        "provider": label.get("provider"),
         "calc": calculation_version,
     }
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:32]
@@ -106,9 +117,13 @@ def _evidence_fingerprint(prediction_event_id, event, label, model_info, calcula
 def evaluate(prediction_event_id, label_id, *, expected_symbol=None, expected_horizon=None,
              model_info=None, evaluator_version=schemas.EVALUATOR_VERSION,
              calculation_version=schemas.CALCULATION_VERSION, fixture_mode=False):
+    # 14.0b P0-01：正式评估强制服务端产物溯源；仅隔离 fixture 测试可用非正式模式。
+    require_artifact_provenance = not fixture_mode
     v = validator.validate(prediction_event_id, label_id, expected_symbol=expected_symbol,
-                           expected_horizon=expected_horizon, model_info=model_info,
-                           fixture_mode=fixture_mode)
+                           expected_horizon=expected_horizon,
+                           model_info=(model_info if fixture_mode else None),
+                           fixture_mode=fixture_mode,
+                           require_artifact_provenance=require_artifact_provenance)
     event = v.get("event") or {}
     label = v.get("label") or {}
     mi = v.get("model_info") or {}

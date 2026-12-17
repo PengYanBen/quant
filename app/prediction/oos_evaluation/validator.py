@@ -1,18 +1,16 @@
-"""增量13.9/14.0 · OOS 样本准入验证器
-（P0-01 状态协议 + P0-04 严格时间 + P0-02 服务端模型产物溯源）。
+"""增量13.9/14.0/14.0b · OOS 样本准入验证器
+（P0-01 状态协议 + P0-04 严格时间 + P0-02 服务端模型产物溯源 + 14.0b 正式门禁加固）。
 
 原则：**不信任调用方传入的 oos_status / pit_status / label_maturity_status / eligible / model_info**。
-所有关键事实一律服务器端重读并重算：
-  - 预测事件：prediction_events.get_prediction_event；
-  - Strict PIT：prediction_events.classify_evidence_mode（DB 重算）；
-  - 模型产物：**event.model_artifact_id → model_artifact_registry 服务端反查**（P0-02）；
-  - 标签：phase1_store.get_multitarget_label。
+服务器端重读重算：prediction_events / classify_evidence_mode / model_artifact_registry / phase1_store。
 
-P0-02：当事件携带 model_artifact_id 时，一律以服务端产物为准核验身份/特征/用途/训练/Ensemble，
-      忽略调用方 model_info；无法查到产物 → BLOCKED。require_artifact_provenance=True 时即使
-      事件无 model_artifact_id 也 BLOCKED（正式/批量评估路径使用）。
-P0-04：关键时间必须可解析且带时区，不可解析/无时区 → BLOCKED；比较绝不因 None 跳过。
-任何关键时间/证据无法验证 → BLOCKED（fail-closed），绝不放宽。
+14.0b 加固：
+- 正式模式（require_artifact_provenance=True）：
+  * 事件必须有 model_artifact_id，服务端反查真实产物；缺产物 → BLOCKED。
+  * **显式 model_type（ML/STATISTICAL/ENSEMBLE）** 决定规则，不靠字段是否为空推断。
+  * artifact_purpose 白名单：只接受 production，其余全部 BLOCKED。
+  * 特征版本/Feature Schema/Source Data Snapshot 必须从服务端 Feature Snapshot 核验。
+- 非正式（fixture_mode / require=False）：保留旧宽松路径，供**明确隔离的测试工具**使用。
 """
 from __future__ import annotations
 
@@ -58,10 +56,10 @@ def _json_list(x):
 
 
 def _resolve_model_evidence(event, model_info, require_artifact_provenance):
-    """P0-02：返回 (resolved_model_info, block_reasons, reject_reasons)。
+    """返回 (resolved_model_info, block_reasons, reject_reasons)。
 
-    事件带 model_artifact_id → 服务端反查并核验（权威，忽略调用方 model_info）。
-    否则：require → BLOCK；不 require → 沿用调用方 model_info（兼容旧测试/内部估算）。
+    事件带 model_artifact_id → 服务端反查（权威，忽略调用方 model_info）。
+    否则：require → BLOCK；不 require → 沿用调用方 model_info（隔离的测试路径）。
     """
     block, reject = [], []
     aid = str(event.get("model_artifact_id") or "").strip()
@@ -83,24 +81,27 @@ def _resolve_model_evidence(event, model_info, require_artifact_provenance):
         if not mar.is_valid_status(art.get("status")):
             block.append("artifact_status_invalid(%s)" % art.get("status"))
         comp_ids = _json_list(art.get("component_artifact_ids_json"))
-        is_ensemble = bool(comp_ids)
-        is_stat = bool(str(art.get("algorithm_version") or "").strip()
-                       and not str(art.get("training_cutoff") or "").strip())
         resolved = {
             "model_name": art.get("model_name"),
             "model_version": art.get("model_version"),
+            "model_family": art.get("model_family"),
+            "model_type": art.get("model_type"),
+            "provenance_policy": art.get("provenance_policy"),
             "feature_version": art.get("feature_version"),
             "feature_schema_version": art.get("feature_schema_version"),
             "artifact_purpose": art.get("artifact_purpose"),
+            "artifact_content_hash": art.get("artifact_content_hash"),
             "training_cutoff": art.get("training_cutoff"),
             "training_dataset_fingerprint": art.get("training_dataset_fingerprint"),
             "training_data_available_at": art.get("training_data_available_at"),
-            "is_statistical_baseline": is_stat,
-            "is_ensemble": is_ensemble,
+            "is_statistical_baseline": (str(art.get("model_type") or "").upper() == "STATISTICAL"),
+            "is_ensemble": (str(art.get("model_type") or "").upper() == "ENSEMBLE"),
             "algorithm_version": art.get("algorithm_version"),
             "parameters_hash": art.get("parameters_hash"),
             "components": comp_ids,
             "weights_version": art.get("weights_version"),
+            "weights_hash": art.get("weights_hash"),
+            "ensemble_algorithm_version": art.get("ensemble_algorithm_version"),
             "artifact_source": "server_registry",
             "model_artifact_id": aid,
         }
@@ -109,6 +110,103 @@ def _resolve_model_evidence(event, model_info, require_artifact_provenance):
         block.append("model_artifact_id_missing")
         return {}, block, reject
     return model_info, block, reject
+
+
+def _verify_feature_snapshot(event, model_info):
+    """P0-04：从服务端 Feature Snapshot 核验 特征版本/Schema/来源数据快照绑定。"""
+    issues = []
+    fid = str(event.get("feature_snapshot_id") or "").strip()
+    if not fid:
+        return ["feature_snapshot_id_missing"]
+    fs = ps.get_feature_snapshot(fid)
+    if not fs:
+        return ["feature_snapshot_not_found(%s)" % fid]
+    if str(fs.get("symbol") or "") != str(event.get("symbol") or ""):
+        issues.append("feature_snapshot_symbol_mismatch")
+    if str(fs.get("source_data_snapshot_id") or "") != str(event.get("input_data_snapshot_id") or ""):
+        issues.append("feature_snapshot_source_data_mismatch")
+    efv = event.get("feature_version")
+    sfv = fs.get("feature_version")
+    if not str(efv or "").strip():
+        issues.append("event_feature_version_missing")
+    elif sfv and str(efv) != str(sfv):
+        issues.append("feature_version_mismatch(event=%s,snapshot=%s)" % (efv, sfv))
+    art_fv = model_info.get("feature_version")
+    if art_fv and sfv and str(art_fv) != str(sfv):
+        issues.append("artifact_feature_version_vs_snapshot_mismatch")
+    art_fsv = model_info.get("feature_schema_version")
+    sfsv = fs.get("feature_schema_version")
+    if not str(art_fsv or "").strip():
+        issues.append("artifact_feature_schema_version_missing")
+    elif sfsv and str(art_fsv) != str(sfsv):
+        issues.append("feature_schema_version_mismatch(artifact=%s,snapshot=%s)" % (art_fsv, sfsv))
+    return issues
+
+
+def _strict_formal_model_checks(event, model_info, pred_cut, pcut_ok):
+    """正式模式：按显式 model_type 严格核验；purpose 白名单；特征快照服务端核验。"""
+    block, reject = [], []
+    purpose = model_info.get("artifact_purpose")
+    if str(purpose or "").strip().lower() != "production":
+        block.append("artifact_not_production_purpose(%s)" % purpose)
+    mv = str(model_info.get("model_version") or "").strip()
+    if not mv or mv.lower() == "unknown":
+        block.append("model_version_invalid(%s)" % model_info.get("model_version"))
+    mt = str(model_info.get("model_type") or "").strip().upper()
+    if mt == "ML":
+        tc = model_info.get("training_cutoff")
+        fp = model_info.get("training_dataset_fingerprint")
+        ph = model_info.get("parameters_hash")
+        fv = model_info.get("feature_version")
+        if not tc:
+            block.append("model_training_cutoff_missing")
+        if not fp:
+            block.append("model_training_fingerprint_missing")
+        if not ph:
+            block.append("model_parameters_hash_missing")
+        if not fv:
+            block.append("model_feature_version_missing")
+        tc_ok, tc_dt = _strict_ts(tc)
+        if tc and not tc_ok:
+            block.append("training_cutoff_unparseable_or_naive(%s)" % tc)
+        if tc_ok and pcut_ok and tc_dt >= pred_cut:
+            reject.append("model_training_cutoff_not_before_prediction(%s>=%s)"
+                          % (tc, event.get("prediction_cutoff")))
+        tda = model_info.get("training_data_available_at")
+        if tda:
+            tda_ok, tda_dt = _strict_ts(tda)
+            if not tda_ok:
+                block.append("training_data_available_at_unparseable_or_naive(%s)" % tda)
+            elif tc_ok and tda_dt > tc_dt:
+                reject.append("training_data_available_after_training_cutoff")
+    elif mt == "STATISTICAL":
+        if not str(model_info.get("algorithm_version") or "").strip():
+            block.append("baseline_algorithm_version_missing")
+        if not str(model_info.get("parameters_hash") or "").strip():
+            block.append("baseline_parameters_hash_missing")
+        if not str(model_info.get("feature_version") or "").strip():
+            block.append("feature_version_missing")
+        # 统计模型不要求 ML 训练截止（不虚构）；输入快照绑定由 _verify_feature_snapshot 核验
+    elif mt == "ENSEMBLE":
+        comps = model_info.get("components")
+        vals = list(comps.values()) if isinstance(comps, dict) else (comps if isinstance(comps, list) else [])
+        if not vals:
+            block.append("ensemble_components_missing")
+        else:
+            for cid in vals:
+                if not mar.get_artifact(cid):
+                    block.append("ensemble_component_not_found(%s)" % cid)
+        if not str(model_info.get("weights_version") or "").strip():
+            block.append("ensemble_weights_version_missing")
+        if not str(model_info.get("weights_hash") or "").strip():
+            block.append("ensemble_weights_hash_missing")
+        if not str(model_info.get("ensemble_algorithm_version") or "").strip():
+            block.append("ensemble_algorithm_version_missing")
+    else:
+        block.append("model_type_missing_or_unknown(%s)" % model_info.get("model_type"))
+
+    block.extend(_verify_feature_snapshot(event, model_info))
+    return block, reject
 
 
 def _verdict(status, reasons, event, label, emode, model_info=None, fixture_mode=False):
@@ -144,7 +242,6 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
     sym = str(event.get("symbol") or "")
     hor = str(event.get("horizon") or "")
 
-    # 身份匹配
     if expected_symbol is not None and str(expected_symbol) != sym:
         reasons_reject.append("symbol_mismatch_expected(%s!=%s)" % (expected_symbol, sym))
     if str(label.get("symbol") or "") != sym:
@@ -154,7 +251,6 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
     if str(label.get("horizon") or "") != hor:
         reasons_reject.append("label_horizon_mismatch(%s!=%s)" % (label.get("horizon"), hor))
 
-    # P0-01 状态协议
     pstatus = event.get("prediction_status")
     if event_status.is_failed_status(pstatus):
         reasons_block.append("prediction_failed(%s)" % pstatus)
@@ -166,7 +262,6 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
             not str(event.get("feature_snapshot_id") or "").strip():
         reasons_block.append("snapshot_ids_missing")
 
-    # P0-04 严格时间
     pcut_ok, pred_cut = _strict_ts(event.get("prediction_cutoff"))
     if not pcut_ok:
         reasons_block.append("prediction_cutoff_unparseable_or_naive(%s)" % event.get("prediction_cutoff"))
@@ -179,7 +274,6 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
     if st_ok and ct_ok and pred_done < pred_start:
         reasons_reject.append("prediction_completed_before_started")
 
-    # Strict PIT 重算
     mode = pe.classify_evidence_mode(event) or {}
     emode = mode.get("mode")
     if emode != schemas.EVIDENCE_STRICT:
@@ -190,52 +284,54 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
             tail = (": " + ",".join(map(str, issues[:6]))) if issues else ""
             reasons_block.append("pit_not_strict(%s%s)" % (emode, tail))
 
-    # P0-02 模型产物服务端溯源
     resolved_mi, art_block, art_reject = _resolve_model_evidence(event, model_info, require_artifact_provenance)
     reasons_block.extend(art_block)
     reasons_reject.extend(art_reject)
     model_info = resolved_mi
 
-    # 模型 OOS 追溯（基于解析后的 model_info / 服务端产物）
-    purpose = model_info.get("artifact_purpose")
-    if not purpose:
-        reasons_block.append("model_artifact_purpose_missing")
-    elif str(purpose).lower() in {"fixture", "backtest", "synthetic", "test"}:
-        reasons_block.append("model_not_production_purpose(%s)" % purpose)
-    if not str(model_info.get("model_version") or "").strip():
-        reasons_block.append("model_version_missing")
-
-    if model_info.get("is_statistical_baseline"):
-        if not str(model_info.get("algorithm_version") or "").strip():
-            reasons_block.append("baseline_algorithm_version_missing")
-        if not (model_info.get("parameters_hash") or model_info.get("parameters")):
-            reasons_block.append("baseline_parameters_hash_missing")
+    if require_artifact_provenance:
+        fb, fr = _strict_formal_model_checks(event, model_info, pred_cut, pcut_ok)
+        reasons_block.extend(fb)
+        reasons_reject.extend(fr)
     else:
-        tc = model_info.get("training_cutoff")
-        fp = model_info.get("training_dataset_fingerprint")
-        if not tc:
-            reasons_block.append("model_training_cutoff_missing")
-        if not fp:
-            reasons_block.append("model_training_fingerprint_missing")
-        tc_ok, tc_dt = _strict_ts(tc)
-        if tc and not tc_ok:
-            reasons_block.append("training_cutoff_unparseable_or_naive(%s)" % tc)
-        if tc_ok and pcut_ok and tc_dt >= pred_cut:
-            reasons_reject.append("model_training_cutoff_not_before_prediction(%s>=%s)"
-                                  % (tc, event.get("prediction_cutoff")))
-        tda = model_info.get("training_data_available_at")
-        if tda:
-            tda_ok, tda_dt = _strict_ts(tda)
-            if not tda_ok:
-                reasons_block.append("training_data_available_at_unparseable_or_naive(%s)" % tda)
-            elif tc_ok and tda_dt > tc_dt:
-                reasons_reject.append("training_data_available_after_training_cutoff")
-
-    if model_info.get("is_ensemble"):
-        if not model_info.get("components"):
-            reasons_block.append("ensemble_components_missing")
-        if not (model_info.get("weights_version") or model_info.get("weights_json")):
-            reasons_block.append("ensemble_weights_missing")
+        # 非正式（隔离测试）路径：保留旧宽松校验（基于调用方 model_info）
+        purpose = model_info.get("artifact_purpose")
+        if not purpose:
+            reasons_block.append("model_artifact_purpose_missing")
+        elif str(purpose).lower() in {"fixture", "backtest", "synthetic", "test"}:
+            reasons_block.append("model_not_production_purpose(%s)" % purpose)
+        if not str(model_info.get("model_version") or "").strip():
+            reasons_block.append("model_version_missing")
+        if model_info.get("is_statistical_baseline"):
+            if not str(model_info.get("algorithm_version") or "").strip():
+                reasons_block.append("baseline_algorithm_version_missing")
+            if not (model_info.get("parameters_hash") or model_info.get("parameters")):
+                reasons_block.append("baseline_parameters_hash_missing")
+        else:
+            tc = model_info.get("training_cutoff")
+            fp = model_info.get("training_dataset_fingerprint")
+            if not tc:
+                reasons_block.append("model_training_cutoff_missing")
+            if not fp:
+                reasons_block.append("model_training_fingerprint_missing")
+            tc_ok, tc_dt = _strict_ts(tc)
+            if tc and not tc_ok:
+                reasons_block.append("training_cutoff_unparseable_or_naive(%s)" % tc)
+            if tc_ok and pcut_ok and tc_dt >= pred_cut:
+                reasons_reject.append("model_training_cutoff_not_before_prediction(%s>=%s)"
+                                      % (tc, event.get("prediction_cutoff")))
+            tda = model_info.get("training_data_available_at")
+            if tda:
+                tda_ok, tda_dt = _strict_ts(tda)
+                if not tda_ok:
+                    reasons_block.append("training_data_available_at_unparseable_or_naive(%s)" % tda)
+                elif tc_ok and tda_dt > tc_dt:
+                    reasons_reject.append("training_data_available_after_training_cutoff")
+        if model_info.get("is_ensemble"):
+            if not model_info.get("components"):
+                reasons_block.append("ensemble_components_missing")
+            if not (model_info.get("weights_version") or model_info.get("weights_json")):
+                reasons_block.append("ensemble_weights_missing")
 
     # 标签验证
     if str(label.get("label_status") or "") != "mature":

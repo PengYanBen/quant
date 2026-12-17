@@ -160,16 +160,26 @@ def _register_model_artifact(mkey, m, mv, ctx, component_ids=None):
                     artifact_purpose="production", feature_version=fv, feature_schema_version=fsv,
                     status="active")
         if mkey == "statistical_mc":
-            base.update(algorithm_version="statistical_mc_v1",
+            base.update(model_family="STATISTICAL", model_type="STATISTICAL",
+                        provenance_policy="statistical_input_snapshot",
+                        algorithm_version="statistical_mc_v1",
                         parameters_hash="statistical_mc_params_v1",
                         dependency_versions=_p._deps_versions())
         elif mkey == "ensemble":
-            base.update(algorithm_version="ensemble_static_v1",
-                        component_artifact_ids=(component_ids or None),
+            comp = component_ids or {}
+            if len(comp) < 3:
+                return None  # 组件未齐 → 不生成看似有效的 Ensemble 产物
+            base.update(model_family="ENSEMBLE", model_type="ENSEMBLE",
+                        provenance_policy="require_components",
+                        algorithm_version="ensemble_static_v1",
+                        component_artifact_ids=comp,
                         weights_version=(m.get("weights_version") or "static_weights_v1"),
+                        weights_hash=_hash_json(m.get("weights") or "static"),
+                        ensemble_algorithm_version="ensemble_static_v1",
                         parameters_hash=_hash_json(m.get("weights") or "static"))
         else:
-            base.update(parameters_hash=_hash_json(_p._ml_hyperparams()),
+            base.update(model_family="ML", model_type="ML", provenance_policy="require_training",
+                        parameters_hash=_hash_json(_p._ml_hyperparams()),
                         dependency_versions=_p._deps_versions())
         return _mar.register_artifact(**base)
     except Exception:
@@ -228,7 +238,9 @@ def _record_events(out, code, ctx, started):
                 model_artifact_id=(_art.get("model_artifact_id") if _art else None))
             created.append({"model": mkey, "prediction_event_id": ev["prediction_event_id"],
                             "pit_status": ev["pit_status"], "model_version": mv,
-                            "has_distribution": bool(dist)})
+                            "has_distribution": bool(dist),
+                            "model_artifact_id": (_art.get("model_artifact_id") if _art else None),
+                            "artifact_registration_status": ("registered" if _art else "failed")})
         except Exception as e:  # noqa
             created.append({"model": mkey, "error": "%s: %s" % (type(e).__name__, str(e)[:200])})
     return created
