@@ -94,10 +94,27 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
     try:
         # P2-06：rolling_refit —— 复用调用方按训练截止日缓存的模型，避免每个预测日重训
         if precomputed is not None:
+            # P0-07（15.1）：precomputed 可为 {"models":..,"manifest":..} 捆绑，携带真实训练元数据
+            _pm = precomputed
+            _pman = None
+            if isinstance(precomputed, dict) and precomputed.get("models") is not None:
+                _pm = precomputed.get("models")
+                _pman = precomputed.get("manifest") or {}
             _, _, xpred, cur_close = _xy(df)
-            targets, qmeta = _predict_targets(precomputed, xpred, cur_close)
-            return {"available": True, "targets": targets, "source": "rolling_refit",
-                    "quantile_check": qmeta}
+            targets, qmeta = _predict_targets(_pm, xpred, cur_close)
+            out = {"available": True, "targets": targets, "source": "rolling_refit",
+                   "quantile_check": qmeta}
+            if _pman:
+                out.update({
+                    "training_cutoff": _pman.get("training_cutoff"),
+                    "training_data_available_at": _pman.get("training_data_available_at"),
+                    "training_dataset_fingerprint": (_pman.get("dataset_fingerprint")
+                                                     or _pman.get("matrix_fingerprint")),
+                    "feature_schema_version": _pman.get("feature_schema_version"),
+                    "dependency_versions": _pman.get("dependency_versions"),
+                    "model_version": _pman.get("model_version"),
+                })
+            return out
         if no_training:
             return {"available": False, "error": "%s 模型未训练，当前回测日未使用可用缓存" % kind,
                     "low_confidence": True}
