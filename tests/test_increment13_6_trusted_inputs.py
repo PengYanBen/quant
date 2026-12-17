@@ -148,7 +148,10 @@ def test_missing_snapshot_blocked(fresh_db):
         feature_available_at="2026-12-16T15:00:00", input_data_snapshot_id="ds-missing",
         feature_snapshot_id="fs-missing", model_name="m", model_version="v1",
         data_as_of="2026-12-16", first_observed_at="2026-12-16T15:00:00",
-        prediction_cutoff="2026-12-16T16:00:00")
+        prediction_cutoff="2026-12-16T16:00:00",
+        pred_distribution={"close": {"p10": 9.7, "p25": 9.9, "p50": 10.1, "p75": 10.2, "p90": 10.3},
+                           "high": {"p10": 10.0, "p25": 10.1, "p50": 10.2, "p75": 10.3, "p90": 10.5},
+                           "low": {"p10": 9.5, "p25": 9.7, "p50": 9.8, "p75": 9.9, "p90": 10.0}})
     body = {"symbol": "600000", "prediction_event_id": ev["prediction_event_id"]}
     dec = _client().post("/api/prediction/decision/full", json=body).json()["decision"]
     assert dec.get("status") == schemas.DECISION_BLOCKED

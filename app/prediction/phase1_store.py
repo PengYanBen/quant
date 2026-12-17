@@ -506,13 +506,13 @@ def get_data_snapshot(snapshot_id):
     _ensure()
     with _lock, _conn() as c:
         r = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created,"
-                      "content_hash,row_count,date_min,date_max,schema_version,fetched_at,adjust_factor_version "
+                      "content_hash,row_count,date_min,date_max,schema_version,fetched_at,adjust_method,adjust_factor_version "
                       "FROM data_snapshot_metadata WHERE snapshot_id=?", (snapshot_id,)).fetchone()
     if not r:
         return None
     cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
             "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at",
-            "adjust_factor_version"]
+            "adjust_method", "adjust_factor_version"]
     return dict(zip(cols, r))
 
 

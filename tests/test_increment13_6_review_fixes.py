@@ -36,9 +36,13 @@ def fresh_db(tmp_path, monkeypatch):
     ps.init_phase1_tables()
     pe._inited.discard(db); pe.init_prediction_event_tables()
     dr._inited.discard(db); dr.init_decision_tables()
+    # 确定性权威交易日历（source=test 属权威），覆盖 2015..2027
+    _days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2015-01-01", "2027-12-31")]
+    tcal.set_calendar_for_test(_days, source="test", fetched_at="2026-12-17T00:00:00")
     yield db
     ps._inited[0] = False
     pe._inited.discard(db); dr._inited.discard(db)
+    tcal._reset_for_test()
 
 
 def _synth(n=45, seed=5):
@@ -141,13 +145,15 @@ def test_invalid_cutoff_rejected(fresh_db):
 
 
 def test_data_as_of_after_cutoff_rejected(fresh_db):
-    dsid, fid, ev, close = _seed(data_asof="2026-12-20", event_data_as_of="2026-12-20", cutoff="2026-12-16T16:00:00")
+    # 快照一致(data_asof=date_max=2026-12-16)，cutoff 早于此 → data_as_of 晚于 cutoff
+    dsid, fid, ev, close = _seed(cutoff="2026-12-15T16:00:00")
     rv = res.resolve_trusted_inputs("600000", ev)
     assert rv["ok"] is False and any("data_as_of_after_cutoff" in r for r in rv["blocked_reasons"])
 
 
 def test_stale_quote_rejected(fresh_db):
-    dsid, fid, ev, close = _seed(data_asof="2026-01-05", event_data_as_of="2026-01-05", cutoff="2026-12-16T16:00:00")
+    # 快照一致，cutoff 远在未来 → 交易日 gap 超限 → stale
+    dsid, fid, ev, close = _seed(cutoff="2027-06-01T16:00:00")
     rv = res.resolve_trusted_inputs("600000", ev)
     assert rv["ok"] is False and any("stale" in r for r in rv["blocked_reasons"])
 
