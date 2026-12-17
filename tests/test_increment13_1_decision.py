@@ -56,7 +56,11 @@ def H(p10=9.7, p25=9.85, p50=10.3, p75=10.5, p90=10.7, mae=0.03, mfe=0.06,
       cal="split_conformal_oos_validated", pit="strict_pit_pass", model="v1", hd=1, **over):
     d = dict(p10=p10, p25=p25, p50=p50, p75=p75, p90=p90, target_date="2026-12-17", horizon_days=hd,
              model_version=model, feature_version="f1", calibration_status=cal, pit_status=pit,
-             expected_mae=mae, expected_mfe=mfe, sample_count=300)
+             expected_mae=mae, expected_mfe=mfe, sample_count=300, mae_sample_count=300,
+             mae_horizon={1: "T+1", 3: "T+3", 5: "T+5"}.get(hd, "T+1"),
+             mae_source="walk_forward", sample_period="2023-01-01~2025-12-31",
+             oos_status="valid", label_maturity_status="mature",
+             pit_qualification="strict_pit_pass", calculation_version="v1")
     d.update(over)
     return d
 
@@ -174,8 +178,11 @@ def _mk_event(**over):
     base = dict(symbol="600000", horizon="T+1",
                 prediction_started_at="2026-12-15T15:06:00", prediction_completed_at="2026-12-15T15:06:05",
                 feature_available_at="2026-12-15T15:05:00", input_data_snapshot_id="ds1",
-                feature_snapshot_id="fs1", model_name="statistical_mc", model_version="v1",
-                pit_status=pe.PIT_STRICT)
+                feature_snapshot_id="fs1", model_name="statistical_mc", model_version="v1", feature_version="f1",
+                source_record_id="rec1", vendor="eastmoney", vendor_published_at="2026-12-15T15:04:00",
+                trusted_publish_time=True, data_as_of="2026-12-15", first_observed_at="2026-12-15T15:05:00",
+                data_fetched_at="2026-12-15T15:05:00", prediction_cutoff="2026-12-15T15:20:00",
+                local_hash_verified=True)
     base.update(over)
     return pe.create_prediction_event(**base)
 
@@ -317,7 +324,7 @@ def test_20_api_to_db_to_history_end_to_end(fresh_db):
             "market_rule_evidence": {"exchange": "SSE", "board": "main", "security_type": "stock",
                                      "price_limit_rule_version": "v1", "effective_date": "2026-01-01",
                                      "data_source": "test"},
-            "risk_params": RP, "capital": 100000, "board": "main", "prev_close": 10.0, "persist": True}
+            "prediction_event": _api_event(), "risk_params": RP, "capital": 100000, "board": "main", "prev_close": 10.0, "persist": True}
     r = c.post("/api/prediction/decision/full", json=body)
     assert r.status_code == 200
     j = r.json()
@@ -326,3 +333,17 @@ def test_20_api_to_db_to_history_end_to_end(fresh_db):
     did = j["decision"]["decision_ids"][0]
     assert c.get("/api/prediction/decision/%s" % did).json()["decision"]["symbol"] == "600000"
     assert c.get("/api/prediction/decision/history?symbol=600000").json()["count"] >= 1
+
+
+def _api_event(horizon="T+1"):
+    """API 端到端测试用：真正 Strict PIT 的预测事件（证据可被 validate 重算为 strict）。"""
+    import json as _j
+    return {"prediction_event_id": "pe-apitest", "symbol": "600000", "horizon": horizon,
+            "input_data_snapshot_id": "ds1", "feature_snapshot_id": "fs1",
+            "model_version": "v1", "feature_version": "f1",
+            "feature_available_at": "2026-12-16T15:00:00", "prediction_started_at": "2026-12-16T15:06:00",
+            "prediction_completed_at": "2026-12-16T15:06:05", "pit_status": "strict_pit_pass",
+            "pit_evidence_json": _j.dumps({"data_as_of": "2026-12-16", "first_observed_at": "2026-12-16T15:00:00",
+                "vendor_published_at": "2026-12-16T14:50:00", "fetched_at": "2026-12-16T15:00:00",
+                "prediction_cutoff": "2026-12-16T16:00:00", "feature_available_at": "2026-12-16T15:00:00",
+                "source_record_id": "rec1", "trusted_publish_time": True, "local_hash_verified": True})}

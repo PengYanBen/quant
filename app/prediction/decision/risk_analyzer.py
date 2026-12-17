@@ -1,25 +1,81 @@
-"""增量13 风险分析（risk_analyzer）：MAE/MFE/波动/风险收益比/校准可靠性。
+"""增量13.2 风险分析（risk_analyzer）：MAE/MFE/波动/风险收益比/校准 + P0-04 证据质量校验。
 
-关键：MAE 缺失时返回 INSUFFICIENT_EVIDENCE，**绝不用 0 冒充真实风险**（P1-01 精神）。
+P0-04：正式决策必须要求 MAE/MFE 具备完整来源信息（mae_horizon / mae_source / sample_count /
+sample_period / oos_status / label_maturity_status / pit_qualification / calculation_version）。
+- T+1 MAE 不得替代 T+3/T+5（mae_horizon 必须等于当前 horizon）；
+- 历史回填 / 训练集内 / 合成数据不得冒充 OOS（mae_source 必须 oos 且 oos_status 有效）；
+- 缺失来源/周期/成熟度/OOS 资格时，正式决策（require_provenance=True）必须降级 INSUFFICIENT；
+- MAE（持有路径最大不利变动）与 MFE（最大有利变动）分开；P10 终点收益 ≠ 持有期 MAE（分属不同字段）。
+默认 require_provenance=False 仅做基础校验（无 MAE → INSUFFICIENT），供内部估算；正式/API 传 True。
 """
 from __future__ import annotations
 
 from .formulas import _bad_number
 from .schemas import DECISION_OK, DECISION_INSUFFICIENT
 
+_OOS_SOURCES = {"oos", "out_of_sample", "walk_forward", "strict_pit_oos", "expanding_window_oos"}
+_BAD_SOURCES = {"historical_backfill", "backfill", "in_sample", "synthetic", "historical_non_pit", "fixture"}
+_MATURE = {"mature", "matured"}
 
-def analyze(hpred: dict, risk_params: dict | None = None) -> dict:
+
+def _provenance_check(hpred, horizon):
+    """P0-04：返回 (ok, issues, provenance_dict)。"""
+    issues = []
+    prov = {
+        "mae_horizon": hpred.get("mae_horizon"),
+        "mae_source": hpred.get("mae_source"),
+        "mfe_source": hpred.get("mfe_source"),
+        "sample_count": hpred.get("mae_sample_count", hpred.get("sample_count")),
+        "sample_period": hpred.get("mae_sample_period", hpred.get("sample_period")),
+        "oos_status": hpred.get("mae_oos_status", hpred.get("oos_status")),
+        "label_maturity_status": hpred.get("label_maturity_status"),
+        "pit_qualification": hpred.get("mae_pit_qualification", hpred.get("pit_qualification")),
+        "calculation_version": hpred.get("mae_calculation_version", hpred.get("calculation_version")),
+    }
+    # 周期必须匹配（T+1 MAE 不得用于 T+3/T+5）
+    if prov["mae_horizon"] is None:
+        issues.append("mae_horizon_missing")
+    elif str(prov["mae_horizon"]) != str(horizon):
+        issues.append("mae_horizon_mismatch(%s!=%s)" % (prov["mae_horizon"], horizon))
+    # 来源必须 OOS（不得回填/训练内/合成冒充）
+    src = prov["mae_source"]
+    if src is None:
+        issues.append("mae_source_missing")
+    elif str(src).lower() in _BAD_SOURCES or str(src).lower() not in _OOS_SOURCES:
+        issues.append("mae_source_not_oos(%s)" % src)
+    # 样本量/时间范围/成熟度/资格/版本
+    if prov["sample_count"] is None or _bad_number(prov["sample_count"]):
+        issues.append("sample_count_missing")
+    if not str(prov["sample_period"] or "").strip():
+        issues.append("sample_period_missing")
+    if str(prov["oos_status"] or "").lower() not in ("valid", "oos_validated", "pass", "passed"):
+        issues.append("oos_status_not_valid(%s)" % prov["oos_status"])
+    if str(prov["label_maturity_status"] or "").lower() not in _MATURE:
+        issues.append("label_not_mature(%s)" % prov["label_maturity_status"])
+    if not str(prov["pit_qualification"] or "").strip():
+        issues.append("pit_qualification_missing")
+    if not str(prov["calculation_version"] or "").strip():
+        issues.append("calculation_version_missing")
+    return (len(issues) == 0), issues, prov
+
+
+def analyze(hpred: dict, risk_params: dict | None = None, require_provenance: bool = False) -> dict:
     """输入单周期预测 + 风险参数，输出风险画像。"""
     rp = risk_params or {}
     reasons = []
     mae = hpred.get("expected_mae")
     mfe = hpred.get("expected_mfe")
     p10 = hpred.get("p10"); p50 = hpred.get("p50"); p90 = hpred.get("p90")
+    horizon = hpred.get("horizon")
 
     if mae is None or _bad_number(mae):
-        reasons.append("mae_evidence_missing")   # 无真实持有期 MAE → 不做风险判断
+        reasons.append("mae_evidence_missing")
 
-    # 波动率（持有期）：优先用显式传入；否则用分位宽度近似（不伪造，明确来源）
+    prov_ok, prov_issues, provenance = _provenance_check(hpred, horizon)
+    if require_provenance and not prov_ok:
+        reasons.extend(prov_issues)
+
+    # 波动率（持有期）
     vol = rp.get("volatility")
     vol_source = "provided"
     if vol is None or _bad_number(vol):
@@ -47,4 +103,10 @@ def analyze(hpred: dict, risk_params: dict | None = None) -> dict:
         "calibration_reliability": hpred.get("calibration_status"),
         "model_disagreement": hpred.get("model_disagreement"),
         "market_state": hpred.get("market_state"),
+        # P0-04：证据来源与资格（每个风险指标可追溯）
+        "provenance": provenance,
+        "provenance_ok": prov_ok,
+        "provenance_issues": prov_issues,
+        "label_semantics": {"mae": "持有路径最大不利变动", "mfe": "持有路径最大有利变动",
+                            "p10": "持有期终点悲观情景收益（≠MAE）"},
     }

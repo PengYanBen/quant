@@ -1,16 +1,13 @@
-"""增量13.1 买卖决策构建（decision_builder）：复用 formulas 数学层，禁止重造成本/价格公式。
+"""增量13.2 买卖决策构建（decision_builder）：复用 formulas 数学层，禁止重造成本/价格公式。
 
-- build_buy：solve_buy_range（含真实 MAE）+ P0-02 P10 最大亏损**硬约束**复核：
-    * 缺失 ``max_acceptable_loss_ratio`` → INSUFFICIENT_EVIDENCE（绝不缺省自动通过）；
-    * P10 悲观情景缺失 → INSUFFICIENT_EVIDENCE（不得视为通过）；
-    * P10 净收益 < -|最大亏损上限| → NA（拒绝推荐）；并保存实际 P10/上限/差值/校验结果；
-  + P1-03 买入价 tick / +1% / +2% 敏感度（净收益随买入价变化）。
-- build_sell：build_exit_plan + 各情景（P10/P50/P90 终点）净利润 + P1-04 风险提示
-  （跳空、涨跌停不可成交、T+1、同日止盈止损保守顺序；P10≠持有期最低价）。
-- build_explanation：逐项可追溯依据（周期比较、买入区间来源、风险）。
-
-注意：P10 是「持有期终点」悲观情景价（用于净收益情景），与「持有路径 MAE」（用于止损距离）
-是不同概念，禁止混用（P0-02）。
+Section 3 买卖价格拆分（本增量重点）：
+- build_buy：在 solve_buy_range 之上拆出
+    reasonable_buy_low / reasonable_buy_high / preferred_entry_price /
+    max_acceptable_buy_price / no_buy_above_price（不再把 buy_high 同时当推荐价）。
+  P0-02/P0-04 语义保留：max_acceptable_loss_ratio / P10 缺失 → INSUFFICIENT（不得缺省通过）。
+- build_sell：build_exit_plan（保本/优先/止盈1/止盈2/止损/时间退出）+ 每情景(P10/P50/P90)
+  毛利/双边成本明细/净利润/净收益率 + time_exit_price + 风险提示。
+- 净收益全部经 formulas.order_buy_cost/order_sell_proceeds 计算，可由 calculation_trace 重算。
 """
 from __future__ import annotations
 
@@ -42,6 +39,51 @@ def _price_sensitivity(r, hpred, cost_cfg):
         return None
 
 
+def _buy_price_plan(r):
+    """Section 3：把求解结果拆成 5 个语义清晰的价格（不再把 buy_high 同时当推荐价）。"""
+    if not r.get("feasible"):
+        return {"reasonable_buy_low": None, "reasonable_buy_high": None,
+                "preferred_entry_price": None, "max_acceptable_buy_price": None,
+                "no_buy_above_price": None, "status": "infeasible", "basis": r.get("reason")}
+    bh = r.get("buy_high"); bl = r.get("buy_low")
+    return {
+        "reasonable_buy_low": bl,
+        "reasonable_buy_high": bh,
+        "preferred_entry_price": bh,
+        "max_acceptable_buy_price": bh,
+        "no_buy_above_price": bh,
+        "status": ("ok" if bl is not None else "range_upper_only"),
+        "basis": "反向求解满足 净收益率≥r_min、最大亏损≤dd_max、净RR≥rr_min、止损可执行(含真实MAE)、"
+                 "整手/资金 的最高买入价 = 最高可接受买入价 = 超过此价不再买入；优先挂单价取该最高可行价；"
+                 "合理区间下限合理买入价需价值依据（buy_low），缺失时仅给上界，不用涨跌停下沿冒充合理价。",
+        "note": "涨跌停是交易合法边界（no_buy 的物理上限另记于 price_limit_info），不是买入价值判断。",
+    }
+
+
+def _net_profit_breakdown(buy_price, sell_price, shares, cost_cfg):
+    """单情景完整净收益明细（毛利/双边成本逐项/净利润/净收益率），可由 inputs 重算。"""
+    b = F.order_buy_cost(int(shares), buy_price, cost_cfg)
+    s = F.order_sell_proceeds(int(shares), sell_price, cost_cfg)
+    if not b.get("valid") or not s.get("valid"):
+        return None
+    gross = (float(sell_price) - float(buy_price)) * int(shares)
+    net = s["net_proceeds"] - b["total_cost"]
+    return {
+        "expected_sell_price": round(float(sell_price), 4),
+        "gross_profit": round(gross, 4),
+        "commission_buy": b.get("commission"), "commission_sell": s.get("commission"),
+        "stamp_tax": s.get("stamp_tax"),
+        "transfer_fee_buy": b.get("transfer"), "transfer_fee_sell": s.get("transfer"),
+        "buy_slippage": b.get("slippage"), "sell_slippage": s.get("slippage"),
+        "fixed_fee": b.get("fixed"),
+        "total_cost": round(b.get("fees", 0.0) + s.get("fees", 0.0), 4),
+        "net_profit": round(net, 4),
+        "net_return": (round(net / b["total_cost"], 6) if b["total_cost"] else None),
+        "buy_amount": b.get("total_cost"), "sell_amount": s.get("amount"),
+        "shares": int(shares), "buy_price": round(float(buy_price), 4),
+    }
+
+
 def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
               market_rule_evidence, capital=None, shares=None, board=None, is_st=False,
               prev_close=None, base_time=None):
@@ -50,8 +92,8 @@ def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
         return {"feasible": False, "decision_status": DECISION_INSUFFICIENT,
                 "reasons": risk.get("reasons"),
                 "p10_risk": {"result": "INSUFFICIENT_EVIDENCE", "check": "risk_evidence_missing"},
+                "buy_price_plan": _buy_price_plan({"feasible": False, "reason": "risk_evidence_missing"}),
                 "buy_reason": "风险证据不足（持有期 MAE 缺失），不假装无不利波动"}
-    # 买入区间下限 = 涨跌停带下沿（基于 prev_close 与板块涨跌停规则，非固定折扣）；供 solve_buy_range 建立 buy_low
     _ref = prev_close if (prev_close is not None and not F._bad_number(prev_close) and float(prev_close) > 0) else current_price
     _limit = F._limit_pct(board, is_st, cost_cfg, cost_cfg.security_type)
     _floor = F.align_tick(max(float(_ref) * (1 - _limit), cost_cfg.tick_size), cost_cfg.tick_size)
@@ -77,6 +119,11 @@ def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
             "prediction_status": hpred.get("pit_status"),
         })
 
+    # Section 3：价格拆分 + 敏感度（可加，供前端/契约使用）
+    r["buy_price_plan"] = _buy_price_plan(r)
+    if r.get("feasible"):
+        r["price_sensitivity"] = _price_sensitivity(r, hpred, cost_cfg)
+
     # ===== P0-02：P10 最大亏损硬约束（缺失不得自动通过；P10 缺失不得视为通过）=====
     bear = ((r.get("scenarios") or {}).get("bearish") or {}).get("net_return")
     maxloss_raw = rp.get("max_acceptable_loss_ratio")
@@ -91,8 +138,6 @@ def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
         "check": None, "diff": None, "result": None,
         "note": "P10=持有期终点悲观情景；MAE=持有路径最大不利变动（止损用），两者不混用",
     }
-    if r.get("feasible"):
-        r["price_sensitivity"] = _price_sensitivity(r, hpred, cost_cfg)
     if not maxloss_valid:
         r["p10_risk_ok"] = False
         r["p10_risk"] = {**_detail, "check": "maxloss_missing", "result": "INSUFFICIENT_EVIDENCE"}
@@ -128,6 +173,7 @@ def build_sell(buy_price, hpred, shares, cost_cfg, stop_ref, trade_date=None):
         horizon_days=hpred.get("horizon_days"), time_exit_date=hpred.get("target_date"),
         trade_date=trade_date)
     pnl = {}
+    breakdown = {}
     for key in ("p10", "p50", "p90"):
         pr = hpred.get(key)
         if pr is not None and not F._bad_number(pr) and shares:
@@ -135,9 +181,14 @@ def build_sell(buy_price, hpred, shares, cost_cfg, stop_ref, trade_date=None):
             pnl[key] = ({"terminal_price": round(float(pr), 4),
                          "net_return": _p.get("net_return"), "net_pnl": _p.get("net_pnl")}
                         if _p.get("valid") else None)
+            breakdown[key] = _net_profit_breakdown(buy_price, float(pr), int(shares), cost_cfg)
         else:
             pnl[key] = None
+            breakdown[key] = None
     plan["scenario_pnl"] = pnl
+    plan["net_profit_breakdown"] = breakdown
+    # Section 3：时间退出情景价（取 P50 终点作为持有到期名义退出价，不代表一定成交）
+    plan["time_exit_price"] = plan.get("preferred_sell_price")
     # P1-04：持有期/退出风险提示（诚实声明，不伪造可成交性/最低价）
     plan["risk_notes"] = {
         "gap_risk": "止损可能跳空成交，实际亏损可能大于止损价名义亏损",
@@ -145,6 +196,8 @@ def build_sell(buy_price, hpred, shares, cost_cfg, stop_ref, trade_date=None):
         "t_plus_1": "A股 T+1：当日买入的股份次一交易日方可卖出",
         "same_day_tp_sl": "止盈与止损同日触发时采用保守顺序（先按止损成交处理）",
         "p10_not_lowest": "P10 为持有期终点悲观情景价，不代表持有期间最低价",
+        "stop_unfillable": "止损价不保证成交（跳空/跌停可能无法卖出，实际亏损可能更大）",
+        "touch_probability_unverified": "止盈价触及概率未经验证，P50/P75/P90 仅为情景价，非承诺成交价",
     }
     plan["conservative_fill_order"] = "stop_loss_before_take_profit_on_same_day"
     return plan

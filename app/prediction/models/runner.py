@@ -16,6 +16,8 @@ from .ensemble.ensemble import build_ensemble
 from ._common import finalize_targets
 from .. import trading_rules, security_status
 from .. import config as pconfig
+from .. import timeutil
+from .. import prediction_events as _pe
 
 
 def _validate_finalized(targets: dict):
@@ -107,8 +109,9 @@ def predict_equity_bundle(df, code, rule, mc_sims=None, use_model_cache=False, m
     return out, cur_close
 
 
-def run_all_models(df, code, mc_sims=None, trade_date=None, status=None, name=None) -> dict:
+def run_all_models(df, code, mc_sims=None, trade_date=None, status=None, name=None, event_context=None) -> dict:
     code = str(code).strip()
+    _started = timeutil.now_iso()
     cur_close = float(df["close"].iloc[-1])
     rule, status = build_rule(code, cur_close, trade_date=trade_date, status=status, name=name)
     out, cur_close = predict_equity_bundle(df, code, rule, mc_sims,
@@ -122,4 +125,49 @@ def run_all_models(df, code, mc_sims=None, trade_date=None, status=None, name=No
 
     out["_rule"] = rule.to_dict()
     out["_status"] = status
+    if event_context is not None:
+        out["_prediction_events"] = _record_events(out, code, event_context, _started)
     return out
+
+
+
+def _record_events(out, code, ctx, started):
+    """P0-03：真实推理后为每个可用模型创建预测事件（绑定额定快照与真实时间）。
+    ctx 需提供 input_data_snapshot_id / feature_snapshot_id / feature_available_at 及 PIT 证据；
+    缺任一硬约束则记录错误，不伪造。
+    """
+    created = []
+    completed = timeutil.now_iso()
+    ctx = dict(ctx or {})
+    started = started or completed
+    mv = ctx.get("model_version") or "unknown"
+    horizon = ctx.get("horizon", "T+1")
+    evidence = ctx.get("pit_evidence") or {
+        "data_as_of": ctx.get("data_as_of"), "first_observed_at": ctx.get("first_observed_at"),
+        "vendor_published_at": ctx.get("vendor_published_at"), "fetched_at": ctx.get("data_fetched_at"),
+        "prediction_cutoff": ctx.get("prediction_cutoff"),
+        "feature_available_at": ctx.get("feature_available_at"),
+        "source_record_id": ctx.get("source_record_id"),
+        "trusted_publish_time": ctx.get("trusted_publish_time"),
+        "local_hash_verified": ctx.get("local_hash_verified"), "vendor": ctx.get("vendor"),
+    }
+    for mkey in ("statistical_mc", "lightgbm", "xgboost", "ensemble"):
+        m = out.get(mkey)
+        if not (isinstance(m, dict) and m.get("available")):
+            continue
+        try:
+            ev = _pe.create_prediction_event(
+                symbol=code, horizon=horizon,
+                prediction_started_at=started, prediction_completed_at=completed,
+                feature_available_at=ctx.get("feature_available_at"),
+                input_data_snapshot_id=ctx.get("input_data_snapshot_id"),
+                feature_snapshot_id=ctx.get("feature_snapshot_id"),
+                model_name=mkey, model_version=mv,
+                feature_version=ctx.get("feature_version"), calibration_version=ctx.get("calibration_version"),
+                prediction_cutoff=ctx.get("prediction_cutoff"), prediction_status="produced",
+                pit_evidence=evidence, prediction_snapshot_id=ctx.get("prediction_snapshot_id"))
+            created.append({"model": mkey, "prediction_event_id": ev["prediction_event_id"],
+                            "pit_status": ev["pit_status"]})
+        except Exception as e:  # noqa
+            created.append({"model": mkey, "error": "%s: %s" % (type(e).__name__, str(e)[:200])})
+    return created

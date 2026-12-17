@@ -92,6 +92,16 @@ def select(horizon_results: dict) -> dict:
                 "market_state": r.get("market_state"),
                 "model_disagreement": r.get("model_disagreement"),
                 "calibration_status": r.get("calibration_status"),
+                # Section 4 结构化周期评价（缺失为 None）
+                "quantile_coverage": r.get("quantile_coverage", r.get("coverage")),
+                "p10_realized_coverage": r.get("p10_realized_coverage"),
+                "p90_realized_coverage": r.get("p90_realized_coverage"),
+                "p50_prediction_error": r.get("p50_prediction_error", r.get("p50_error")),
+                "loss_probability": r.get("loss_probability"),
+                "mature_sample_count": r.get("mature_sample_count"),
+                "oos_sample_count": r.get("oos_sample_count"),
+                "market_regime": r.get("market_regime", r.get("market_state")),
+                "confidence_interval": r.get("confidence_interval"),
             })
         elif buy_status == _ESTIMATE_ONLY or status == _ESTIMATE_ONLY:
             simulated.append({"horizon": h, "net_return": nr,
