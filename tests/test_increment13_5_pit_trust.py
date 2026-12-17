@@ -41,13 +41,14 @@ def fresh_db(tmp_path, monkeypatch):
     dr._inited.discard(db)
 
 
-def _seed_data_and_feature(sym="600000", ds_content_hash="hash-ds", anchor="2026-12-16"):
+def _seed_data_and_feature(sym="600000", ds_content_hash="hash-ds", anchor="2026-12-16",
+                           fetched_at="2026-12-16T15:00:00", computed_at="2026-12-16T15:00:00"):
     dsid = ps.save_data_snapshot_metadata(sym, "eastmoney", "qfq", anchor, "fp1",
-                                          content_hash=ds_content_hash)
+                                          content_hash=ds_content_hash, fetched_at=fetched_at)
     fid = ps.save_feature_snapshot({
         "symbol": sym, "anchor_date": anchor, "feature_version": "f1",
         "source_data_version": "sdv1", "source_data_snapshot_id": dsid,
-        "feature_schema_version": "fsv1"})
+        "feature_schema_version": "fsv1", "computed_at": computed_at, "available_at": computed_at})
     return dsid, fid
 
 
@@ -120,11 +121,18 @@ def test_missing_vendor_evidence_rejected(fresh_db):
 # 4) 缺 data_as_of → 不能通过正式验证
 def test_missing_data_as_of_not_strict(fresh_db):
     sym, src = "600000", "rec1"
-    dsid, fid = _seed_data_and_feature(sym)
+    # data snapshot 的 data_asof 也为空（DB 与事件都没有 data_as_of）→ 无论如何不得 strict
+    dsid = ps.save_data_snapshot_metadata(sym, "eastmoney", "qfq", None, "fp-na",
+                                          content_hash="hash-ds", fetched_at="2026-12-16T15:00:00")
+    fid = ps.save_feature_snapshot({"symbol": sym, "anchor_date": "2026-12-16", "feature_version": "f1",
+                                    "source_data_version": "sdv1", "source_data_snapshot_id": dsid,
+                                    "feature_schema_version": "fsv1",
+                                    "computed_at": "2026-12-16T15:00:00", "available_at": "2026-12-16T15:00:00"})
     _seed_vendor(sym, src, content_hash="hash-ds", vendor_pub="2026-12-16T14:50:00")
     ev = _mk_event(dsid, fid, sym=sym, src=src, data_as_of=None)
     ok, issues = pe.validate_event_for_formal(ev, require_db_strict_pit=True)
     assert ok is False
+    assert any("pit_not_strict_from_db" in i for i in issues)
 
 
 # 5) 供应商证据 symbol 不匹配（证据属于别的票）→ 拒绝

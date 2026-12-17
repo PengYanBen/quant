@@ -338,43 +338,77 @@ def resolve_vendor_evidence(event):
     return (len(issues) == 0), issues, ref
 
 
-def _db_strict_pit(event):
-    """P0-01：从 DB 持久化证据重算「严格 PIT」，返回 (ok, issues, meta)。
+# ===== 增量13.6：证据模式（STRICT_PIT / LIVE_OBSERVED / NONE）与 P0-01 加固 =====
+EVIDENCE_STRICT = "STRICT_PIT"
+EVIDENCE_LIVE = "LIVE_OBSERVED"
+EVIDENCE_NONE = "NONE"
 
-    严格 PIT 必要条件（缺一即不通过，绝不从事件 JSON 自报字段取信）：
-      1) input_data_snapshot / feature_snapshot 在 DB 存在，且 feature 绑定该 data snapshot；
-      2) source_record_id 指向一条 vendor_vintage_evidence（不是 local_capture）记录；
-      3) 该证据 verified、verified_at 非空、provider/symbol/dataset 与事件一致、
-         content_hash 与 data snapshot 的 content_hash 一致；
-      4) 该证据 vendor_published_at 不晚于 prediction_cutoff；
-      5) 用 DB 的 vendor_published_at 重新做时间分类必须为 strict_pit_pass。
-    local_capture 证据单独永不升级为 strict（至多 forward_observed）。
+
+def _db_iso(x):
+    """把 DB 里的时间值（可能是 epoch 秒 float 或 ISO 字符串）规范化为 Asia/Shanghai ISO；不可解析返回 None。"""
+    import datetime as _dt
+    if x is None or (isinstance(x, str) and not x.strip()):
+        return None
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, (int, float)):
+        try:
+            from zoneinfo import ZoneInfo
+            return _dt.datetime.fromtimestamp(float(x), tz=ZoneInfo("Asia/Shanghai")).isoformat()
+        except Exception:
+            return None
+    return x if isinstance(x, str) else None
+
+
+def _db_strict_pit(event):
+    """P0-01（13.6 加固）：从 DB 持久化证据重算「严格 PIT」，返回 (ok, issues, meta)。
+
+    所有时间字段一律优先从 DB 记录读取，不信任事件 JSON 自报：
+      data_as_of ← data_snapshot_metadata.data_asof（缺失才回退事件）；
+      fetched_at ← data_snapshot_metadata.fetched_at；feature_available_at ← feature_snapshots.computed_at/available_at；
+      vendor_published_at ← vendor_vintage_evidence.vendor_published_at。
+    必要条件（缺一即拒绝）：
+      1) data/feature snapshot 存在；symbol 与事件一致；feature 绑定同一 data snapshot；
+      2) data snapshot content_hash 非空；
+      3) source_record_id 指向 verified 的 vendor_vintage_evidence（非 local_capture）；
+      4) 证据 verified、verified_at 非空、provider/dataset/symbol 与事件一致；
+      5) 证据 content_hash 非空且与 data snapshot **完全一致**（任一方为空即拒绝，不跳过比较）；
+      6) vendor_published_at <= prediction_cutoff；
+      7) 用 DB 时间字段重做时间分类必须为 strict_pit_pass。
+    local_capture 证据单独永不升级为 strict（至多 LIVE_OBSERVED）。
     """
     from . import phase1_store as ps
     issues = []
-    dsid = event.get("input_data_snapshot_id")
-    fid = event.get("feature_snapshot_id")
-    src = event.get("source_record_id")
-    sym = event.get("symbol")
-    vendor = event.get("vendor")
-    dsm = ps.get_data_snapshot(dsid) if dsid else None
+    dsid = event.get("input_data_snapshot_id"); fid = event.get("feature_snapshot_id")
+    src = event.get("source_record_id"); sym = event.get("symbol"); vendor = event.get("vendor")
+    if not dsid or not fid:
+        issues.append("snapshot_ids_missing")
+        return False, issues, {}
+    dsm = ps.get_data_snapshot(dsid)
     if not dsm:
         issues.append("data_snapshot_not_found(%s)" % dsid)
-    fs = ps.get_feature_snapshot(fid) if fid else None
+        return False, issues, {}
+    if str(dsm.get("symbol") or "") != str(sym or ""):
+        issues.append("data_snapshot_symbol_mismatch")
+    dsm_hash = dsm.get("content_hash")
+    if not dsm_hash:
+        issues.append("data_snapshot_content_hash_missing")
+    fs = ps.get_feature_snapshot(fid)
     if not fs:
         issues.append("feature_snapshot_not_found(%s)" % fid)
-    elif str(fs.get("source_data_snapshot_id") or "") != str(dsid or ""):
-        issues.append("feature_snapshot_source_mismatch")
+    else:
+        if str(fs.get("symbol") or "") != str(sym or ""):
+            issues.append("feature_snapshot_symbol_mismatch")
+        if str(fs.get("source_data_snapshot_id") or "") != str(dsid):
+            issues.append("feature_snapshot_source_mismatch")
     if not src:
         issues.append("source_record_id_missing")
         return False, issues, {}
     vv = ps.get_vendor_vintage_evidence(vendor, "ohlcv", sym, src) if vendor else None
     if not vv:
         lce = ps.get_local_capture_evidence(evidence_id=src)
-        if lce:
-            issues.append("only_local_capture_evidence_no_vendor_publish_time")
-        else:
-            issues.append("vendor_vintage_evidence_not_found(source_record_id=%s)" % src)
+        issues.append("only_local_capture_evidence_no_vendor_publish_time" if lce
+                      else "vendor_vintage_evidence_not_found(source_record_id=%s)" % src)
         return False, issues, {}
     if str(vv.get("verification_status") or "").lower() != "verified":
         issues.append("vendor_evidence_not_verified(%s)" % vv.get("verification_status"))
@@ -386,11 +420,11 @@ def _db_strict_pit(event):
         issues.append("vendor_symbol_mismatch")
     if str(vv.get("dataset") or "") != "ohlcv":
         issues.append("vendor_dataset_mismatch")
-    dsm_hash = (dsm or {}).get("content_hash")
     vhash = vv.get("content_hash")
     if not vhash:
         issues.append("vendor_content_hash_missing")
-    elif dsm_hash and str(vhash) != str(dsm_hash):
+    elif not dsm_hash or str(vhash) != str(dsm_hash):
+        # 任一方缺失或不等 → 拒绝（不因 dsm_hash 为空而跳过比较）
         issues.append("vendor_content_hash_mismatch")
     vpub_raw = vv.get("vendor_published_at")
     vpub = _aware(vpub_raw)
@@ -399,19 +433,132 @@ def _db_strict_pit(event):
         issues.append("vendor_published_at_missing")
     elif cutoff is not None and vpub > cutoff:
         issues.append("vendor_published_after_cutoff")
+    # 时间字段优先取 DB
+    db_data_as_of = dsm.get("data_asof") or event.get("data_as_of")
+    db_fetched_at = _db_iso(dsm.get("fetched_at")) or event.get("data_fetched_at")
+    db_feat_avail = _db_iso((fs or {}).get("computed_at") or (fs or {}).get("available_at")) \
+        or event.get("feature_available_at")
     if vpub is not None:
         reclass = classify_pit_status(
-            data_as_of=event.get("data_as_of"), first_observed_at=event.get("first_observed_at"),
-            vendor_published_at=vpub_raw, fetched_at=event.get("data_fetched_at"),
+            data_as_of=db_data_as_of, first_observed_at=event.get("first_observed_at"),
+            vendor_published_at=vpub_raw, fetched_at=db_fetched_at,
             prediction_cutoff=event.get("prediction_cutoff"),
-            feature_available_at=event.get("feature_available_at"),
+            feature_available_at=db_feat_avail,
             has_trusted_publish_time=True, local_hash_verified=None)
         if reclass != PIT_STRICT:
             issues.append("pit_reclassify_not_strict(%s)" % reclass)
     ok = (len(issues) == 0)
     meta = {"evidence_type": "vendor_vintage", "data_vintage_id": src,
-            "vendor_published_at": vpub_raw, "evidence_ok": ok}
+            "vendor_published_at": vpub_raw, "data_as_of": db_data_as_of,
+            "fetched_at": db_fetched_at, "feature_available_at": db_feat_avail, "evidence_ok": ok}
     return ok, issues, meta
+
+
+def _live_observed_evidence(event):
+    """增量13.6：LIVE_OBSERVED 证据校验（当前运行环境前瞻性分析）。
+
+    要求（缺一即拒绝，且该模式**永不**等同 strict_pit_pass）：
+      Data Snapshot / Feature Snapshot 存在；symbol 一致；feature 绑定同一 data snapshot；
+      Data content_hash 非空；本地采集证据经 DB 重算 hash 通过且与 Data hash 一致；
+      采集时间/特征可用时间不晚于预测开始；数据日期不晚于预测截止；行情未超新鲜度。
+    """
+    from . import phase1_store as ps
+    issues = []
+    sym = event.get("symbol"); dsid = event.get("input_data_snapshot_id")
+    fid = event.get("feature_snapshot_id"); src = event.get("source_record_id")
+    if not dsid or not fid:
+        issues.append("snapshot_ids_missing")
+        return False, issues, {}
+    dsm = ps.get_data_snapshot(dsid)
+    if not dsm:
+        issues.append("data_snapshot_not_found(%s)" % dsid)
+        return False, issues, {}
+    if str(dsm.get("symbol") or "") != str(sym or ""):
+        issues.append("data_snapshot_symbol_mismatch")
+    dsm_hash = dsm.get("content_hash")
+    if not dsm_hash:
+        issues.append("data_snapshot_content_hash_missing")
+    fs = ps.get_feature_snapshot(fid)
+    if not fs:
+        issues.append("feature_snapshot_not_found(%s)" % fid)
+    else:
+        if str(fs.get("symbol") or "") != str(sym or ""):
+            issues.append("feature_snapshot_symbol_mismatch")
+        if str(fs.get("source_data_snapshot_id") or "") != str(dsid):
+            issues.append("feature_snapshot_source_mismatch")
+    lce = ps.get_local_capture_evidence(evidence_id=src) if src else None
+    if lce is None:
+        try:
+            lce = ps.get_local_capture_evidence(symbol=sym, data_snapshot_id=dsid)
+        except Exception:
+            lce = None
+    if not lce:
+        issues.append("local_capture_evidence_missing")
+    else:
+        try:
+            vr = ps.verify_local_capture_evidence(lce.get("evidence_id"))
+        except Exception as e:  # noqa
+            vr = {"ok": False, "reasons": ["verify_error:%s" % type(e).__name__]}
+        if not vr.get("ok"):
+            issues.append("local_capture_evidence_unverified")
+        if str(lce.get("data_snapshot_id") or "") != str(dsid):
+            issues.append("local_capture_snapshot_mismatch")
+        if str(lce.get("symbol") or "") != str(sym or ""):
+            issues.append("local_capture_symbol_mismatch")
+        lhash = lce.get("content_hash")
+        if not lhash:
+            issues.append("local_capture_content_hash_missing")
+        elif not dsm_hash or str(lhash) != str(dsm_hash):
+            issues.append("local_capture_content_hash_mismatch")
+    cutoff = _aware(event.get("prediction_cutoff"))
+    started = _aware(event.get("prediction_started_at"))
+    db_data_as_of = dsm.get("data_asof")
+    db_fetched_at = _db_iso(dsm.get("fetched_at"))
+    db_feat_avail = _db_iso((fs or {}).get("computed_at") or (fs or {}).get("available_at"))
+    do = _aware(db_data_as_of)
+    if do is None:
+        issues.append("data_as_of_missing_in_db")
+    if cutoff is not None and do is not None:
+        if timeutil.to_date_str(do) > timeutil.to_date_str(cutoff):
+            issues.append("data_as_of_after_cutoff")
+        try:
+            delta = (timeutil.to_aware(cutoff) - timeutil.to_aware(do)).days
+            max_stale = int(getattr(pconfig, "PREDICTION_MAX_STALE_DAYS", 15))
+            if delta > max_stale:
+                issues.append("stale_quote(%s>%s)" % (delta, max_stale))
+        except Exception:
+            pass
+    fa = _aware(db_fetched_at)
+    if fa is not None and cutoff is not None and fa > cutoff:
+        issues.append("fetched_after_cutoff")
+    fv = _aware(db_feat_avail)
+    if fv is not None and started is not None and fv > started:
+        issues.append("feature_available_after_start")
+    ok = (len(issues) == 0)
+    meta = {"evidence_type": "local_capture", "evidence_id": (lce or {}).get("evidence_id"),
+            "data_as_of": db_data_as_of, "fetched_at": db_fetched_at,
+            "feature_available_at": db_feat_avail, "mode": EVIDENCE_LIVE, "evidence_ok": ok}
+    return ok, issues, meta
+
+
+def classify_evidence_mode(event):
+    """增量13.6：把事件证据归类为 STRICT_PIT / LIVE_OBSERVED / NONE。
+
+    - STRICT_PIT：DB 中真实 vendor vintage 证据链完整（可历史严格回测）。
+    - LIVE_OBSERVED：实时采集（local_capture）证据经 DB 重算通过，仅供实时前瞻分析；
+      **绝不**等同 strict_pit_pass，不冒充历史严格回测。
+    - NONE：两者都不满足。
+    """
+    ok_s, s_issues, s_meta = _db_strict_pit(event)
+    if ok_s:
+        return {"mode": EVIDENCE_STRICT, "issues": [], "strict_meta": s_meta,
+                "live_meta": None, "strict_blockers": []}
+    ok_l, l_issues, l_meta = _live_observed_evidence(event)
+    if ok_l:
+        return {"mode": EVIDENCE_LIVE, "issues": [], "strict_meta": None,
+                "live_meta": l_meta, "strict_blockers": s_issues}
+    return {"mode": EVIDENCE_NONE, "issues": s_issues + l_issues,
+            "strict_meta": None, "live_meta": None, "strict_blockers": s_issues}
 
 
 def validate_event_for_formal(event, expected=None, require_vendor_evidence=False,
