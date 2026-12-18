@@ -93,6 +93,11 @@ def _build_chain(eval_over=None, label_over=None, snap_ok=True):
            "evaluator_version": "v", "calculation_version": "c",
            "evidence_fingerprint": "fp-e1", "created_at": 1.0}
     rec.update(eval_over or {})
+    if "evidence_fingerprint" not in (eval_over or {}):
+        # P0-01：存入可按原始规则重算的 source evidence 指纹（与生产 _resolve_server_event 同源重算）
+        from app.prediction.decision.decision_backtest import _recompute_source_evidence_fp as _rfp
+        rec["evidence_fingerprint"] = _rfp(pe.get_prediction_event(eid),
+                                           ps.get_multitarget_label("lb-1"), rec)
     oosrepo.save_evaluation(rec)
     return eid
 

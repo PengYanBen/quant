@@ -824,6 +824,28 @@ def _date10(x):
     return s[:10] if len(s) >= 10 else s
 
 
+def _recompute_source_evidence_fp(db_event, label, evaluation_rec):
+    """P0-01：按原始 Evaluation 指纹计算规则(evaluation_service._evidence_fingerprint)，
+    以服务端【重读】的 event/label + 【重新解析】的模型证据(validator._resolve_model_evidence，
+    与 evaluate 时同一来源)重算 source evidence fingerprint，供与数据库原值比对。"""
+    try:
+        from app.prediction.oos_evaluation import evaluation_service as _es
+        from app.prediction.oos_evaluation import validator as _val
+    except Exception:
+        return None
+    if not db_event or not label or not evaluation_rec:
+        return None
+    try:
+        _mi, _b, _r = _val._resolve_model_evidence(db_event, None, True)
+    except Exception:
+        _mi = {}
+    _calc = evaluation_rec.get("calculation_version")
+    try:
+        return _es._evidence_fingerprint(str(db_event.get("prediction_event_id")), db_event, label, _mi, _calc)
+    except Exception:
+        return None
+
+
 def _resolve_server_event(event_or_id):
     """P0-01：按 prediction_event_id 从服务端重读原始事件 + 对应 ELIGIBLE(非fixture) Evaluation + Label。
     - 身份字段以【数据库原始事件】为准（非调用方），None==None 不放过；
@@ -895,6 +917,15 @@ def _resolve_server_event(event_or_id):
         dist = pe.get_event_distribution(db_event)
     except Exception:
         dist = None
+    # P0-01：源证据指纹重算核对 —— 重读 event/label 并重新解析模型证据(与 evaluate 同源)，
+    #   按原始指纹规则重算 source evidence fingerprint，与数据库原值比对；不一致/缺失 → BLOCKED。
+    _recomputed = _recompute_source_evidence_fp(db_event, label, matched)
+    _stored_fp = str(matched.get("evidence_fingerprint") or "")
+    if not _recomputed or _recomputed != _stored_fp:
+        return {"ok": False,
+                "block_reasons": ["source_evidence_fingerprint_recompute_mismatch",
+                                  "(recomputed=%s,stored=%s)" % (str(_recomputed)[:8], _stored_fp[:8])],
+                "event": db_event, "evaluation": matched}
     server_event = dict(db_event)
     server_event["pred_distribution"] = dist
     server_event["anchor_close"] = _num(label.get("anchor_price"))
