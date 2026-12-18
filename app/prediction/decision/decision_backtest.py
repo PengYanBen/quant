@@ -765,6 +765,87 @@ def _server_verify_eligible_integrity(event):
         return False
 
 
+
+def _date10(x):
+    s = str(x or "").strip()
+    return s[:10] if len(s) >= 10 else s
+
+
+def _resolve_server_event(event_or_id):
+    """P0-01：按 prediction_event_id 从服务端重读原始事件 + 对应 ELIGIBLE(非fixture) Evaluation + Label。
+    - 身份字段以【数据库原始事件】为准（非调用方），None==None 不放过；
+    - anchor 取可信 label.anchor_price；预测分布取 DB pred_distribution；
+    - 返回 {ok, event(server), db_event, evaluation, label, evidence_fingerprint, block_reasons}。
+    """
+    try:
+        from app.prediction import prediction_events as pe
+        from app.prediction import phase1_store as ps
+        from app.prediction.oos_evaluation import repository as oosrepo, schemas
+    except Exception as e:  # noqa
+        return {"ok": False, "block_reasons": ["import_failed:%s" % type(e).__name__]}
+    eid = (event_or_id.get("prediction_event_id") if isinstance(event_or_id, dict) else str(event_or_id))
+    eid = str(eid or "").strip()
+    if not eid:
+        return {"ok": False, "block_reasons": ["prediction_event_id_missing"]}
+    try:
+        db_event = pe.get_prediction_event(eid)
+    except Exception:
+        db_event = None
+    if not db_event:
+        return {"ok": False, "block_reasons": ["prediction_event_missing(%s)" % eid]}
+    try:
+        recs = oosrepo.list_evaluations(eligibility_status=schemas.ELIGIBLE, include_fixtures=False)
+    except Exception:
+        return {"ok": False, "block_reasons": ["evaluation_repository_read_failed"], "event": db_event}
+    matched, conflict = None, 0
+    for r in recs:
+        if str(r.get("prediction_event_id")) != eid:
+            continue
+        if r.get("is_test_fixture"):
+            continue
+        if not (r.get("evaluation_id") and r.get("label_id") and str(r.get("prediction_event_id")) == eid):
+            continue
+        if not str(r.get("evidence_fingerprint") or "").strip():
+            continue
+        ok_fields = True
+        for f in ("symbol", "horizon", "model_name", "model_version", "feature_version",
+                  "calibration_version", "model_artifact_id"):
+            rv = r.get(f); ev = db_event.get(f)
+            if rv is None or ev is None or str(rv) != str(ev):
+                ok_fields = False
+                break
+        if ok_fields:
+            if matched is None:
+                matched = r
+            elif str(r.get("evidence_fingerprint")) != str(matched.get("evidence_fingerprint")):
+                conflict += 1
+    if not matched:
+        return {"ok": False, "block_reasons": ["no_server_verified_eligible_oos_evaluation_for_event"],
+                "event": db_event}
+    try:
+        label = ps.get_multitarget_label(matched.get("label_id"))
+    except Exception:
+        label = None
+    if not label:
+        return {"ok": False, "block_reasons": ["label_missing(%s)" % matched.get("label_id")],
+                "event": db_event, "evaluation": matched}
+    try:
+        dist = pe.get_event_distribution(db_event)
+    except Exception:
+        dist = None
+    server_event = dict(db_event)
+    server_event["pred_distribution"] = dist
+    server_event["anchor_close"] = _num(label.get("anchor_price"))
+    server_event["evaluation_id"] = matched.get("evaluation_id")
+    server_event["label_id"] = matched.get("label_id")
+    server_event["evidence_fingerprint"] = matched.get("evidence_fingerprint")
+    res = {"ok": True, "event": server_event, "db_event": db_event, "evaluation": matched, "label": label,
+           "evidence_fingerprint": matched.get("evidence_fingerprint"), "block_reasons": []}
+    if conflict:
+        res["evaluation_conflicts"] = conflict
+    return res
+
+
 def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_status, allow_ok, excluded):
     params = dict(params or {})
     init_cap = float(params.get("initial_capital", params.get("capital", 100000.0)))
@@ -820,22 +901,49 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
             "metrics": metrics, "account": account, "trades": trades, "assumptions": ASSUMPTIONS}
 
 
-def run_decision_backtest(events, bars_provider, cost_cfg=None, params=None, min_samples=20):
-    """**生产入口**：不接收任何调用方资格检查函数；仅服务端反查 OOS ELIGIBLE(非fixture) 且逐字段匹配才放行。"""
+def run_decision_backtest(events, bars_provider=None, cost_cfg=None, params=None, min_samples=20):
+    """**生产入口（P0-01/P0-02）**：只接收 prediction_event_id（或仅含 id 的对象）。服务端按 id 重读原始事件
+    + ELIGIBLE 非fixture Evaluation + Label；anchor 取可信 label.anchor_price，行情取自 P0-02 已验证不可变
+    OHLC 快照。**绝不采用调用方传入的 pred_distribution / anchor_close / model_artifact_id / bars_provider。**"""
+    from . import ohlc_repository as _ohlc
     events = list(events or [])
     params = dict(params or {})
     if not events:
         return {"status": "BLOCKED", "reason": "no_real_prediction_events", "formal_ok": False,
                 "sample_count": 0, "data_status": "REAL", "calculation_version": CALC_VERSION,
                 "assumptions": ASSUMPTIONS}
-    verified = [e for e in events if _server_verify_eligible_integrity(e)]
-    excluded = len(events) - len(verified)
-    if not verified:
+    server_events, bars_by_id, used, excluded_reasons = [], {}, [], []
+    for item in events:
+        eid_in = (item.get("prediction_event_id") if isinstance(item, dict) else str(item))
+        res = _resolve_server_event(item)
+        if not res.get("ok"):
+            excluded_reasons.append({"event_id": eid_in, "reasons": res.get("block_reasons")})
+            continue
+        se = res["event"]; label = res["label"]
+        anchor = _date10(label.get("anchor_date"))
+        ores = _ohlc.load_verified_ohlc_for_label(label, se, date_from=anchor)
+        bars = [b for b in (ores.get("bars") or []) if (not anchor or b["date"] > anchor)]
+        if not ores.get("ok") or not bars:
+            excluded_reasons.append({"event_id": se.get("prediction_event_id"),
+                                     "reasons": (ores.get("block_reasons") or ["no_verified_ohlc_bars"])})
+            continue
+        eid = se["prediction_event_id"]
+        bars_by_id[eid] = bars
+        server_events.append(se)
+        used.append({"prediction_event_id": eid, "evaluation_id": se.get("evaluation_id"),
+                     "label_id": se.get("label_id"), "evidence_fingerprint": se.get("evidence_fingerprint"),
+                     "ohlc_evidence": ores.get("evidence")})
+    excluded = len(events) - len(server_events)
+    if not server_events:
         return {"status": "BLOCKED", "reason": "no_server_verified_eligible_oos_samples", "formal_ok": False,
-                "sample_count": 0, "excluded_non_eligible": excluded, "data_status": "REAL",
-                "calculation_version": CALC_VERSION, "assumptions": ASSUMPTIONS}
-    return _run_backtest(verified, bars_provider, cost_cfg, params, min_samples,
-                         data_status="REAL", allow_ok=True, excluded=excluded)
+                "sample_count": 0, "excluded_non_eligible": excluded, "excluded_reasons": excluded_reasons,
+                "data_status": "REAL", "calculation_version": CALC_VERSION, "assumptions": ASSUMPTIONS}
+    bp = lambda ev: bars_by_id.get(ev.get("prediction_event_id"), [])
+    out = _run_backtest(server_events, bp, cost_cfg, params, min_samples,
+                        data_status="REAL", allow_ok=True, excluded=excluded)
+    out["used_evidence"] = used
+    out["excluded_reasons"] = excluded_reasons
+    return out
 
 
 def run_decision_backtest_isolated_for_tests(events, bars_provider, cost_cfg=None, params=None,
