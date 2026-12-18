@@ -187,6 +187,14 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
             if horizons is None:
                 horizons = _st_horizons or None
             fixture_mode = _st_fixture
+            # P0-06：恢复时沿用原批次分页策略（max_pairs/page_size），保证按页续跑
+            try:
+                if _stored_cfg.get("max_pairs"):
+                    max_pairs = int(_stored_cfg.get("max_pairs"))
+                if _stored_cfg.get("page_size"):
+                    page_size = int(_stored_cfg.get("page_size"))
+            except Exception:
+                pass
         prior_cp = repository.get_checkpoints(batch_id)
         prior_next_cursor = prog.get("next_cursor")
 
@@ -218,7 +226,7 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
 
     try:
         pairs_all = discover_pairs(symbols=symbols, horizons=horizons,
-                                   max_pairs=(int(max_pairs) + 1), page_size=page_size)
+                                   max_pairs=max(200000, int(max_pairs) + 1), page_size=page_size)
     except Exception as e:  # noqa
         counts["failed"] += 1
         repository.upsert_batch_progress({
@@ -233,10 +241,26 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
                 "results": [], "checkpoint": {"processed_pairs": sorted((checkpoint or {}).get("processed_pairs") or [])},
                 "selected_label_versions": {}}
 
-    truncated = len(pairs_all) > int(max_pairs)
-    pairs = pairs_all[:int(max_pairs)]
+    # P0-06：确定性排序 + 真实游标分页。恢复时从已保存 next_cursor 的偏移继续，
+    #   不再每次都从第一条重新处理；每页处理完持久化 next_cursor，直到末尾返回 COMPLETED。
+    try:
+        pairs_all = sorted(pairs_all, key=lambda pl: (
+            str((pl[0] or {}).get("symbol") or ""), str((pl[0] or {}).get("horizon") or ""),
+            _date10((pl[0] or {}).get("data_as_of")), str((pl[0] or {}).get("prediction_event_id") or ""),
+            str((pl[1] or {}).get("label_id") or "")))
+    except Exception:
+        pass
+    _start = 0
+    if not new_batch and prior_next_cursor not in (None, ""):
+        try:
+            _start = max(0, int(prior_next_cursor))
+        except Exception:
+            _start = 0
+    _end = _start + int(max_pairs)
+    pairs = pairs_all[_start:_end]
     counts["discovered"] = len(pairs_all)
-    next_cursor = str(int(max_pairs)) if truncated else None
+    truncated = _end < len(pairs_all)
+    next_cursor = str(_end) if truncated else None
 
     processed_legacy = set((checkpoint or {}).get("processed_pairs") or [])
     selected = {}
