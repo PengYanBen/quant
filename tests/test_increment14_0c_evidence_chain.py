@@ -42,6 +42,10 @@ def env(tmp_path, monkeypatch):
     ps.init_phase1_tables()
     mar.init_artifact_tables()
     oosrepo.init_oos_tables()
+    # P0-05：为标签提供真实不可变 OHLC 快照 "ds1"(content_hash=pdv1)，使正式路径标签快照强制校验可满足
+    ps.save_data_snapshot_metadata("600000", "eastmoney", "qfq", "2026-01-01", "fp-ds1",
+        content_hash="pdv1", snapshot_id="ds1",
+        source_version="sv1", adjust_method="qfq", adjust_factor_version="qfq_v1")
     # 正式路径的 PIT 证据模式用桩（个别用例覆盖为 NONE/LIVE）
     monkeypatch.setattr(pe, "classify_evidence_mode", lambda e: {"mode": "STRICT_PIT", "issues": []})
     yield
@@ -97,7 +101,7 @@ def _label(**over):
          "target_return": 0.02, "reference_return_from_anchor_close": 0.02,
          "executable_return_from_next_open": 0.018,
          "provider": "eastmoney", "dataset": "ohlcv", "data_vintage_id": "vint1",
-         "vendor_evidence_id": "vv1", "price_data_version": "pdv1", "content_hash": "pdv1",
+         "vendor_evidence_id": "vv1", "snapshot_id": "ds1", "price_data_version": "pdv1", "content_hash": "pdv1",
          "vendor_published_at": "2026-06-02T15:00:00+08:00",
          "label_observed_at": "2026-06-02T15:05:00+08:00",
          "label_available_at": "2026-06-02T15:00:00+08:00",

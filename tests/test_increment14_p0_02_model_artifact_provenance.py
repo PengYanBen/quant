@@ -95,6 +95,9 @@ def tmpdb(tmp_path, monkeypatch):
         except Exception:
             pass
     ps.init_phase1_tables()
+    ps.save_data_snapshot_metadata("600000", "eastmoney", "qfq", "2026-01-01", "fp-ds1",
+        content_hash="pdv1", snapshot_id="ds1",
+        source_version="sv1", adjust_method="qfq", adjust_factor_version="qfq_v1")
     ps.save_vendor_vintage_evidence({
         "evidence_id": "vv1", "provider": "eastmoney", "dataset": "ohlcv", "symbol": "600000",
         "data_vintage_id": "vint1", "vendor_published_at": "2026-06-02T15:00:00+08:00",

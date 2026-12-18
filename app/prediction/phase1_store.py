@@ -421,10 +421,10 @@ def save_data_snapshot_metadata(symbol, source, adjust, data_asof, fingerprint, 
                                 content_hash=None, row_count=None, date_min=None, date_max=None,
                                 schema_version=None, fetched_at=None, content_json=None,
                                 source_version=None, adjust_method=None,
-                                adjust_factor_version=None) -> str:
+                                adjust_factor_version=None, snapshot_id=None) -> str:
     """落库不可变行情快照（Gate C P1-04：保存完整 OHLCV 内容 + 全精度 hash）。"""
     _ensure()
-    sid = _det_id(["dsm", symbol, source, adjust, data_asof, fingerprint, content_hash])
+    sid = snapshot_id or _det_id(["dsm", symbol, source, adjust, data_asof, fingerprint, content_hash])
     with _lock, _conn() as c:
         c.execute("INSERT OR IGNORE INTO data_snapshot_metadata(snapshot_id,symbol,source,adjust,data_asof,"
                   "fingerprint,created,content_hash,row_count,date_min,date_max,schema_version,fetched_at,"

@@ -93,7 +93,7 @@ def test_p0_08_label_snapshot_hash_mismatch_blocks(monkeypatch):
     monkeypatch.setattr(ps, "get_data_snapshot", gds)
     block, reject = validator._verify_label_evidence_formal(
         _lb(), event, dt.datetime(2026, 6, 1, 15, 0, tzinfo=_TZ), True)
-    assert "label_snapshot_content_hash_vs_price_data_version_mismatch" in block
+    assert "vendor_evidence_content_hash_vs_label_snapshot_mismatch" in block  # P0-05：pdv≠content_hash，改由 vendor vs 快照哈希不匹配判定
 
 
 # =============== P0-09 批处理加固 ===============

@@ -290,23 +290,34 @@ def _verify_label_evidence_formal(label, event, pred_cut, pcut_ok):
     pdv = label.get("price_data_version")
     # P0-08：标签内容哈希必须对照【标签自身的实际 OHLC 快照】(label.snapshot_id)，
     # 绝不能与【预测输入快照】(event.input_data_snapshot_id) 混为一谈（两者不要求哈希相等）。
+    # P0-05：price_data_version 是版本标识(非 content_hash)；标签内容哈希必须对照标签自身 OHLC 快照，fail-closed。
     label_snap_id = str(label.get("snapshot_id") or "").strip()
-    try:
-        label_snap = ps.get_data_snapshot(label_snap_id) if label_snap_id else None
-    except Exception:
-        label_snap = None
-    label_ref_hash = (label_snap or {}).get("content_hash")
-    if label_snap is not None:
-        if str(label_snap.get("symbol") or "") != str(label.get("symbol") or sym):
-            block.append("label_snapshot_symbol_mismatch")
-        if label_ref_hash and pdv and str(label_ref_hash) != str(pdv):
-            block.append("label_snapshot_content_hash_vs_price_data_version_mismatch")
-        if label.get("adjustment_version") and label_snap.get("adjust_factor_version") \
-                and str(label.get("adjustment_version")) != str(label_snap.get("adjust_factor_version")):
-            block.append("label_snapshot_adjustment_version_mismatch")
-        if label.get("provider") and label_snap.get("source") \
-                and str(label.get("provider")) != str(label_snap.get("source")):
-            block.append("label_snapshot_provider_mismatch")
+    label_snap = None
+    label_ref_hash = None
+    if not label_snap_id:
+        block.append("label_snapshot_id_missing")
+    else:
+        try:
+            label_snap = ps.get_data_snapshot(label_snap_id)
+        except Exception:
+            label_snap = None
+        if label_snap is None:
+            block.append("label_snapshot_missing(%s)" % label_snap_id)
+        else:
+            if str(label_snap.get("symbol") or "") != str(label.get("symbol") or sym):
+                block.append("label_snapshot_symbol_mismatch")
+            label_ref_hash = str(label_snap.get("content_hash") or "").strip()
+            if not label_ref_hash:
+                block.append("label_snapshot_content_hash_missing")
+            label_ch = str(label.get("content_hash") or "").strip()
+            if label_ch and label_ref_hash and label_ch != label_ref_hash:
+                block.append("label_content_hash_vs_snapshot_mismatch")
+            if label.get("adjustment_version") and label_snap.get("adjust_factor_version") \
+                    and str(label.get("adjustment_version")) != str(label_snap.get("adjust_factor_version")):
+                block.append("label_snapshot_adjustment_version_mismatch")
+            if label.get("provider") and label_snap.get("source") \
+                    and str(label.get("provider")) != str(label_snap.get("source")):
+                block.append("label_snapshot_provider_mismatch")
 
     if not v_evid and not lc_evid:
         block.append("label_evidence_id_missing")
@@ -338,14 +349,14 @@ def _verify_label_evidence_formal(label, event, pred_cut, pcut_ok):
             block.append("vendor_evidence_provider_mismatch")
         if dataset and str(vv.get("dataset") or "") != str(dataset):
             block.append("vendor_evidence_dataset_mismatch")
-        vhash = vv.get("content_hash")
+        vhash = str(vv.get("content_hash") or "").strip()
         if not vhash:
             block.append("vendor_evidence_content_hash_missing")
         else:
-            if label_ref_hash and str(vhash) != str(label_ref_hash):
+            if label_ref_hash and vhash != label_ref_hash:
                 block.append("vendor_evidence_content_hash_vs_label_snapshot_mismatch")
-            if pdv and str(vhash) != str(pdv):
-                block.append("vendor_evidence_content_hash_vs_price_data_version_mismatch")
+        if data_vintage_id and str(vv.get("data_vintage_id") or "") != data_vintage_id:
+            block.append("vendor_evidence_data_vintage_mismatch")
         if label.get("adjustment_version") and vv.get("adjust_factor_version") \
                 and str(label.get("adjustment_version")) != str(vv.get("adjust_factor_version")):
             block.append("adjustment_version_mismatch")
