@@ -781,7 +781,23 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
     metrics = compute_metrics(trades, min_samples=min_samples)
     account = simulate_account(trades, initial_capital=init_cap, position_fraction=pos_frac)
     valid = metrics["valid_pnl_count"]
-    formal_ok = bool(allow_ok and data_status == "REAL" and valid >= min_samples)
+    # P0-04：完整证据指纹
+    fp = _evidence_fp(events, data_status, params=params, cost_cfg=cost_cfg, bars_hashes=bars_hashes)
+    # P0-07：统一正式回测状态门禁。正式 OK 需：真实 ELIGIBLE(由入口 _server_verify 保证) +
+    #   达到最低有效样本 + 账户对账(reconciled=True) + 证据指纹完整有效。
+    #   任一不满足 → 不得为 OK/VALIDATED；净值仅按日线 OHLC 盯市 → 标注 ESTIMATE。
+    formal_block = []
+    if not allow_ok:
+        formal_block.append("not_allow_ok")
+    if data_status != "REAL":
+        formal_block.append("data_not_real")
+    if valid < min_samples:
+        formal_block.append("insufficient_valid_samples")
+    if account.get("reconciled") is not True:
+        formal_block.append("account_not_reconciled")
+    if not fp or len(str(fp)) != 32:
+        formal_block.append("evidence_fingerprint_invalid")
+    formal_ok = (len(formal_block) == 0)
     if not allow_ok:
         status = "FIXTURE_ONLY"
     elif valid == 0:
@@ -791,12 +807,15 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
     else:
         status = "INSUFFICIENT"
     return {"status": status, "formal_ok": formal_ok, "data_status": data_status,
+            "equity_evidence_type": "ESTIMATE_daily_mark_to_market",
+            "formal_status": ("VALIDATED_ESTIMATE" if formal_ok else status),
+            "formal_block_reasons": formal_block,
+            "reconciled": account.get("reconciled"),
             "sample_count": metrics["entered_count"], "filled": metrics["filled_count"],
             "unfilled": metrics["unfilled_count"], "valid_pnl": valid,
             "excluded_non_eligible": excluded,
             "sample_ids": [t.get("prediction_event_id") for t in trades],
-            "evidence_fingerprint": _evidence_fp(events, data_status, params=params,
-                                                 cost_cfg=cost_cfg, bars_hashes=bars_hashes),
+            "evidence_fingerprint": fp, "evidence_fingerprint_valid": bool(fp and len(str(fp)) == 32),
             "calculation_version": CALC_VERSION,
             "metrics": metrics, "account": account, "trades": trades, "assumptions": ASSUMPTIONS}
 
