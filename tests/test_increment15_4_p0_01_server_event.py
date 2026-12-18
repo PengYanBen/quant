@@ -15,6 +15,7 @@ from app.prediction import prediction_events as pe
 from app.prediction import phase1_store as ps
 from app.prediction import data_versioning as dv
 from app.prediction.oos_evaluation import repository as oosrepo, schemas
+from app.prediction import model_artifact_registry as mar
 from app.prediction.decision import decision_backtest as bt
 
 
@@ -34,6 +35,8 @@ def env(tmp_path, monkeypatch):
         pass
     ps.init_phase1_tables()
     oosrepo.init_oos_tables()
+    mar.reset_for_tests()
+    mar.init_artifact_tables()
     yield
 
 
@@ -44,7 +47,8 @@ def _df():
         "low": [99, 99, 102, 107], "close": [100, 103, 108, 109], "volume": [1000, 1000, 1000, 1000]})
 
 
-def _build_chain(eval_over=None, label_over=None, snap_ok=True):
+def _build_chain(eval_over=None, label_over=None, snap_ok=True,
+                 register_artifact=True, artifact_over=None, feature_snapshot=True, fs_over=None):
     df = _df()
     df.attrs = {"source": "eastmoney", "adjust": "qfq", "adjust_factor_version": "qfq_v1",
                 "data_asof": "2026-06-05"}
@@ -85,6 +89,24 @@ def _build_chain(eval_over=None, label_over=None, snap_ok=True):
                            "close": {"p50": 100.0}},
         model_artifact_id="art1", data_as_of="2026-06-01")
     eid = ev["prediction_event_id"]
+    # P0-01(15.6)：注册真实模型产物 + 特征快照，供 fail-closed 重算核验（可关闭用于负向测试）
+    if register_artifact:
+        art = {"model_artifact_id": "art1", "model_name": "lightgbm", "model_version": "v1",
+               "model_family": "GBDT", "model_type": "ML", "artifact_purpose": "production",
+               "provenance_policy": "strict", "algorithm_version": "alg1", "parameters_hash": "ph1",
+               "training_cutoff": "2026-05-01T00:00:00+08:00",
+               "training_dataset_fingerprint": "train-fp-1",
+               "training_data_available_at": "2026-04-30T00:00:00+08:00",
+               "feature_version": "fv1", "feature_schema_version": "v2",
+               "dependency_versions_json": {"lightgbm": "4.7.0"}, "status": "production"}
+        art.update(artifact_over or {})
+        mar.register_artifact(**art)
+    if feature_snapshot:
+        _fs = {"snapshot_id": "fs1", "symbol": "600000", "anchor_date": "2026-06-01",
+               "feature_version": "fv1", "feature_schema_version": "v2",
+               "source_data_version": "sv1", "source_data_snapshot_id": "dside1"}
+        _fs.update(fs_over or {})
+        ps.save_feature_snapshot(_fs)
     rec = {**schemas.empty_record(),
            "evaluation_id": "oos-" + eid, "prediction_event_id": eid, "label_id": "lb-1",
            "symbol": "600000", "horizon": "T+3", "model_name": "lightgbm", "model_version": "v1",
@@ -96,8 +118,8 @@ def _build_chain(eval_over=None, label_over=None, snap_ok=True):
     if "evidence_fingerprint" not in (eval_over or {}):
         # P0-01：存入可按原始规则重算的 source evidence 指纹（与生产 _resolve_server_event 同源重算）
         from app.prediction.decision.decision_backtest import _recompute_source_evidence_fp as _rfp
-        rec["evidence_fingerprint"] = _rfp(pe.get_prediction_event(eid),
-                                           ps.get_multitarget_label("lb-1"), rec)
+        _fp, _rs = _rfp(pe.get_prediction_event(eid), ps.get_multitarget_label("lb-1"), rec)
+        rec["evidence_fingerprint"] = _fp if _fp else "UNRESOLVABLE"
     oosrepo.save_evaluation(rec)
     return eid
 

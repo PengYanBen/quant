@@ -876,25 +876,40 @@ def _date10(x):
 
 
 def _recompute_source_evidence_fp(db_event, label, evaluation_rec):
-    """P0-01：按原始 Evaluation 指纹计算规则(evaluation_service._evidence_fingerprint)，
-    以服务端【重读】的 event/label + 【重新解析】的模型证据(validator._resolve_model_evidence，
-    与 evaluate 时同一来源)重算 source evidence fingerprint，供与数据库原值比对。"""
+    """P0-01(15.6)：fail-closed 重算 source evidence fingerprint。返回 (fp_or_None, reasons)。
+    - 重解析模型证据(validator._resolve_model_evidence)；异常 / _b / _r 一律失败；
+    - 进一步 _strict_formal_model_checks（Feature Snapshot / Training Manifest / Ensemble 组件等）；
+    - 全部通过才按原始规则重算 fingerprint；任何失败 → (None, reasons)，调用方必须 BLOCKED。"""
     try:
         from app.prediction.oos_evaluation import evaluation_service as _es
         from app.prediction.oos_evaluation import validator as _val
-    except Exception:
-        return None
+    except Exception as e:
+        return (None, ["import_failed:%s" % type(e).__name__])
     if not db_event or not label or not evaluation_rec:
-        return None
+        return (None, ["source_evidence_inputs_missing"])
     try:
         _mi, _b, _r = _val._resolve_model_evidence(db_event, None, True)
-    except Exception:
-        _mi = {}
+    except Exception as e:
+        return (None, ["resolve_model_evidence_exception:%s" % type(e).__name__])
+    if _b:
+        return (None, ["model_evidence_block"] + [str(x) for x in _b][:8])
+    if _r:
+        return (None, ["model_evidence_reject"] + [str(x) for x in _r][:8])
+    try:
+        _pcut_ok, _pred_cut = _val._strict_ts(db_event.get("prediction_cutoff"))
+        _fb, _fr = _val._strict_formal_model_checks(db_event, _mi, _pred_cut, _pcut_ok)
+    except Exception as e:
+        return (None, ["formal_model_checks_exception:%s" % type(e).__name__])
+    if _fb:
+        return (None, ["model_evidence_block"] + [str(x) for x in _fb][:8])
+    if _fr:
+        return (None, ["model_evidence_reject"] + [str(x) for x in _fr][:8])
     _calc = evaluation_rec.get("calculation_version")
     try:
-        return _es._evidence_fingerprint(str(db_event.get("prediction_event_id")), db_event, label, _mi, _calc)
-    except Exception:
-        return None
+        fp = _es._evidence_fingerprint(str(db_event.get("prediction_event_id")), db_event, label, _mi, _calc)
+        return (fp, [])
+    except Exception as e:
+        return (None, ["fingerprint_recompute_failed:%s" % type(e).__name__])
 
 
 def _resolve_server_event(event_or_id):
@@ -970,12 +985,11 @@ def _resolve_server_event(event_or_id):
         dist = None
     # P0-01：源证据指纹重算核对 —— 重读 event/label 并重新解析模型证据(与 evaluate 同源)，
     #   按原始指纹规则重算 source evidence fingerprint，与数据库原值比对；不一致/缺失 → BLOCKED。
-    _recomputed = _recompute_source_evidence_fp(db_event, label, matched)
+    _recomputed, _recompute_reasons = _recompute_source_evidence_fp(db_event, label, matched)
     _stored_fp = str(matched.get("evidence_fingerprint") or "")
     if not _recomputed or _recomputed != _stored_fp:
         return {"ok": False,
-                "block_reasons": ["source_evidence_fingerprint_recompute_mismatch",
-                                  "(recomputed=%s,stored=%s)" % (str(_recomputed)[:8], _stored_fp[:8])],
+                "block_reasons": ["source_evidence_fingerprint_recompute_mismatch"] + list(_recompute_reasons),
                 "event": db_event, "evaluation": matched}
     server_event = dict(db_event)
     server_event["pred_distribution"] = dist
