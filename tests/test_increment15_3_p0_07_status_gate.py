@@ -19,10 +19,10 @@ def test_ok_requires_all_and_labels_estimate():
     res = bt.run_decision_backtest_isolated_for_tests(
         [EV], {"pe-1": BARS}, eligible_checker=lambda e: True, min_samples=1)
     assert res["formal_ok"] is True
-    assert res["status"] == "OK"
+    assert res["status"] == "ESTIMATE"
     # 净值来自日线 OHLC 盯市 → 必须标注 ESTIMATE，且 formal_status 为 VALIDATED_ESTIMATE
-    assert res["equity_evidence_type"] == "ESTIMATE_daily_mark_to_market"
-    assert res["formal_status"] == "VALIDATED_ESTIMATE"
+    assert res["equity_evidence_type"] == "EQUITY_ESTIMATE"
+    assert res["equity_is_estimate"] is True
     assert res["reconciled"] is True
     assert res["evidence_fingerprint_valid"] is True
     assert res["formal_block_reasons"] == []
@@ -36,8 +36,8 @@ def test_reconciliation_failure_blocks_formal_ok(monkeypatch):
     res = bt.run_decision_backtest_isolated_for_tests(
         [EV], {"pe-1": BARS}, eligible_checker=lambda e: True, min_samples=1)
     assert res["formal_ok"] is False
-    assert res["status"] != "OK"
-    assert res["formal_status"] != "VALIDATED_ESTIMATE"
+    assert res["status"] not in ("ESTIMATE", "VALIDATED")
+    assert res["status"] != "VALIDATED"
     assert "account_not_reconciled" in res["formal_block_reasons"]
 
 
@@ -53,7 +53,7 @@ def test_fixture_never_validated():
     res = bt.run_decision_backtest_fixture([EV], {"pe-1": BARS})
     assert res["formal_ok"] is False
     assert res["status"] == "FIXTURE_ONLY"
-    assert res["formal_status"] != "VALIDATED_ESTIMATE"
+    assert res["status"] != "VALIDATED"
     assert "not_allow_ok" in res["formal_block_reasons"]
 
 
@@ -64,5 +64,5 @@ def test_fingerprint_invalid_blocks_ok(monkeypatch):
     res = bt.run_decision_backtest_isolated_for_tests(
         [EV], {"pe-1": BARS}, eligible_checker=lambda e: True, min_samples=1)
     assert res["formal_ok"] is False
-    assert res["status"] != "OK"
+    assert res["status"] not in ("ESTIMATE", "VALIDATED")
     assert "evidence_fingerprint_invalid" in res["formal_block_reasons"]

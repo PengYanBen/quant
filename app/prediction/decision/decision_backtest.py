@@ -879,17 +879,24 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
     if not fp or len(str(fp)) != 32:
         formal_block.append("evidence_fingerprint_invalid")
     formal_ok = (len(formal_block) == 0)
+    # P0-07：统一状态语义 —— BLOCKED / INSUFFICIENT / FIXTURE_ONLY / ESTIMATE / VALIDATED。
+    #   不再并用 status=OK 与 formal_status=VALIDATED_ESTIMATE（含义不清）。证据门禁通过但净值仅按日线 OHLC
+    #   盯市估算 → status=ESTIMATE（不得冒充 VALIDATED）；净值估算独立标注 EQUITY_ESTIMATE；
+    #   仅当成交/账户净值为真实证据(equity_evidence_real=True)才可为 VALIDATED。
+    equity_real = bool(params.get("equity_evidence_real", False))
     if not allow_ok:
         status = "FIXTURE_ONLY"
     elif valid == 0:
         status = "BLOCKED"
-    elif formal_ok:
-        status = "OK"
-    else:
+    elif not formal_ok:
         status = "INSUFFICIENT"
+    elif equity_real:
+        status = "VALIDATED"
+    else:
+        status = "ESTIMATE"
     return {"status": status, "formal_ok": formal_ok, "data_status": data_status,
-            "equity_evidence_type": "ESTIMATE_daily_mark_to_market",
-            "formal_status": ("VALIDATED_ESTIMATE" if formal_ok else status),
+            "equity_evidence_type": ("EQUITY_REAL" if equity_real else "EQUITY_ESTIMATE"),
+            "equity_is_estimate": (not equity_real),
             "formal_block_reasons": formal_block,
             "reconciled": account.get("reconciled"),
             "sample_count": metrics["entered_count"], "filled": metrics["filled_count"],
