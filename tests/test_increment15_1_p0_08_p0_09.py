@@ -51,7 +51,7 @@ def _lb(**over):
          "label_observed_at": "2026-06-02T15:05:00+08:00",
          "label_availability_source": "vendor_published_at", "vendor_evidence_id": "vv1",
          "provider": "eastmoney", "dataset": "ohlcv", "data_vintage_id": "vint1",
-         "price_data_version": "pdv1", "snapshot_id": "ds-label", "adjustment_version": None}
+         "price_data_version": "pdv1", "content_hash": "pdv1", "snapshot_id": "ds-label", "adjustment_version": None}
     d.update(over)
     return d
 

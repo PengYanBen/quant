@@ -309,7 +309,11 @@ def _verify_label_evidence_formal(label, event, pred_cut, pcut_ok):
             label_ref_hash = str(label_snap.get("content_hash") or "").strip()
             if not label_ref_hash:
                 block.append("label_snapshot_content_hash_missing")
+            # P0-05：Label content_hash 必须存在（缺失即 BLOCKED，禁止因一方为空而跳过比较）
             label_ch = str(label.get("content_hash") or "").strip()
+            if not label_ch:
+                block.append("label_content_hash_missing")
+            # 必须完全一致（双方均要求存在；缺失已分别 block，绝不静默跳过）
             if label_ch and label_ref_hash and label_ch != label_ref_hash:
                 block.append("label_content_hash_vs_snapshot_mismatch")
             if label.get("adjustment_version") and label_snap.get("adjust_factor_version") \
@@ -390,8 +394,7 @@ def _verify_label_evidence_formal(label, event, pred_cut, pcut_ok):
         else:
             if label_ref_hash and str(lhash) != str(label_ref_hash):
                 block.append("local_capture_content_hash_vs_label_snapshot_mismatch")
-            if pdv and str(lhash) != str(pdv):
-                block.append("local_capture_content_hash_vs_price_data_version_mismatch")
+            # P0-05：price_data_version 是数据版本标识，≠ content_hash，禁止直接比较（已彻底移除该误判逻辑）
         cap_ok, _ = _strict_ts(lce.get("captured_at"))
         if not cap_ok:
             block.append("local_capture_captured_at_missing_or_naive")
