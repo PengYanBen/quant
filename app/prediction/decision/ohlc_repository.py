@@ -32,6 +32,14 @@ def _fnum(x):
         return None
 
 
+def _is_iso_date(s):
+    try:
+        _dt.datetime.strptime(str(s)[:10], "%Y-%m-%d")
+        return True
+    except Exception:
+        return False
+
+
 def load_verified_ohlc_for_label(label, event=None, date_from=None, date_to=None):
     """读取并校验标签绑定的不可变 OHLC 快照。返回 {ok, bars, evidence, block_reasons}。"""
     label = label or {}
@@ -119,6 +127,14 @@ def load_verified_ohlc_for_label(label, event=None, date_from=None, date_to=None
             vadjust = str(vv.get("adjust_factor_version") or "")
             if label_adjust and vadjust and label_adjust != vadjust:
                 block.append("ohlc_vendor_adjustment_mismatch")
+            # P0-02：无论 label adjustment 是否存在，都必须直接比较 Vendor 与 Snapshot 的 adjustment_factor_version；
+            #   任一方缺失即 BLOCKED，绝不因一侧为空而跳过验证。
+            if not snap_adjust_ver:
+                block.append("ohlc_snapshot_adjustment_version_missing")
+            if not vadjust:
+                block.append("ohlc_vendor_adjustment_version_missing")
+            if snap_adjust_ver and vadjust and snap_adjust_ver != vadjust:
+                block.append("ohlc_snapshot_vs_vendor_adjustment_mismatch")
     if label_provider and snap_provider and label_provider != snap_provider:
         block.append("ohlc_snapshot_provider_mismatch")
     if label_adjust and snap_adjust_ver and label_adjust != snap_adjust_ver:
@@ -128,7 +144,12 @@ def load_verified_ohlc_for_label(label, event=None, date_from=None, date_to=None
         return {"ok": False, "bars": [], "evidence": evidence, "block_reasons": block}
 
     # 时间边界：不得晚于快照 data_asof / 今日（未来数据泄漏）
+    # P0-02：data_asof 必须存在且格式有效；缺失/非法 → BLOCKED（不得仅凭系统当前日期判断未来数据）
     data_asof = _norm_date(meta.get("data_asof"))
+    if not data_asof:
+        block.append("ohlc_data_asof_missing")
+    elif not _is_iso_date(data_asof):
+        block.append("ohlc_data_asof_invalid(%s)" % data_asof)
     today = _dt.date.today().isoformat()
     dfd = df.copy()
     dfd["date"] = dfd["date"].astype(str).str.slice(0, 10)
@@ -144,6 +165,25 @@ def load_verified_ohlc_for_label(label, event=None, date_from=None, date_to=None
                      "adjustment_version": label_adjust or snap_adjust_ver,
                      "price_data_version": label.get("price_data_version"),
                      "evidence_id": v_evid})
+    # P0-02：日期序列无重复、无非法日期；价格合理性（有限正数 / high>=low / open·close 落在 high-low 区间）
+    _dates = [b["date"] for b in bars]
+    if len(_dates) != len(set(_dates)):
+        block.append("ohlc_duplicate_dates")
+    _bad_dates = [d for d in _dates if not _is_iso_date(d)]
+    if _bad_dates:
+        block.append("ohlc_illegal_dates(%s)" % _bad_dates[:3])
+    _bad_px = []
+    for _b in bars:
+        _o, _h, _l, _c = _b.get("open"), _b.get("high"), _b.get("low"), _b.get("close")
+        if (_o is None or _h is None or _l is None or _c is None
+                or _o <= 0 or _h <= 0 or _l <= 0 or _c <= 0
+                or _h < _l or not (_l <= _o <= _h) or not (_l <= _c <= _h)):
+            _bad_px.append(_b["date"])
+    if _bad_px:
+        block.append("ohlc_price_invalid(%s)" % _bad_px[:3])
+    if block:
+        return {"ok": False, "bars": [], "evidence": evidence, "block_reasons": block}
+
     fut = [b["date"] for b in bars if data_asof and b["date"] > data_asof]
     if fut:
         return {"ok": False, "bars": [], "evidence": evidence,
