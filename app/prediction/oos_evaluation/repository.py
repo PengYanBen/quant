@@ -80,6 +80,7 @@ def init_oos_tables():
                 ("failed_count", "INTEGER"), ("blocked_count", "INTEGER"),
                 ("next_cursor", "TEXT"), ("last_error", "TEXT"), ("is_partial", "INTEGER"),
                 ("config_json", "TEXT"),
+                ("lease_owner", "TEXT"), ("lease_expires_at", "REAL"),
             ])
             # 增量15.4 P0-06：逐对(prediction_event_id,label_id)数据库断点
             c.execute("""CREATE TABLE IF NOT EXISTS oos_eval_batch_checkpoints(
@@ -291,6 +292,51 @@ def get_batch_config(batch_id: str):
         finally:
             c.close()
     return r[0] if r else None
+
+
+def acquire_batch_lease(batch_id: str, owner: str, ttl_seconds: float = 300) -> bool:
+    """P0-06：原子领取批次租约。仅当无人持有或租约已过期时成功（SQLite 条件 UPDATE 保证原子性）。"""
+    import time as _t
+    _ensure()
+    now = _t.time()
+    with _lock:
+        c = _conn()
+        try:
+            cur = c.execute(
+                "UPDATE oos_eval_batch_runs SET lease_owner=?, lease_expires_at=? "
+                "WHERE batch_id=? AND (lease_owner IS NULL OR lease_owner='' "
+                "OR lease_expires_at IS NULL OR lease_expires_at < ?)",
+                (owner, now + float(ttl_seconds), batch_id, now))
+            c.commit()
+            return cur.rowcount > 0
+        finally:
+            c.close()
+
+
+def release_batch_lease(batch_id: str, owner: str) -> None:
+    """P0-06：释放本人持有的批次租约（不匹配 owner 不释放，杜绝误释放他人租约）。"""
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            c.execute("UPDATE oos_eval_batch_runs SET lease_owner=NULL, lease_expires_at=NULL "
+                      "WHERE batch_id=? AND lease_owner=?", (batch_id, owner))
+            c.commit()
+        finally:
+            c.close()
+
+
+def get_batch_lease(batch_id: str):
+    """P0-06：读取批次当前租约（owner, expires_at）。"""
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            r = c.execute("SELECT lease_owner, lease_expires_at FROM oos_eval_batch_runs WHERE batch_id=?",
+                          (batch_id,)).fetchone()
+        finally:
+            c.close()
+    return {"lease_owner": r[0], "lease_expires_at": r[1]} if r else None
 
 
 def upsert_checkpoint(rec: dict) -> dict:

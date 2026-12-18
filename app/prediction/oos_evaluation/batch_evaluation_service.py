@@ -144,6 +144,7 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
     started_real = time.time()
     started_iso = _now_iso()
     new_batch = not (batch_id and resume)
+    _lease_owner = None
     if new_batch:
         batch_id = batch_id or ("batch-" + uuid.uuid4().hex[:16])
         prior_cp, prior_next_cursor = {}, None
@@ -195,6 +196,16 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
                     page_size = int(_stored_cfg.get("page_size"))
             except Exception:
                 pass
+        # P0-06：并发恢复原子领取批次租约（同一 batch_id 不能被两个 Worker 无保护执行；过期可回收）
+        _lease_owner = "w-" + uuid.uuid4().hex[:12]
+        try:
+            _acquired = repository.acquire_batch_lease(batch_id, _lease_owner, ttl_seconds=300)
+        except Exception:
+            _acquired = False
+        if not _acquired:
+            return _empty_result(batch_id, "batch_locked",
+                                 "batch_lease_held_by_another_worker",
+                                 sorted((checkpoint or {}).get("processed_pairs") or []))
         prior_cp = repository.get_checkpoints(batch_id)
         prior_next_cursor = prog.get("next_cursor")
 
@@ -237,6 +248,11 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
             "source_evidence_fingerprint": None, "updated_at": _now_iso(), "total_count": 0,
             "processed_count": 0, "failed_count": counts["failed"], "blocked_count": 0,
             "next_cursor": None, "last_error": str(e)[:200], "is_partial": 0})
+        if _lease_owner:
+            try:
+                repository.release_batch_lease(batch_id, _lease_owner)
+            except Exception:
+                pass
         return {"batch_id": batch_id, "status": "discovery_error", "error": str(e), **counts,
                 "results": [], "checkpoint": {"processed_pairs": sorted((checkpoint or {}).get("processed_pairs") or [])},
                 "selected_label_versions": {}}
@@ -361,6 +377,11 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
         "processed_count": counts["processed"] + counts["skipped_resumed"],
         "failed_count": counts["failed"], "blocked_count": counts["blocked"],
         "next_cursor": next_cursor, "last_error": None, "is_partial": 1 if truncated else 0})
+    if _lease_owner:
+        try:
+            repository.release_batch_lease(batch_id, _lease_owner)
+        except Exception:
+            pass
     return {"batch_id": batch_id, "status": status, "started_at": started_real, "finished_at": finished,
             "evaluator_version": evaluator_version, "calculation_version": calculation_version,
             "truncated": truncated, "partial": truncated, "next_cursor": next_cursor,
