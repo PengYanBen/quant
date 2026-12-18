@@ -35,6 +35,16 @@ def _conn():
     return c
 
 
+def _ensure_columns(c, table, coldefs):
+    existing = {row[1] for row in c.execute("PRAGMA table_info(%s)" % table).fetchall()}
+    for n, t in coldefs:
+        if n not in existing:
+            try:
+                c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, n, t))
+            except Exception:
+                pass
+
+
 def reset_for_tests():
     _inited.clear()
 
@@ -63,6 +73,20 @@ def init_oos_tables():
             c.execute("""CREATE TABLE IF NOT EXISTS oos_eval_batch_runs(
                 batch_id TEXT PRIMARY KEY, started_at REAL, finished_at REAL, status TEXT,
                 counts_json TEXT, note TEXT)""")
+            _ensure_columns(c, "oos_eval_batch_runs", [
+                ("evaluator_version", "TEXT"), ("calculation_version", "TEXT"),
+                ("configuration_fingerprint", "TEXT"), ("source_evidence_fingerprint", "TEXT"),
+                ("updated_at", "TEXT"), ("total_count", "INTEGER"), ("processed_count", "INTEGER"),
+                ("failed_count", "INTEGER"), ("blocked_count", "INTEGER"),
+                ("next_cursor", "TEXT"), ("last_error", "TEXT"), ("is_partial", "INTEGER"),
+            ])
+            # 增量15.4 P0-06：逐对(prediction_event_id,label_id)数据库断点
+            c.execute("""CREATE TABLE IF NOT EXISTS oos_eval_batch_checkpoints(
+                batch_id TEXT, prediction_event_id TEXT, label_id TEXT, evaluation_id TEXT,
+                task_status TEXT, evidence_fingerprint TEXT, evaluator_version TEXT,
+                calculation_version TEXT, retry_count INTEGER DEFAULT 0, last_error TEXT,
+                started_at TEXT, updated_at TEXT,
+                PRIMARY KEY(batch_id, prediction_event_id, label_id))""")
             c.commit()
         finally:
             c.close()
@@ -196,3 +220,89 @@ def get_batch_run(batch_id: str):
         finally:
             c.close()
     return dict(zip(["batch_id", "started_at", "finished_at", "status", "counts_json", "note"], r)) if r else None
+
+
+# ================= 增量15.4 P0-06：批次断点持久化（DB checkpoint） =================
+_BATCH_RUN_COLS = ["batch_id", "started_at", "finished_at", "status", "counts_json", "note",
+                   "evaluator_version", "calculation_version", "configuration_fingerprint",
+                   "source_evidence_fingerprint", "updated_at", "total_count", "processed_count",
+                   "failed_count", "blocked_count", "next_cursor", "last_error", "is_partial"]
+_CP_COLS = ["batch_id", "prediction_event_id", "label_id", "evaluation_id", "task_status",
+            "evidence_fingerprint", "evaluator_version", "calculation_version", "retry_count",
+            "last_error", "started_at", "updated_at"]
+
+
+def upsert_batch_progress(rec: dict) -> dict:
+    """写入/更新批次级持久化进度（总数/已处理/失败/阻断/游标/最后错误/部分完成）。"""
+    _ensure()
+    vals = tuple(rec.get(k) for k in _BATCH_RUN_COLS)
+    with _lock:
+        c = _conn()
+        try:
+            exists = c.execute("SELECT 1 FROM oos_eval_batch_runs WHERE batch_id=?",
+                               (rec.get("batch_id"),)).fetchone()
+            if exists:
+                sets = ",".join("%s=?" % k for k in _BATCH_RUN_COLS[1:])
+                c.execute("UPDATE oos_eval_batch_runs SET %s WHERE batch_id=?" % sets,
+                          tuple(rec.get(k) for k in _BATCH_RUN_COLS[1:]) + (rec.get("batch_id"),))
+            else:
+                c.execute("INSERT INTO oos_eval_batch_runs(%s) VALUES(%s)"
+                          % (",".join(_BATCH_RUN_COLS), ",".join(["?"] * len(_BATCH_RUN_COLS))), vals)
+            c.commit()
+        finally:
+            c.close()
+    return rec
+
+
+def get_batch_progress(batch_id: str):
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            r = c.execute("SELECT %s FROM oos_eval_batch_runs WHERE batch_id=?"
+                          % ",".join(_BATCH_RUN_COLS), (batch_id,)).fetchone()
+        finally:
+            c.close()
+    return dict(zip(_BATCH_RUN_COLS, r)) if r else None
+
+
+def upsert_checkpoint(rec: dict) -> dict:
+    """写入/更新单对(prediction_event_id,label_id)处理断点（幂等 upsert）。"""
+    _ensure()
+    vals = tuple(rec.get(k) for k in _CP_COLS)
+    with _lock:
+        c = _conn()
+        try:
+            sets = ",".join("%s=excluded.%s" % (k, k) for k in _CP_COLS[3:])
+            c.execute(
+                "INSERT INTO oos_eval_batch_checkpoints(%s) VALUES(%s) "
+                "ON CONFLICT(batch_id,prediction_event_id,label_id) DO UPDATE SET %s"
+                % (",".join(_CP_COLS), ",".join(["?"] * len(_CP_COLS)), sets), vals)
+            c.commit()
+        finally:
+            c.close()
+    return rec
+
+
+def get_checkpoints(batch_id: str) -> dict:
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            rows = c.execute("SELECT %s FROM oos_eval_batch_checkpoints WHERE batch_id=?"
+                             % ",".join(_CP_COLS), (batch_id,)).fetchall()
+        finally:
+            c.close()
+    return {(r[1], r[2]): dict(zip(_CP_COLS, r)) for r in rows}
+
+
+def list_resumable_batches():
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            rows = c.execute("SELECT batch_id,status FROM oos_eval_batch_runs WHERE "
+                             "status IN ('PENDING','PROCESSING','partial') ORDER BY started_at DESC").fetchall()
+        finally:
+            c.close()
+    return [{"batch_id": r[0], "status": r[1]} for r in rows]

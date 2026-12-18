@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+import datetime
 
 from .. import prediction_events as pe
 from .. import phase1_store as ps
@@ -102,38 +103,120 @@ def discover_pairs(symbols=None, horizons=None, max_pairs=200000, page_size=5000
     return pairs
 
 
+def _now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _cfg_fp(symbols, horizons, evaluator_version, calculation_version, fixture_mode):
+    import hashlib
+    blob = json.dumps({"symbols": sorted([str(x) for x in (symbols or [])]),
+                       "horizons": sorted([str(x) for x in (horizons or [])]),
+                       "evaluator": evaluator_version, "calc": calculation_version,
+                       "fixture": bool(fixture_mode)}, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def _pair_fp(eid, lid, model_info_resolver, calculation_version):
+    try:
+        event = pe.get_prediction_event(eid)
+        label = ps.get_multitarget_label(lid)
+        if event is None or label is None:
+            return None
+        mi = model_info_resolver(event, label) if model_info_resolver else _model_info_from_event(event)
+        return evaluation_service._evidence_fingerprint(eid, event, label, mi, calculation_version)
+    except Exception:
+        return None
+
+
+def _empty_result(batch_id, status, error=None, processed_pairs=None):
+    return {"batch_id": batch_id, "status": status, "error": error,
+            "discovered": 0, "processed": 0, "eligible": 0, "blocked": 0, "rejected": 0,
+            "failed": 0, "resolver_errors": 0, "skipped_resumed": 0, "results": [],
+            "checkpoint": {"processed_pairs": processed_pairs or []}, "selected_label_versions": {}}
+
+
 def _run_batch_evaluation_impl(symbols=None, horizons=None,
                                evaluator_version=schemas.EVALUATOR_VERSION,
                                calculation_version=schemas.CALCULATION_VERSION,
                                fixture_mode=False, model_info_resolver=None,
-                               max_pairs=200000, page_size=5000, checkpoint=None):
-    batch_id = "batch-" + uuid.uuid4().hex[:16]
-    started = time.time()
+                               max_pairs=200000, page_size=5000, checkpoint=None,
+                               batch_id=None, resume=False):
+    started_real = time.time()
+    started_iso = _now_iso()
+    new_batch = not (batch_id and resume)
+    if new_batch:
+        batch_id = batch_id or ("batch-" + uuid.uuid4().hex[:16])
+        prior_cp, prior_next_cursor = {}, None
+    else:
+        prog = repository.get_batch_progress(batch_id)
+        if prog is None:
+            return _empty_result(batch_id, "not_found", "batch_not_found",
+                                 sorted((checkpoint or {}).get("processed_pairs") or []))
+        if str(prog.get("evaluator_version") or "") != str(evaluator_version):
+            return _empty_result(batch_id, "version_mismatch",
+                                 "evaluator_version_mismatch(%s!=%s)" % (prog.get("evaluator_version"), evaluator_version),
+                                 sorted((checkpoint or {}).get("processed_pairs") or []))
+        if str(prog.get("calculation_version") or "") != str(calculation_version):
+            return _empty_result(batch_id, "version_mismatch",
+                                 "calculation_version_mismatch(%s!=%s)" % (prog.get("calculation_version"), calculation_version),
+                                 sorted((checkpoint or {}).get("processed_pairs") or []))
+        prior_cp = repository.get_checkpoints(batch_id)
+        prior_next_cursor = prog.get("next_cursor")
+
     counts = {"discovered": 0, "processed": 0, "eligible": 0, "blocked": 0,
               "rejected": 0, "failed": 0, "resolver_errors": 0, "skipped_resumed": 0}
-    processed = set((checkpoint or {}).get("processed_pairs") or [])
-    results = []
+    cfg_fp = _cfg_fp(symbols, horizons, evaluator_version, calculation_version, fixture_mode)
+
+    repository.upsert_batch_progress({
+        "batch_id": batch_id, "started_at": started_real, "finished_at": None,
+        "status": "PROCESSING", "counts_json": json.dumps(counts), "note": "start",
+        "evaluator_version": evaluator_version, "calculation_version": calculation_version,
+        "configuration_fingerprint": cfg_fp, "source_evidence_fingerprint": None,
+        "updated_at": started_iso, "total_count": None, "processed_count": 0,
+        "failed_count": 0, "blocked_count": 0,
+        "next_cursor": prior_next_cursor if not new_batch else None, "last_error": None, "is_partial": 0})
+
     try:
-        pairs = discover_pairs(symbols=symbols, horizons=horizons, max_pairs=max_pairs, page_size=page_size)
+        pairs_all = discover_pairs(symbols=symbols, horizons=horizons,
+                                   max_pairs=(int(max_pairs) + 1), page_size=page_size)
     except Exception as e:  # noqa
         counts["failed"] += 1
-        repository.save_batch_run({"batch_id": batch_id, "started_at": started,
-                                   "finished_at": time.time(), "status": "discovery_error",
-                                   "counts_json": json.dumps(counts), "note": "%s: %s" % (type(e).__name__, e)})
+        repository.upsert_batch_progress({
+            "batch_id": batch_id, "started_at": started_real, "finished_at": time.time(),
+            "status": "discovery_error", "counts_json": json.dumps(counts),
+            "note": "%s: %s" % (type(e).__name__, e), "evaluator_version": evaluator_version,
+            "calculation_version": calculation_version, "configuration_fingerprint": cfg_fp,
+            "source_evidence_fingerprint": None, "updated_at": _now_iso(), "total_count": 0,
+            "processed_count": 0, "failed_count": counts["failed"], "blocked_count": 0,
+            "next_cursor": None, "last_error": str(e)[:200], "is_partial": 0})
         return {"batch_id": batch_id, "status": "discovery_error", "error": str(e), **counts,
-                "results": [], "checkpoint": {"processed_pairs": sorted(processed)},
+                "results": [], "checkpoint": {"processed_pairs": sorted((checkpoint or {}).get("processed_pairs") or [])},
                 "selected_label_versions": {}}
 
-    counts["discovered"] = len(pairs)
+    truncated = len(pairs_all) > int(max_pairs)
+    pairs = pairs_all[:int(max_pairs)]
+    counts["discovered"] = len(pairs_all)
+    next_cursor = str(int(max_pairs)) if truncated else None
+
+    processed_legacy = set((checkpoint or {}).get("processed_pairs") or [])
     selected = {}
+    results = []
+    completed_pkeys = set()
     for ev, lb in pairs:
         eid = ev.get("prediction_event_id")
         lid = lb.get("label_id")
         pkey = "%s|%s" % (eid, lid)
-        if pkey in processed:
+        if pkey in processed_legacy:
             counts["skipped_resumed"] += 1
+            completed_pkeys.add(pkey)
             continue
-        # P0-09 #1：resolver 单独隔离，抛错不影响本批其它任务
+        cp = prior_cp.get((str(eid), str(lid)))
+        if cp is not None and str(cp.get("task_status")) == "COMPLETED":
+            cur_fp = _pair_fp(eid, lid, model_info_resolver, calculation_version)
+            if cur_fp is not None and str(cur_fp) == str(cp.get("evidence_fingerprint")):
+                counts["skipped_resumed"] += 1
+                completed_pkeys.add(pkey)
+                continue
         try:
             mi = model_info_resolver(ev, lb) if model_info_resolver else _model_info_from_event(ev)
         except Exception as e:  # noqa
@@ -141,6 +224,12 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
             counts["failed"] += 1
             results.append({"prediction_event_id": eid, "label_id": lid,
                             "error": "resolver_error: %s: %s" % (type(e).__name__, str(e)[:140])})
+            repository.upsert_checkpoint({
+                "batch_id": batch_id, "prediction_event_id": str(eid), "label_id": str(lid),
+                "evaluation_id": None, "task_status": "FAILED", "evidence_fingerprint": None,
+                "evaluator_version": evaluator_version, "calculation_version": calculation_version,
+                "retry_count": int((cp or {}).get("retry_count") or 0) + 1,
+                "last_error": "resolver_error", "started_at": _now_iso(), "updated_at": _now_iso()})
             continue
         try:
             rec = evaluation_service.evaluate(
@@ -150,59 +239,102 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
             st = rec.get("eligibility_status")
             counts["processed"] += 1
             if st == schemas.ELIGIBLE:
-                counts["eligible"] += 1
+                counts["eligible"] += 1; task_status = "COMPLETED"
             elif st == schemas.REJECTED:
-                counts["rejected"] += 1
+                counts["rejected"] += 1; task_status = "REJECTED"
             elif st == schemas.BLOCKED:
-                counts["blocked"] += 1
+                counts["blocked"] += 1; task_status = "BLOCKED"
+            else:
+                task_status = "BLOCKED"
             results.append({"prediction_event_id": eid, "label_id": lid, "status": st,
                             "evaluation_id": rec.get("evaluation_id"),
                             "reasons": json.loads(rec.get("eligibility_reasons_json") or "[]")})
-            processed.add(pkey)
+            completed_pkeys.add(pkey)
             selected[str((ev.get("symbol"), ev.get("horizon"), _date10(ev.get("data_as_of"))))] = lid
-        except Exception as e:  # noqa  单对失败不影响其它（可重试）
+            repository.upsert_checkpoint({
+                "batch_id": batch_id, "prediction_event_id": str(eid), "label_id": str(lid),
+                "evaluation_id": rec.get("evaluation_id"), "task_status": task_status,
+                "evidence_fingerprint": rec.get("evidence_fingerprint"),
+                "evaluator_version": evaluator_version, "calculation_version": calculation_version,
+                "retry_count": int((cp or {}).get("retry_count") or 0),
+                "last_error": None, "started_at": _now_iso(), "updated_at": _now_iso()})
+        except Exception as e:  # noqa
             counts["failed"] += 1
             results.append({"prediction_event_id": eid, "label_id": lid,
                             "error": "%s: %s" % (type(e).__name__, str(e)[:160])})
+            repository.upsert_checkpoint({
+                "batch_id": batch_id, "prediction_event_id": str(eid), "label_id": str(lid),
+                "evaluation_id": None, "task_status": "FAILED", "evidence_fingerprint": None,
+                "evaluator_version": evaluator_version, "calculation_version": calculation_version,
+                "retry_count": int((cp or {}).get("retry_count") or 0) + 1,
+                "last_error": "%s: %s" % (type(e).__name__, str(e)[:160]),
+                "started_at": _now_iso(), "updated_at": _now_iso()})
+        repository.upsert_batch_progress({
+            "batch_id": batch_id, "started_at": started_real, "finished_at": None,
+            "status": "PROCESSING", "counts_json": json.dumps(counts), "note": "progress",
+            "evaluator_version": evaluator_version, "calculation_version": calculation_version,
+            "configuration_fingerprint": cfg_fp, "source_evidence_fingerprint": None,
+            "updated_at": _now_iso(), "total_count": len(pairs_all),
+            "processed_count": counts["processed"] + counts["skipped_resumed"],
+            "failed_count": counts["failed"], "blocked_count": counts["blocked"],
+            "next_cursor": next_cursor, "last_error": None, "is_partial": 1 if truncated else 0})
 
     finished = time.time()
-    status = "completed" if counts["failed"] == 0 else "completed_with_failures"
-    repository.save_batch_run({"batch_id": batch_id, "started_at": started, "finished_at": finished,
-                               "status": status, "counts_json": json.dumps(counts),
-                               "note": "evaluator=%s calc=%s resumed_skip=%d" % (
-                                   evaluator_version, calculation_version, counts["skipped_resumed"])})
-    return {"batch_id": batch_id, "status": status, "started_at": started, "finished_at": finished,
+    if truncated:
+        status, db_status = "partial", "PROCESSING"
+    elif counts["failed"] == 0:
+        status, db_status = "completed", "COMPLETED"
+    else:
+        status, db_status = "completed_with_failures", "FAILED"
+    repository.upsert_batch_progress({
+        "batch_id": batch_id, "started_at": started_real, "finished_at": finished,
+        "status": db_status, "counts_json": json.dumps(counts),
+        "note": "evaluator=%s calc=%s resumed_skip=%d truncated=%s" % (
+            evaluator_version, calculation_version, counts["skipped_resumed"], truncated),
+        "evaluator_version": evaluator_version, "calculation_version": calculation_version,
+        "configuration_fingerprint": cfg_fp, "source_evidence_fingerprint": None,
+        "updated_at": _now_iso(), "total_count": len(pairs_all),
+        "processed_count": counts["processed"] + counts["skipped_resumed"],
+        "failed_count": counts["failed"], "blocked_count": counts["blocked"],
+        "next_cursor": next_cursor, "last_error": None, "is_partial": 1 if truncated else 0})
+    return {"batch_id": batch_id, "status": status, "started_at": started_real, "finished_at": finished,
             "evaluator_version": evaluator_version, "calculation_version": calculation_version,
-            **counts, "results": results, "checkpoint": {"processed_pairs": sorted(processed)},
+            "truncated": truncated, "partial": truncated, "next_cursor": next_cursor,
+            **counts, "results": results,
+            "checkpoint": {"processed_pairs": sorted(completed_pkeys | processed_legacy)},
             "selected_label_versions": selected}
 
 
-# ==================== 生产 / 测试入口隔离（P0-06 沿用）====================
 def run_batch_evaluation(symbols=None, horizons=None,
                          evaluator_version=schemas.EVALUATOR_VERSION,
                          calculation_version=schemas.CALCULATION_VERSION,
-                         model_info_resolver=None, max_pairs=200000, page_size=5000, checkpoint=None):
-    """生产批量评估入口：固定 fixture_mode=False；调用方无法切换成 fixture。"""
+                         model_info_resolver=None, max_pairs=200000, page_size=5000, checkpoint=None,
+                         batch_id=None, resume=False):
+    """生产批量评估入口：固定 fixture_mode=False。"""
     return _run_batch_evaluation_impl(
         symbols=symbols, horizons=horizons, evaluator_version=evaluator_version,
         calculation_version=calculation_version, fixture_mode=False,
         model_info_resolver=model_info_resolver, max_pairs=max_pairs, page_size=page_size,
-        checkpoint=checkpoint)
+        checkpoint=checkpoint, batch_id=batch_id, resume=resume)
 
 
 def run_batch_evaluation_isolated_for_tests(symbols=None, horizons=None,
                                             evaluator_version=schemas.EVALUATOR_VERSION,
                                             calculation_version=schemas.CALCULATION_VERSION,
                                             model_info_resolver=None, max_pairs=200000, page_size=5000,
-                                            checkpoint=None):
+                                            checkpoint=None, batch_id=None, resume=False):
     """**仅测试隔离入口**：fixture_mode=True。生产代码不得调用。"""
     return _run_batch_evaluation_impl(
         symbols=symbols, horizons=horizons, evaluator_version=evaluator_version,
         calculation_version=calculation_version, fixture_mode=True,
         model_info_resolver=model_info_resolver, max_pairs=max_pairs, page_size=page_size,
-        checkpoint=checkpoint)
+        checkpoint=checkpoint, batch_id=batch_id, resume=resume)
 
 
 def trigger_batch_evaluation(symbols=None, horizons=None, **kwargs):
-    """人工触发 / 调度触发入口（生产路径，固定 fixture_mode=False）。供 scheduler 或 API 调用。"""
     return run_batch_evaluation(symbols=symbols, horizons=horizons, **kwargs)
+
+
+def resume_batch_evaluation(batch_id, **kwargs):
+    """按 batch_id 从数据库断点恢复（须与原始 evaluator/calculation 版本一致）。"""
+    return _run_batch_evaluation_impl(batch_id=batch_id, resume=True, **kwargs)
