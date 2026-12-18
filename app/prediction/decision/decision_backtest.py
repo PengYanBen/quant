@@ -960,7 +960,7 @@ def _required_evidence_missing(ev):
 
 
 def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_status, allow_ok, excluded,
-                  require_full_evidence=False):
+                  require_full_evidence=False, source_verified=False):
     params = dict(params or {})
     init_cap = float(params.get("initial_capital", params.get("capital", 100000.0)))
     pos_frac = float(params.get("position_fraction", 1.0))
@@ -1041,7 +1041,9 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
             #       故诚实置 False（绝不伪造为 True）。
             "backtest_input_fingerprint": fp,
             "evidence_fingerprint_length_valid": bool(fp and len(str(fp)) == 32),
-            "source_evidence_verified": False,
+            # A=source_evidence_verified：仅当事件经服务端【重读+指纹重算比对+OHLC再核验】(source_verified)
+            #   且必需证据字段齐全时才为 True；isolated/fixture 路径恒 False（不得据哈希长度判有效）。
+            "source_evidence_verified": bool(source_verified and (fp is not None) and not evidence_completeness),
             "evidence_completeness": evidence_completeness,
             "calculation_version": CALC_VERSION,
             "metrics": metrics, "account": account, "trades": trades, "assumptions": ASSUMPTIONS}
@@ -1096,7 +1098,8 @@ def run_decision_backtest(events, bars_provider=None, cost_cfg=None, params=None
                 "data_status": "REAL", "calculation_version": CALC_VERSION, "assumptions": ASSUMPTIONS}
     bp = lambda ev: bars_by_id.get(ev.get("prediction_event_id"), [])
     out = _run_backtest(server_events, bp, cost_cfg, params, min_samples,
-                        data_status="REAL", allow_ok=True, excluded=excluded, require_full_evidence=True)
+                        data_status="REAL", allow_ok=True, excluded=excluded, require_full_evidence=True,
+                        source_verified=True)
     out["used_evidence"] = used
     out["excluded_reasons"] = excluded_reasons
     return out
