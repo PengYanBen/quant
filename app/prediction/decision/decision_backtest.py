@@ -850,7 +850,7 @@ def _resolve_server_event(event_or_id):
         recs = oosrepo.list_evaluations(eligibility_status=schemas.ELIGIBLE, include_fixtures=False)
     except Exception:
         return {"ok": False, "block_reasons": ["evaluation_repository_read_failed"], "event": db_event}
-    matched, conflict = None, 0
+    matches = []
     for r in recs:
         if str(r.get("prediction_event_id")) != eid:
             continue
@@ -864,17 +864,26 @@ def _resolve_server_event(event_or_id):
         for f in ("symbol", "horizon", "model_name", "model_version", "feature_version",
                   "calibration_version", "model_artifact_id"):
             rv = r.get(f); ev = db_event.get(f)
+            # P0-01：None==None 不得视为有效身份匹配
             if rv is None or ev is None or str(rv) != str(ev):
                 ok_fields = False
                 break
         if ok_fields:
-            if matched is None:
-                matched = r
-            elif str(r.get("evidence_fingerprint")) != str(matched.get("evidence_fingerprint")):
-                conflict += 1
-    if not matched:
+            matches.append(r)
+    if not matches:
         return {"ok": False, "block_reasons": ["no_server_verified_eligible_oos_evaluation_for_event"],
                 "event": db_event}
+    # P0-01：同一 prediction_event_id 的 ELIGIBLE(非fixture) 评估必须【唯一】。
+    #   若无法依据可审计规则选出唯一版本（evaluation_id / label_id / evidence_fingerprint 任一不同）→ 必须 BLOCKED；
+    #   不得仅因某条是 ELIGIBLE 就直接使用，也不得仅记录 evaluation_conflicts 后继续正式回测。
+    _distinct = {(str(m.get("evaluation_id")), str(m.get("label_id")),
+                  str(m.get("evidence_fingerprint"))) for m in matches}
+    if len(_distinct) > 1:
+        return {"ok": False,
+                "block_reasons": ["ambiguous_multiple_eligible_evaluations(%d)" % len(_distinct),
+                                  "evaluation_conflict_requires_manual_resolution"],
+                "event": db_event, "evaluation_conflicts": len(_distinct) - 1}
+    matched = matches[0]
     try:
         label = ps.get_multitarget_label(matched.get("label_id"))
     except Exception:
@@ -893,9 +902,8 @@ def _resolve_server_event(event_or_id):
     server_event["label_id"] = matched.get("label_id")
     server_event["evidence_fingerprint"] = matched.get("evidence_fingerprint")
     res = {"ok": True, "event": server_event, "db_event": db_event, "evaluation": matched, "label": label,
-           "evidence_fingerprint": matched.get("evidence_fingerprint"), "block_reasons": []}
-    if conflict:
-        res["evaluation_conflicts"] = conflict
+           "evidence_fingerprint": matched.get("evidence_fingerprint"), "block_reasons": [],
+           "evaluation_unique": True, "evaluation_candidates": len(matches)}
     return res
 
 
