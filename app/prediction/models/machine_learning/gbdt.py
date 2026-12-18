@@ -94,10 +94,27 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
     try:
         # P2-06：rolling_refit —— 复用调用方按训练截止日缓存的模型，避免每个预测日重训
         if precomputed is not None:
+            # P0-07（15.1）：precomputed 可为 {"models":..,"manifest":..} 捆绑，携带真实训练元数据
+            _pm = precomputed
+            _pman = None
+            if isinstance(precomputed, dict) and precomputed.get("models") is not None:
+                _pm = precomputed.get("models")
+                _pman = precomputed.get("manifest") or {}
             _, _, xpred, cur_close = _xy(df)
-            targets, qmeta = _predict_targets(precomputed, xpred, cur_close)
-            return {"available": True, "targets": targets, "source": "rolling_refit",
-                    "quantile_check": qmeta}
+            targets, qmeta = _predict_targets(_pm, xpred, cur_close)
+            out = {"available": True, "targets": targets, "source": "rolling_refit",
+                   "quantile_check": qmeta}
+            if _pman:
+                out.update({
+                    "training_cutoff": _pman.get("training_cutoff"),
+                    "training_data_available_at": _pman.get("training_data_available_at"),
+                    "training_dataset_fingerprint": (_pman.get("dataset_fingerprint")
+                                                     or _pman.get("matrix_fingerprint")),
+                    "feature_schema_version": _pman.get("feature_schema_version"),
+                    "dependency_versions": _pman.get("dependency_versions"),
+                    "model_version": _pman.get("model_version"),
+                })
+            return out
         if no_training:
             return {"available": False, "error": "%s 模型未训练，当前回测日未使用可用缓存" % kind,
                     "low_confidence": True}
@@ -109,6 +126,7 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
         models = None
         source = "train"
         n_train = None
+        _manifest = None
         if use_cache and code:
             models = persistence.load_bundle(code, kind, fp, dasof)
             if models is not None:
@@ -120,8 +138,9 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
                     _r = _mt.ModelArtifactRegistry(purpose="production").load(code, kind)
                     if _r is not None:
                         models = _r[0]
+                        _manifest = _r[1] or {}
                         source = "multitarget_artifact"
-                        n_train = (_r[1] or {}).get("training_sample_count")
+                        n_train = _manifest.get("training_sample_count")
                 except Exception:
                     pass
         if models is None:
@@ -132,7 +151,14 @@ def _run(df, kind, code=None, use_cache=False, precomputed=None, no_training=Fal
             _, _, xpred, cur_close = _xy(df)
         targets, qmeta = _predict_targets(models, xpred, cur_close)
         return {"available": True, "targets": targets, "n_train": n_train,
-                "quantile_check": qmeta, "source": source}
+                "quantile_check": qmeta, "source": source,
+                # P0-01：从真实持久化产物 manifest 带出训练元数据（供 runner 登记溯源）
+                "training_cutoff": (_manifest or {}).get("training_cutoff"),
+                "training_data_available_at": (_manifest or {}).get("training_data_available_at"),
+                "training_dataset_fingerprint": ((_manifest or {}).get("dataset_fingerprint")
+                                                 or (_manifest or {}).get("matrix_fingerprint")),
+                "feature_schema_version": (_manifest or {}).get("feature_schema_version"),
+                "dependency_versions": (_manifest or {}).get("dependency_versions")}
     except QuantileCrossError as e:
         return {"available": False, "error": str(e), "low_confidence": True}
     except Exception as e:

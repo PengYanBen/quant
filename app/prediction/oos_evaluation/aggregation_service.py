@@ -43,6 +43,12 @@ def aggregate(symbol=None, horizon=None, model_name=None, model_version=None,
         "coverage_80": _mean([r.get("coverage_80") for r in recs]),
         "coverage_50": _mean([r.get("coverage_50") for r in recs]),
         "interval_width_80": _mean([r.get("interval_width_80") for r in recs]),
+        "high_coverage_80": _mean([r.get("high_coverage_80") for r in recs]),
+        "low_coverage_80": _mean([r.get("low_coverage_80") for r in recs]),
+        "close_coverage_80": _mean([r.get("close_coverage_80") for r in recs]),
+        "high_interval_width_80": _mean([r.get("high_interval_width_80") for r in recs]),
+        "low_interval_width_80": _mean([r.get("low_interval_width_80") for r in recs]),
+        "close_interval_width_80": _mean([r.get("close_interval_width_80") for r in recs]),
         "endpoint_return": _mean([r.get("endpoint_return") for r in recs]),
         "executable_return": _mean([r.get("executable_return") for r in recs]),
         "calculation_version": (recs[0].get("calculation_version") if recs else None),
@@ -60,7 +66,7 @@ def aggregate(symbol=None, horizon=None, model_name=None, model_version=None,
     }
 
 
-def aggregate_grouped(group_by=("horizon", "model_name", "model_version", "feature_version"),
+def aggregate_grouped(group_by=("symbol", "horizon", "model_name", "model_version", "feature_version", "calibration_version"),
                       min_samples=DEFAULT_MIN_SAMPLES, include_fixtures=False):
     recs = repository.list_evaluations(eligibility_status=schemas.ELIGIBLE,
                                        include_fixtures=include_fixtures)

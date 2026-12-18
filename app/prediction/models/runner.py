@@ -18,6 +18,7 @@ from .. import trading_rules, security_status
 from .. import config as pconfig
 from .. import timeutil
 from .. import prediction_events as _pe
+from .. import event_status
 
 
 def _validate_finalized(targets: dict):
@@ -131,6 +132,73 @@ def run_all_models(df, code, mc_sims=None, trade_date=None, status=None, name=No
 
 
 
+def _hash_json(x):
+    import hashlib, json
+    try:
+        return hashlib.sha256(json.dumps(x, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    except Exception:
+        return "na"
+
+
+def _register_model_artifact(mkey, m, mv, ctx, component_ids=None):
+    """P0-02：为可用模型登记服务端产物溯源（best-effort，失败不阻断预测）。
+
+    统计基准：algorithm_version + parameters_hash（无训练截止，不臆造）。
+    Ensemble：component_artifact_ids + weights_version。
+    ML：parameters_hash + deps；训练溯源在预测路径未知 → 留空（validator 会 BLOCKED，诚实）。
+    """
+    try:
+        from .. import model_artifact_registry as _mar
+        from . import persistence as _p
+        fv = ctx.get("feature_version") or _p.feature_version()
+        try:
+            from .. import feature_engineering as _fe
+            fsv = getattr(_fe, "FEATURE_SCHEMA_VERSION", None)
+        except Exception:
+            fsv = None
+        base = dict(model_name=mkey, model_version=str(mv or "unknown"),
+                    artifact_purpose="production", feature_version=fv, feature_schema_version=fsv,
+                    status="active")
+        if mkey == "statistical_mc":
+            base.update(model_family="STATISTICAL", model_type="STATISTICAL",
+                        provenance_policy="statistical_input_snapshot",
+                        algorithm_version="statistical_mc_v1",
+                        parameters_hash="statistical_mc_params_v1",
+                        dependency_versions=_p._deps_versions())
+        elif mkey == "ensemble":
+            comp = component_ids or {}
+            if len(comp) < 3:
+                return None  # 组件未齐 → 不生成看似有效的 Ensemble 产物
+            base.update(model_family="ENSEMBLE", model_type="ENSEMBLE",
+                        provenance_policy="require_components",
+                        algorithm_version="ensemble_static_v1",
+                        component_artifact_ids=comp,
+                        weights_version=(m.get("weights_version") or "static_weights_v1"),
+                        weights_hash=_hash_json(m.get("weights") or "static"),
+                        ensemble_algorithm_version="ensemble_static_v1",
+                        parameters_hash=_hash_json(m.get("weights") or "static"))
+        else:
+            # P0-01：ML 从真实训练记录/manifest 带出训练元数据（缺失即 None → 正式 OOS 会被阻断，诚实）
+            base.update(model_family="ML", model_type="ML", provenance_policy="require_training",
+                        parameters_hash=_hash_json(_p._ml_hyperparams()),
+                        dependency_versions=_p._deps_versions(),
+                        feature_version=(m.get("feature_version") or fv),
+                        training_cutoff=m.get("training_cutoff"),
+                        training_dataset_fingerprint=m.get("training_dataset_fingerprint"),
+                        training_data_available_at=m.get("training_data_available_at"))
+        _reg = _mar.register_artifact(**base)
+        # P0-01：登记成功后立即从数据库重读并核验（best-effort）
+        try:
+            _rb = _mar.get_artifact(_reg.get("model_artifact_id"))
+            if _rb:
+                _reg = _rb
+        except Exception:
+            pass
+        return _reg
+    except Exception:
+        return None
+
+
 def _record_events(out, code, ctx, started):
     """P0-03：真实推理后为每个可用模型创建预测事件（绑定额定快照与真实时间）。
     ctx 需提供 input_data_snapshot_id / feature_snapshot_id / feature_available_at 及 PIT 证据；
@@ -152,6 +220,7 @@ def _record_events(out, code, ctx, started):
     }
     _mv_map = dict(ctx.get("model_versions") or {})
     _cal_map = dict(ctx.get("calibration_versions") or {})
+    _art_ids = {}
     for mkey in ("statistical_mc", "lightgbm", "xgboost", "ensemble"):
         m = out.get(mkey)
         if not (isinstance(m, dict) and m.get("available")):
@@ -162,6 +231,15 @@ def _record_events(out, code, ctx, started):
               or getattr(pconfig, "PREDICTION_MODEL_VERSION", None) or "unknown")
         cal_v = _cal_map.get(mkey) or m.get("calibration_version") or ctx.get("calibration_version")
         dist = m.get("targets")   # 真实模型预测分布（P10..P90 × high/low/close）
+        # P0-02：登记服务端模型产物溯源并绑定 model_artifact_id（best-effort，失败不阻断）
+        _art = _register_model_artifact(mkey, m, mv, ctx,
+                                        component_ids=(_art_ids if mkey == "ensemble" else None))
+        if _art and _art.get("model_artifact_id"):
+            _art_ids[mkey] = _art["model_artifact_id"]
+        # P1-02：登记审计字段持久化到事件（失败不阻断预测，但缺 artifact_id 会阻断正式 OOS）
+        _reg_status = "registered" if (_art and _art.get("model_artifact_id")) else "failed"
+        _reg_error = None if _reg_status == "registered" else "artifact_registration_failed"
+        _reg_attempted_at = timeutil.now_iso()
         try:
             ev = _pe.create_prediction_event(
                 symbol=code, horizon=horizon,
@@ -171,12 +249,20 @@ def _record_events(out, code, ctx, started):
                 feature_snapshot_id=ctx.get("feature_snapshot_id"),
                 model_name=mkey, model_version=mv,
                 feature_version=ctx.get("feature_version"), calibration_version=cal_v,
-                prediction_cutoff=ctx.get("prediction_cutoff"), prediction_status="produced",
+                prediction_cutoff=ctx.get("prediction_cutoff"), prediction_status=event_status.DEFAULT_PRODUCED_STATUS,
                 pit_evidence=evidence, prediction_snapshot_id=ctx.get("prediction_snapshot_id"),
-                pred_distribution=dist)
+                pred_distribution=dist,
+                model_artifact_id=(_art.get("model_artifact_id") if _art else None),
+                artifact_registration_status=_reg_status,
+                artifact_registration_error=_reg_error,
+                registration_attempted_at=_reg_attempted_at)
             created.append({"model": mkey, "prediction_event_id": ev["prediction_event_id"],
                             "pit_status": ev["pit_status"], "model_version": mv,
-                            "has_distribution": bool(dist)})
+                            "has_distribution": bool(dist),
+                            "model_artifact_id": (_art.get("model_artifact_id") if _art else None),
+                            "artifact_registration_status": _reg_status,
+                            "artifact_registration_error": _reg_error,
+                            "registration_attempted_at": _reg_attempted_at})
         except Exception as e:  # noqa
             created.append({"model": mkey, "error": "%s: %s" % (type(e).__name__, str(e)[:200])})
     return created

@@ -94,6 +94,8 @@ def init_phase1_tables() -> None:
             entry_price REAL, exit_price REAL, holding_days INTEGER, transaction_cost REAL,
             executable_return REAL, stop_loss_triggered INTEGER, take_profit_triggered INTEGER,
             path_max_return_from_entry REAL, path_min_return_from_entry REAL, calculation_rule_version TEXT,
+            vendor_published_at TEXT, label_observed_at TEXT, label_availability_source TEXT,
+            content_hash TEXT, evidence_verification_status TEXT,
             created_at REAL,
             UNIQUE(symbol, anchor_date, horizon, price_data_version, calculation_version))""")
         # P0-04（增量10）：Vendor Vintage 证据关联列（provider/dataset/data_vintage_id/vendor_evidence_id）
@@ -106,6 +108,9 @@ def init_phase1_tables() -> None:
             ("stop_loss_triggered", "INTEGER"), ("take_profit_triggered", "INTEGER"),
             ("path_max_return_from_entry", "REAL"), ("path_min_return_from_entry", "REAL"),
             ("calculation_rule_version", "TEXT"),
+            ("vendor_published_at", "TEXT"), ("label_observed_at", "TEXT"),
+            ("label_availability_source", "TEXT"), ("content_hash", "TEXT"),
+            ("evidence_verification_status", "TEXT"),
         ])
         c.execute("CREATE INDEX IF NOT EXISTS idx_mtl_sym ON multitarget_labels(symbol, horizon, anchor_date)")
         c.execute("""CREATE TABLE IF NOT EXISTS calendar_versions(
@@ -416,10 +421,10 @@ def save_data_snapshot_metadata(symbol, source, adjust, data_asof, fingerprint, 
                                 content_hash=None, row_count=None, date_min=None, date_max=None,
                                 schema_version=None, fetched_at=None, content_json=None,
                                 source_version=None, adjust_method=None,
-                                adjust_factor_version=None) -> str:
+                                adjust_factor_version=None, snapshot_id=None) -> str:
     """落库不可变行情快照（Gate C P1-04：保存完整 OHLCV 内容 + 全精度 hash）。"""
     _ensure()
-    sid = _det_id(["dsm", symbol, source, adjust, data_asof, fingerprint, content_hash])
+    sid = snapshot_id or _det_id(["dsm", symbol, source, adjust, data_asof, fingerprint, content_hash])
     with _lock, _conn() as c:
         c.execute("INSERT OR IGNORE INTO data_snapshot_metadata(snapshot_id,symbol,source,adjust,data_asof,"
                   "fingerprint,created,content_hash,row_count,date_min,date_max,schema_version,fetched_at,"
@@ -843,7 +848,9 @@ MTL_COLS = ["label_id", "symbol", "anchor_date", "horizon", "target_date", "anch
             "reference_return_from_anchor_close", "executable_return_from_next_open",
             "entry_price", "exit_price", "holding_days", "transaction_cost",
             "executable_return", "stop_loss_triggered", "take_profit_triggered",
-            "path_max_return_from_entry", "path_min_return_from_entry", "calculation_rule_version"]
+            "path_max_return_from_entry", "path_min_return_from_entry", "calculation_rule_version",
+            "vendor_published_at", "label_observed_at", "label_availability_source",
+            "content_hash", "evidence_verification_status"]
 
 
 def save_multitarget_labels(labels) -> dict:
@@ -877,7 +884,10 @@ def save_multitarget_labels(labels) -> dict:
                      (None if l.get("stop_loss_triggered") is None else int(bool(l.get("stop_loss_triggered")))),
                      (None if l.get("take_profit_triggered") is None else int(bool(l.get("take_profit_triggered")))),
                      l.get("path_max_return_from_entry"), l.get("path_min_return_from_entry"),
-                     l.get("calculation_rule_version")))
+                     l.get("calculation_rule_version"),
+                     l.get("vendor_published_at"), l.get("label_observed_at"),
+                     l.get("label_availability_source"), l.get("content_hash"),
+                     l.get("evidence_verification_status")))
                 if cur.rowcount == 1:
                     counts["inserted_count"] += 1
                 else:
@@ -887,7 +897,7 @@ def save_multitarget_labels(labels) -> dict:
     return counts
 
 
-def list_multitarget_labels(symbol=None, horizon=None, status=None, limit=200000) -> list:
+def list_multitarget_labels(symbol=None, horizon=None, status=None, limit=200000, offset=0) -> list:
     _ensure()
     where, args = [], []
     if symbol:
@@ -897,10 +907,11 @@ def list_multitarget_labels(symbol=None, horizon=None, status=None, limit=200000
     if status:
         where.append("label_status=?"); args.append(str(status))
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    sql = ("SELECT %s FROM multitarget_labels%s ORDER BY symbol, anchor_date, horizon LIMIT ? OFFSET ?"
+           % (",".join(MTL_COLS), wsql))
     with _lock, _conn() as c:
-        rows = c.execute("SELECT %s FROM multitarget_labels%s ORDER BY symbol, anchor_date, horizon"
-                         % (",".join(MTL_COLS), wsql), args).fetchall()
-    return [dict(zip(MTL_COLS, r)) for r in rows[:int(limit)]]
+        rows = c.execute(sql, args + [int(limit), int(offset)]).fetchall()
+    return [dict(zip(MTL_COLS, r)) for r in rows]
 
 
 def get_multitarget_label(label_id):
