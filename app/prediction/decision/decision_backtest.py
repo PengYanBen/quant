@@ -488,18 +488,21 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
     budget = init_cap * pf
     valid = [t for t in trades if t.get("net_pnl") is not None
              and t.get("entry_date") and t.get("exit_date")]
-    # P0-03 boundary：已成交但未平仓的交易不得被静默排除，须进入账户持仓并阻断"完美对账"
+    # P0-03 boundary：已成交但【未平仓】的交易不得被静默排除，须真正进入账户持仓与每日净值
+    #   （BUY 扣实际现金 → 剩余股数进入 active → 每日收盘盯市 → 未实现盈亏计入每日净值；
+    #    无可靠收盘价则标记估值缺失 valuation_gaps 并阻断完整对账；不伪造 exit_date / net_pnl / 卖出现金流）。
     _open_trades = [t for t in trades if t.get("filled") and int(t.get("shares") or 0) > 0
                     and t.get("entry_date") and (t.get("net_pnl") is None or not t.get("exit_date"))]
-    if not valid:
+    _sim_trades = valid + _open_trades
+    if not _sim_trades:
         out.update({"final_equity": round(init_cap, 2), "net_profit": 0.0, "net_return": 0.0,
                     "max_drawdown_pct": None, "max_drawdown_abs": None,
                     "realized_max_drawdown_abs": None, "unrealized_max_drawdown_abs": None,
                     "trades_taken": 0, "trades_skipped_insufficient_cash": 0,
-                    "max_concurrent_positions": 0, "reconciled": (len(_open_trades) == 0),
-                    "open_positions_unsettled": len(_open_trades), "ledger": [],
-                    "daily_equity": [],
-                    "note": ("open_positions_unsettled" if _open_trades else "no_valid_dated_trades")})
+                    "max_concurrent_positions": 0, "reconciled": True,
+                    "ledger_integrity": True, "sell_anomalies": [], "valuation_gaps": [],
+                    "open_positions_unsettled": 0, "open_positions_end": 0,
+                    "ledger": [], "daily_equity": [], "note": "no_simulatable_trades"})
         return out
 
     trade_ids = {}
@@ -510,15 +513,16 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
             trade_ids[k] = "T%04d" % (len(trade_ids) + 1)
         return trade_ids[k]
 
-    # 为每笔交易构建「逐笔事件计划」
+    # 为每笔交易构建「逐笔事件计划」（含已平仓 valid 与未平仓 _open_trades）
     schedules = []
-    for t in valid:
+    for t in _sim_trades:
         tid = _tid(t)
+        _is_open = (t.get("net_pnl") is None) or (not t.get("exit_date"))
         buy_cost = t.get("invested_cash")
         buy_cost = float(buy_cost) if buy_cost is not None else float(budget)  # 无实际值->assumed budget
         buy_shares = int(t.get("shares") or 0)
         entry_date = str(t["entry_date"])
-        exit_date = str(t["exit_date"])
+        exit_date = str(t["exit_date"]) if t.get("exit_date") else entry_date
         marks = {}
         for mk in (t.get("daily_marks") or []):
             if mk.get("date") is not None and _num(mk.get("close")) is not None:
@@ -536,7 +540,7 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
                 else:
                     sells.append((str(e.get("date") or exit_date), int(e.get("shares") or 0),
                                   float(e.get("net_proceeds") or 0.0), e.get("reason"), e.get("price")))
-        else:
+        elif not _is_open:
             batches = [b for b in (t.get("batches") or []) if b.get("net_proceeds") is not None]
             if batches:
                 # 分批卖出：使用真实成交日 / 股数 / 净卖出金额
@@ -551,8 +555,9 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
                 sells.append((exit_date, buy_shares, buy_cost + npnl,
                               t.get("primary_exit_reason") or t.get("reason") or "time_exit",
                               t.get("exit_price")))
+        # 未平仓交易：sells 保持为空（不得伪造 exit_date / net_pnl / 卖出现金流）
         schedules.append({"t": t, "tid": tid, "buy_cost": buy_cost, "buy_shares": buy_shares,
-                          "entry_date": entry_date, "sells": sells, "marks": marks})
+                          "entry_date": entry_date, "sells": sells, "marks": marks, "is_open": _is_open})
 
     all_dates = set()
     for s in schedules:
@@ -574,6 +579,8 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
     taken_tids = set()
     daily_equity, ledger = [], []
     sell_anomalies = []
+    valuation_gaps = []
+    ledger_integrity = True
     peak_acct = init_cap
     mdd_acct_abs = mdd_acct_pct = 0.0
     peak_unreal = init_cap
@@ -609,12 +616,21 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
             if _sh <= 0:
                 sell_anomalies.append({"trade_id": s["tid"], "date": sd,
                                        "reason": "non_positive_sell_shares", "shares": _sh})
+                ledger_integrity = False
                 continue
             _rem_before = int(st["remaining"])
             if _sh > _rem_before:
+                # P0-03 超卖：整笔 SELL 拒绝入账 —— 绝不裁剪股数后仍按原始超卖收入增加现金。
+                #   不增加现金、不减少持仓（持仓保持原状，仍计入未平仓），标记账本完整性失败与不可对账。
                 sell_anomalies.append({"trade_id": s["tid"], "date": sd, "reason": "oversell",
-                                       "sell_shares": _sh, "remaining": _rem_before})
-                _sh = _rem_before
+                                       "sell_shares": _sh, "remaining": _rem_before,
+                                       "action": "sell_rejected"})
+                ledger_integrity = False
+                ledger.append({"trade_id": s["tid"], "date": sd, "type": "SELL_REJECTED",
+                               "shares": _sh, "reason": "oversell",
+                               "rejected_net_proceeds": round(float(net_proceeds), 4),
+                               "remaining_shares": int(st["remaining"])})
+                continue
             st["remaining"] = _rem_before - _sh
             cash += float(net_proceeds)
             ledger.append({"trade_id": s["tid"], "date": sd, "type": "SELL",
@@ -679,11 +695,16 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
         rpeak = max(rpeak, eqr)
         realized_mdd = max(realized_mdd, rpeak - eqr)
 
+    # P0-03：未平仓且全程缺少可靠收盘价 → 估值缺失，阻断完整净值验证（不静默忽略仓位）
+    for _tid_gap, _st_gap in active.items():
+        if _st_gap["s"].get("is_open") and int(_st_gap["s"].get("buy_shares") or 0) > 0 \
+                and _st_gap.get("last_close") is None:
+            valuation_gaps.append({"trade_id": _tid_gap, "reason": "missing_close_for_open_position"})
     final_equity = daily_equity[-1]["equity"] if daily_equity else init_cap
     taken_pnl = sum(float(t["net_pnl"]) for t in valid if _tid(t) in taken_tids)
     expected_final = init_cap + taken_pnl
     reconciled = abs(final_equity - expected_final) < 1e-4
-    if _open_trades or sell_anomalies:
+    if _open_trades or sell_anomalies or valuation_gaps or not ledger_integrity or active:
         reconciled = False
 
     out.update({"final_equity": round(final_equity, 2),
@@ -696,10 +717,13 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
                 "max_concurrent_positions": max_conc,
                 "reconciled": reconciled, "expected_final_equity": round(expected_final, 2),
                 "final_cash": round(cash, 2), "open_positions_end": len(active),
-                "sell_anomalies": sell_anomalies, "open_positions_unsettled": len(_open_trades),
+                "ledger_integrity": ledger_integrity,
+                "sell_anomalies": sell_anomalies, "valuation_gaps": valuation_gaps,
+                "open_positions_unsettled": len(_open_trades),
                 "daily_equity": daily_equity,
                 "ledger": ledger,
-                "note": "逐笔 BUY/SELL 事件账本；分批卖出按成交日结算；净值按收盘整仓盯市(ESTIMATE)"})
+                "note": ("逐笔 BUY/SELL 事件账本；超卖整笔拒绝(不虚增现金)；未平仓按收盘盯市计入净值(ESTIMATE)；"
+                         "估值缺失/异常→reconciled=False")})
     return out
 
 
