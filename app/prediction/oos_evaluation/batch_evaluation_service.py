@@ -138,7 +138,7 @@ def _empty_result(batch_id, status, error=None, processed_pairs=None):
 def _run_batch_evaluation_impl(symbols=None, horizons=None,
                                evaluator_version=schemas.EVALUATOR_VERSION,
                                calculation_version=schemas.CALCULATION_VERSION,
-                               fixture_mode=False, model_info_resolver=None,
+                               fixture_mode=None, model_info_resolver=None,
                                max_pairs=200000, page_size=5000, checkpoint=None,
                                batch_id=None, resume=False):
     started_real = time.time()
@@ -160,9 +160,38 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
             return _empty_result(batch_id, "version_mismatch",
                                  "calculation_version_mismatch(%s!=%s)" % (prog.get("calculation_version"), calculation_version),
                                  sorted((checkpoint or {}).get("processed_pairs") or []))
+        # P0-06：恢复前核对 configuration_fingerprint 覆盖的关键配置（symbols/horizons/fixture_mode）。
+        #   若显式提供了与原批次不同的配置 → version_mismatch（不得覆盖原配置、不得继续执行）；
+        #   未显式提供的项则继承原批次配置（保证按原策略续跑）。原 config_json 始终保留不覆盖。
+        _stored_cfg = None
+        try:
+            _raw_cfg = repository.get_batch_config(batch_id)
+            _stored_cfg = json.loads(_raw_cfg) if _raw_cfg else None
+        except Exception:
+            _stored_cfg = None
+        if _stored_cfg is not None:
+            _st_symbols = sorted([str(x) for x in (_stored_cfg.get("symbols") or [])])
+            _st_horizons = sorted([str(x) for x in (_stored_cfg.get("horizons") or [])])
+            _st_fixture = bool(_stored_cfg.get("fixture_mode"))
+            if symbols is not None and sorted([str(x) for x in symbols]) != _st_symbols:
+                return _empty_result(batch_id, "version_mismatch", "symbols_mismatch",
+                                     sorted((checkpoint or {}).get("processed_pairs") or []))
+            if horizons is not None and sorted([str(x) for x in horizons]) != _st_horizons:
+                return _empty_result(batch_id, "version_mismatch", "horizons_mismatch",
+                                     sorted((checkpoint or {}).get("processed_pairs") or []))
+            if fixture_mode is not None and bool(fixture_mode) != _st_fixture:
+                return _empty_result(batch_id, "version_mismatch", "fixture_mode_mismatch",
+                                     sorted((checkpoint or {}).get("processed_pairs") or []))
+            if symbols is None:
+                symbols = _st_symbols or None
+            if horizons is None:
+                horizons = _st_horizons or None
+            fixture_mode = _st_fixture
         prior_cp = repository.get_checkpoints(batch_id)
         prior_next_cursor = prog.get("next_cursor")
 
+    if fixture_mode is None:
+        fixture_mode = False
     counts = {"discovered": 0, "processed": 0, "eligible": 0, "blocked": 0,
               "rejected": 0, "failed": 0, "resolver_errors": 0, "skipped_resumed": 0}
     cfg_fp = _cfg_fp(symbols, horizons, evaluator_version, calculation_version, fixture_mode)
@@ -175,6 +204,17 @@ def _run_batch_evaluation_impl(symbols=None, horizons=None,
         "updated_at": started_iso, "total_count": None, "processed_count": 0,
         "failed_count": 0, "blocked_count": 0,
         "next_cursor": prior_next_cursor if not new_batch else None, "last_error": None, "is_partial": 0})
+
+    if new_batch:
+        try:
+            repository.set_batch_config(batch_id, json.dumps({
+                "symbols": sorted([str(x) for x in (symbols or [])]),
+                "horizons": sorted([str(x) for x in (horizons or [])]),
+                "fixture_mode": bool(fixture_mode),
+                "max_pairs": int(max_pairs), "page_size": int(page_size),
+                "sort_version": "v1"}, sort_keys=True))
+        except Exception:
+            pass
 
     try:
         pairs_all = discover_pairs(symbols=symbols, horizons=horizons,

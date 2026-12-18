@@ -79,6 +79,7 @@ def init_oos_tables():
                 ("updated_at", "TEXT"), ("total_count", "INTEGER"), ("processed_count", "INTEGER"),
                 ("failed_count", "INTEGER"), ("blocked_count", "INTEGER"),
                 ("next_cursor", "TEXT"), ("last_error", "TEXT"), ("is_partial", "INTEGER"),
+                ("config_json", "TEXT"),
             ])
             # 增量15.4 P0-06：逐对(prediction_event_id,label_id)数据库断点
             c.execute("""CREATE TABLE IF NOT EXISTS oos_eval_batch_checkpoints(
@@ -264,6 +265,32 @@ def get_batch_progress(batch_id: str):
         finally:
             c.close()
     return dict(zip(_BATCH_RUN_COLS, r)) if r else None
+
+
+def set_batch_config(batch_id: str, config_json) -> None:
+    """P0-06：写入/保留批次配置快照（symbols/horizons/fixture_mode 等），供恢复时核对与继承。"""
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            c.execute("UPDATE oos_eval_batch_runs SET config_json=? WHERE batch_id=?",
+                      (config_json, batch_id))
+            c.commit()
+        finally:
+            c.close()
+
+
+def get_batch_config(batch_id: str):
+    """P0-06：读取批次配置快照 JSON 字符串（不存在返回 None）。"""
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            r = c.execute("SELECT config_json FROM oos_eval_batch_runs WHERE batch_id=?",
+                          (batch_id,)).fetchone()
+        finally:
+            c.close()
+    return r[0] if r else None
 
 
 def upsert_checkpoint(rec: dict) -> dict:
