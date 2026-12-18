@@ -846,7 +846,29 @@ def _resolve_server_event(event_or_id):
     return res
 
 
-def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_status, allow_ok, excluded):
+
+_REQUIRED_EVIDENCE_FIELDS = ("evaluation_id", "label_id", "model_artifact_id", "pred_distribution",
+                              "anchor_close", "label_snapshot_id", "label_content_hash",
+                              "ohlc_snapshot_id", "ohlc_content_hash", "provider",
+                              "data_vintage_id", "adjustment_version")
+
+
+def _required_evidence_missing(ev):
+    """P0-04：正式回测事件必须具备的、经服务端读取/校验的证据字段；返回缺失项列表。"""
+    miss = []
+    for k in _REQUIRED_EVIDENCE_FIELDS:
+        v = ev.get(k)
+        if v is None:
+            miss.append(k)
+        elif isinstance(v, str) and not v.strip():
+            miss.append(k)
+        elif isinstance(v, (list, dict)) and len(v) == 0:
+            miss.append(k)
+    return miss
+
+
+def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_status, allow_ok, excluded,
+                  require_full_evidence=False):
     params = dict(params or {})
     init_cap = float(params.get("initial_capital", params.get("capital", 100000.0)))
     pos_frac = float(params.get("position_fraction", 1.0))
@@ -878,6 +900,16 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
         formal_block.append("account_not_reconciled")
     if not fp or len(str(fp)) != 32:
         formal_block.append("evidence_fingerprint_invalid")
+    # P0-04 boundary：正式路径必须具备完整必需证据字段，缺失则不得 evidence_fingerprint_valid=true
+    evidence_completeness = []
+    if require_full_evidence:
+        for ev in events:
+            miss = _required_evidence_missing(ev)
+            if miss:
+                evidence_completeness.append({"prediction_event_id": ev.get("prediction_event_id"),
+                                              "missing": miss})
+        if evidence_completeness:
+            formal_block.append("evidence_required_fields_missing")
     formal_ok = (len(formal_block) == 0)
     # P0-07：统一状态语义 —— BLOCKED / INSUFFICIENT / FIXTURE_ONLY / ESTIMATE / VALIDATED。
     #   不再并用 status=OK 与 formal_status=VALIDATED_ESTIMATE（含义不清）。证据门禁通过但净值仅按日线 OHLC
@@ -903,7 +935,9 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
             "unfilled": metrics["unfilled_count"], "valid_pnl": valid,
             "excluded_non_eligible": excluded,
             "sample_ids": [t.get("prediction_event_id") for t in trades],
-            "evidence_fingerprint": fp, "evidence_fingerprint_valid": bool(fp and len(str(fp)) == 32),
+            "evidence_fingerprint": fp,
+            "evidence_fingerprint_valid": (bool(fp and len(str(fp)) == 32) and not evidence_completeness),
+            "evidence_completeness": evidence_completeness,
             "calculation_version": CALC_VERSION,
             "metrics": metrics, "account": account, "trades": trades, "assumptions": ASSUMPTIONS}
 
@@ -936,6 +970,16 @@ def run_decision_backtest(events, bars_provider=None, cost_cfg=None, params=None
             continue
         eid = se["prediction_event_id"]
         bars_by_id[eid] = bars
+        _oev = ores.get("evidence") or {}
+        # P0-04 boundary：把服务端读取/校验的必需证据字段绑定到事件，供完整性 fail-closed 校验
+        se["label_snapshot_id"] = label.get("snapshot_id")
+        se["label_content_hash"] = label.get("content_hash")
+        se["ohlc_snapshot_id"] = _oev.get("snapshot_id")
+        se["ohlc_content_hash"] = _oev.get("content_hash")
+        se["provider"] = _oev.get("provider")
+        se["data_vintage_id"] = _oev.get("data_vintage_id")
+        se["adjustment_version"] = _oev.get("adjustment_version")
+        se["training_manifest_fingerprint"] = (res.get("evaluation") or {}).get("training_dataset_fingerprint")
         server_events.append(se)
         used.append({"prediction_event_id": eid, "evaluation_id": se.get("evaluation_id"),
                      "label_id": se.get("label_id"), "evidence_fingerprint": se.get("evidence_fingerprint"),
@@ -947,7 +991,7 @@ def run_decision_backtest(events, bars_provider=None, cost_cfg=None, params=None
                 "data_status": "REAL", "calculation_version": CALC_VERSION, "assumptions": ASSUMPTIONS}
     bp = lambda ev: bars_by_id.get(ev.get("prediction_event_id"), [])
     out = _run_backtest(server_events, bp, cost_cfg, params, min_samples,
-                        data_status="REAL", allow_ok=True, excluded=excluded)
+                        data_status="REAL", allow_ok=True, excluded=excluded, require_full_evidence=True)
     out["used_evidence"] = used
     out["excluded_reasons"] = excluded_reasons
     return out
