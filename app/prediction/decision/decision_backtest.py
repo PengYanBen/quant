@@ -674,11 +674,63 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
     return out
 
 
-def _evidence_fp(events, data_status):
+def _canonical_hash(obj):
     try:
-        ids = sorted(str(e.get("prediction_event_id")) for e in events)
-        blob = json.dumps({"ids": ids, "data_status": data_status, "calc": CALC_VERSION}, sort_keys=True)
-        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+        return hashlib.sha256(
+            json.dumps(obj, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")).hexdigest()
+    except Exception:
+        return None
+
+
+def _bars_hash(bars):
+    """P0-04：对回测实际使用的 OHLC 行情做内容哈希（行情内容一变，指纹必变）。"""
+    try:
+        norm = [{"date": b.get("date"), "open": _num(b.get("open")), "high": _num(b.get("high")),
+                 "low": _num(b.get("low")), "close": _num(b.get("close")),
+                 "volume": _num(b.get("volume"))} for b in (bars or [])]
+        return _canonical_hash(norm)
+    except Exception:
+        return None
+
+
+def _evidence_fp(events, data_status, params=None, cost_cfg=None, bars_hashes=None):
+    """P0-04：回测证据指纹完整覆盖输入 —— 事件/评估/标签/预测分布/anchor/模型产物/training manifest/
+    标签快照与哈希/OHLC 快照与哈希/provider/data_vintage/adjustment/策略与 TP·SL 参数/持仓模式/仓位比例/
+    成本配置(CALC 版本+全部费率)/计算公式版本。使用稳定规范化序列化。"""
+    try:
+        params = dict(params or {})
+        cfg = cost_cfg or F.TradingCostConfig()
+        bars_hashes = bars_hashes or {}
+        strategy = {k: params.get(k) for k in (
+            "entry_discount", "entry_window", "holding_mode", "position_fraction",
+            "tp1_fraction", "tp1_pct", "tp2_pct", "stop_pct", "initial_capital", "capital")}
+        cost = cfg.to_dict() if hasattr(cfg, "to_dict") else {}
+        evs = []
+        for e in events:
+            eid = str(e.get("prediction_event_id"))
+            evs.append({
+                "prediction_event_id": eid,
+                "evaluation_id": e.get("evaluation_id"),
+                "label_id": e.get("label_id"),
+                "pred_distribution_hash": _canonical_hash(e.get("pred_distribution")),
+                "anchor_close": _num(e.get("anchor_close")),
+                "model_artifact_id": e.get("model_artifact_id"),
+                "training_manifest_fingerprint": e.get("training_dataset_fingerprint")
+                                                  or e.get("training_manifest_fingerprint"),
+                "label_snapshot_id": e.get("label_snapshot_id"),
+                "label_content_hash": e.get("label_content_hash"),
+                "ohlc_snapshot_id": e.get("ohlc_snapshot_id"),
+                "ohlc_content_hash": e.get("ohlc_content_hash"),
+                "provider": e.get("provider"),
+                "data_vintage_id": e.get("data_vintage_id"),
+                "adjustment_version": e.get("adjustment_version"),
+                "ohlc_bars_hash": bars_hashes.get(eid),
+            })
+        evs.sort(key=lambda x: x["prediction_event_id"])
+        payload = {"events": evs, "data_status": data_status, "strategy": strategy,
+                   "cost_config": cost, "calc_formula_version": CALC_VERSION}
+        h = _canonical_hash(payload)
+        return h[:32] if h else None
     except Exception:
         return None
 
@@ -720,9 +772,12 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
     budget = init_cap * pos_frac
     sim_params = dict(params); sim_params["capital"] = budget
     trades = []
+    bars_hashes = {}
     for ev in events:
         bars = bars_provider(ev) if callable(bars_provider) else (bars_provider or {}).get(ev.get("prediction_event_id"))
-        trades.append(simulate_trade(ev, bars or [], cost_cfg=cost_cfg, params=sim_params))
+        bars = bars or []
+        trades.append(simulate_trade(ev, bars, cost_cfg=cost_cfg, params=sim_params))
+        bars_hashes[str(ev.get("prediction_event_id"))] = _bars_hash(bars)
     metrics = compute_metrics(trades, min_samples=min_samples)
     account = simulate_account(trades, initial_capital=init_cap, position_fraction=pos_frac)
     valid = metrics["valid_pnl_count"]
@@ -740,7 +795,8 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
             "unfilled": metrics["unfilled_count"], "valid_pnl": valid,
             "excluded_non_eligible": excluded,
             "sample_ids": [t.get("prediction_event_id") for t in trades],
-            "evidence_fingerprint": _evidence_fp(events, data_status),
+            "evidence_fingerprint": _evidence_fp(events, data_status, params=params,
+                                                 cost_cfg=cost_cfg, bars_hashes=bars_hashes),
             "calculation_version": CALC_VERSION,
             "metrics": metrics, "account": account, "trades": trades, "assumptions": ASSUMPTIONS}
 
