@@ -488,13 +488,18 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
     budget = init_cap * pf
     valid = [t for t in trades if t.get("net_pnl") is not None
              and t.get("entry_date") and t.get("exit_date")]
+    # P0-03 boundary：已成交但未平仓的交易不得被静默排除，须进入账户持仓并阻断"完美对账"
+    _open_trades = [t for t in trades if t.get("filled") and int(t.get("shares") or 0) > 0
+                    and t.get("entry_date") and (t.get("net_pnl") is None or not t.get("exit_date"))]
     if not valid:
         out.update({"final_equity": round(init_cap, 2), "net_profit": 0.0, "net_return": 0.0,
                     "max_drawdown_pct": None, "max_drawdown_abs": None,
                     "realized_max_drawdown_abs": None, "unrealized_max_drawdown_abs": None,
                     "trades_taken": 0, "trades_skipped_insufficient_cash": 0,
-                    "max_concurrent_positions": 0, "reconciled": True, "ledger": [],
-                    "daily_equity": [], "note": "no_valid_dated_trades"})
+                    "max_concurrent_positions": 0, "reconciled": (len(_open_trades) == 0),
+                    "open_positions_unsettled": len(_open_trades), "ledger": [],
+                    "daily_equity": [],
+                    "note": ("open_positions_unsettled" if _open_trades else "no_valid_dated_trades")})
         return out
 
     trade_ids = {}
@@ -568,6 +573,7 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
     taken, skipped, max_conc = 0, 0, 0
     taken_tids = set()
     daily_equity, ledger = [], []
+    sell_anomalies = []
     peak_acct = init_cap
     mdd_acct_abs = mdd_acct_pct = 0.0
     peak_unreal = init_cap
@@ -589,10 +595,30 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
             if st is None:
                 continue
             (sd, shares, net_proceeds, reason, price) = sell
-            st["remaining"] = max(0, int(st["remaining"]) - int(shares))
+            _sh = int(shares)
+            _buy_sh = int(st["s"].get("buy_shares") or 0)
+            if _buy_sh <= 0:
+                # P0-03：legacy 成本整笔平仓(买入股数未知=0)，按成本平仓，不做零/负股校验
+                cash += float(net_proceeds)
+                ledger.append({"trade_id": s["tid"], "date": sd, "type": "SELL", "shares": _sh,
+                               "price": (round(float(price), 4) if price is not None else None),
+                               "net_proceeds": round(float(net_proceeds), 4), "reason": reason,
+                               "remaining_shares": 0})
+                active.pop(s["tid"], None)
+                continue
+            if _sh <= 0:
+                sell_anomalies.append({"trade_id": s["tid"], "date": sd,
+                                       "reason": "non_positive_sell_shares", "shares": _sh})
+                continue
+            _rem_before = int(st["remaining"])
+            if _sh > _rem_before:
+                sell_anomalies.append({"trade_id": s["tid"], "date": sd, "reason": "oversell",
+                                       "sell_shares": _sh, "remaining": _rem_before})
+                _sh = _rem_before
+            st["remaining"] = _rem_before - _sh
             cash += float(net_proceeds)
             ledger.append({"trade_id": s["tid"], "date": sd, "type": "SELL",
-                           "shares": int(shares),
+                           "shares": _sh,
                            "price": (round(float(price), 4) if price is not None else None),
                            "net_proceeds": round(float(net_proceeds), 4), "reason": reason,
                            "remaining_shares": int(st["remaining"])})
@@ -657,6 +683,8 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
     taken_pnl = sum(float(t["net_pnl"]) for t in valid if _tid(t) in taken_tids)
     expected_final = init_cap + taken_pnl
     reconciled = abs(final_equity - expected_final) < 1e-4
+    if _open_trades or sell_anomalies:
+        reconciled = False
 
     out.update({"final_equity": round(final_equity, 2),
                 "net_profit": round(final_equity - init_cap, 2),
@@ -668,6 +696,7 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
                 "max_concurrent_positions": max_conc,
                 "reconciled": reconciled, "expected_final_equity": round(expected_final, 2),
                 "final_cash": round(cash, 2), "open_positions_end": len(active),
+                "sell_anomalies": sell_anomalies, "open_positions_unsettled": len(_open_trades),
                 "daily_equity": daily_equity,
                 "ledger": ledger,
                 "note": "逐笔 BUY/SELL 事件账本；分批卖出按成交日结算；净值按收盘整仓盯市(ESTIMATE)"})
