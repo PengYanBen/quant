@@ -992,7 +992,7 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
         formal_block.append("account_not_reconciled")
     if not fp or len(str(fp)) != 32:
         formal_block.append("evidence_fingerprint_invalid")
-    # P0-04 boundary：正式路径必须具备完整必需证据字段，缺失则不得 evidence_fingerprint_valid=true
+    # P0-04 boundary：正式路径必须具备完整必需证据字段，缺失则不得 backtest_input_fingerprint_valid=true
     evidence_completeness = []
     if require_full_evidence:
         for ev in events:
@@ -1030,6 +1030,9 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
             "excluded_non_eligible": excluded,
             "sample_ids": [t.get("prediction_event_id") for t in trades],
             "evidence_fingerprint": fp,
+            # P0-04(15.6)：明确语义 —— 仅表示【运行指纹完整性】，不表示源证据真实/OOS样本有效/策略盈利。
+            "backtest_input_fingerprint_valid": (bool(fp and len(str(fp)) == 32) and not evidence_completeness),
+            # 兼容别名（同值）：历史字段名，语义同上，不得用于判定源证据真实性。
             "evidence_fingerprint_valid": (bool(fp and len(str(fp)) == 32) and not evidence_completeness),
             # P0-04：拆分为两个【独立】指标，二者不可混淆：
             #   (B) backtest_input_fingerprint —— 本次回测真正使用的输入(事件/分布/anchor/eval/label/模型产物/
