@@ -129,7 +129,16 @@ def test_p0_06_account_insufficient_cash_concurrency():
 
 
 def test_p0_06_drawdown_pct():
-    trades = [{"net_pnl": -10000, "net_return": -0.10, "entry_date": "2026-01-02", "exit_date": "2026-01-05"}]
+    # 15.6 P0-03A：无股数的 legacy 交易不得伪造卖出现金流，故改用真实可核实的成交(含股数/账本/盯市)，
+    #   以真实 1000 股 @100 买、@90 卖 的 -10% 亏损验证最大回撤（断言不变，仅修正不合理夹具）。
+    trades = [{"prediction_event_id": "T1", "filled": True,
+               "entry_date": "2026-01-02", "exit_date": "2026-01-05",
+               "invested_cash": 100000.0, "shares": 1000, "net_pnl": -10000.0, "net_return": -0.10,
+               "daily_marks": [{"date": "2026-01-02", "close": 100.0}, {"date": "2026-01-05", "close": 90.0}],
+               "ledger": [{"type": "BUY", "date": "2026-01-02", "shares": 1000, "price": 100.0,
+                           "net_cash_change": -100000.0, "remaining_shares": 1000},
+                          {"type": "SELL", "date": "2026-01-05", "shares": 1000, "price": 90.0,
+                           "net_proceeds": 90000.0, "reason": "time_exit", "remaining_shares": 0}]}]
     acct = bt.simulate_account(trades, initial_capital=100000, position_fraction=1.0)
     assert acct["max_drawdown_pct"] is not None and acct["max_drawdown_pct"] > 0
 

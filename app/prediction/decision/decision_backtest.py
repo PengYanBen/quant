@@ -69,6 +69,16 @@ def _num(x):
         return None
 
 
+def _days_between(d0, d1):
+    """返回 d1-d0 的天数（>=0）；无法解析返回 0。"""
+    try:
+        import datetime as _dt
+        a = _dt.date.fromisoformat(str(d0)[:10]); b = _dt.date.fromisoformat(str(d1)[:10])
+        return max(0, (b - a).days)
+    except Exception:
+        return 0
+
+
 def _quantile_points(dist):
     pts = []
     for k, p in _QT:
@@ -588,6 +598,8 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
     realized_curve = []
     rpeak = init_cap
     realized_mdd = 0.0
+    stale_valuation_days = []
+    max_mark_age = 0
 
     def _cost_basis(st):
         s = st["s"]
@@ -605,13 +617,28 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
             _sh = int(shares)
             _buy_sh = int(st["s"].get("buy_shares") or 0)
             if _buy_sh <= 0:
-                # P0-03：legacy 成本整笔平仓(买入股数未知=0)，按成本平仓，不做零/负股校验
-                cash += float(net_proceeds)
-                ledger.append({"trade_id": s["tid"], "date": sd, "type": "SELL", "shares": _sh,
-                               "price": (round(float(price), 4) if price is not None else None),
-                               "net_proceeds": round(float(net_proceeds), 4), "reason": reason,
-                               "remaining_shares": 0})
-                active.pop(s["tid"], None)
+                # P0-03(15.6)：Legacy(买入股数未知/<=0) 卖出不得仅凭 net_proceeds 直接增加现金。
+                #   必须有明确来源(legacy_source/sell_source) + settlement 类型，且成交股数>0 可核实才可入账；
+                #   否则拒绝入账、标记 legacy 异常、ledger_integrity=False（绝不绕过超卖/零股/负股校验）。
+                _lg_src = str(s["t"].get("legacy_source") or s["t"].get("sell_source") or "").strip()
+                _lg_settle = str(s["t"].get("legacy_settlement_type") or s["t"].get("settlement_type") or "").strip()
+                if _sh > 0 and _lg_src and _lg_settle:
+                    cash += float(net_proceeds)
+                    ledger.append({"trade_id": s["tid"], "date": sd, "type": "SELL", "shares": _sh,
+                                   "price": (round(float(price), 4) if price is not None else None),
+                                   "net_proceeds": round(float(net_proceeds), 4), "reason": reason,
+                                   "legacy_source": _lg_src, "settlement_type": _lg_settle,
+                                   "remaining_shares": 0})
+                    active.pop(s["tid"], None)
+                else:
+                    sell_anomalies.append({"trade_id": s["tid"], "date": sd,
+                                           "reason": "legacy_unverifiable_sell", "shares": _sh,
+                                           "has_source": bool(_lg_src), "has_settlement": bool(_lg_settle)})
+                    ledger_integrity = False
+                    ledger.append({"trade_id": s["tid"], "date": sd, "type": "SELL_REJECTED",
+                                   "shares": _sh, "reason": "legacy_unverifiable_sell",
+                                   "rejected_net_proceeds": round(float(net_proceeds), 4),
+                                   "remaining_shares": int(st.get("remaining") or 0)})
                 continue
             if _sh <= 0:
                 sell_anomalies.append({"trade_id": s["tid"], "date": sd,
@@ -644,7 +671,8 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
         for s in buys_by_date.get(d, []):
             if cash >= s["buy_cost"] - 1e-9:
                 cash -= s["buy_cost"]
-                active[s["tid"]] = {"s": s, "remaining": int(s["buy_shares"]), "last_close": None}
+                active[s["tid"]] = {"s": s, "remaining": int(s["buy_shares"]),
+                                    "last_close": None, "last_close_date": None}
                 taken += 1
                 taken_tids.add(s["tid"])
                 max_conc = max(max_conc, len(active))
@@ -659,8 +687,10 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
                 ledger.append({"trade_id": s["tid"], "date": d, "type": "SKIP",
                                "reason": "insufficient_cash_for_trade",
                                "required_cash": round(s["buy_cost"], 4), "cash_available": round(cash, 4)})
-        # 3) 每日盯市：持仓按当日收盘估值（ESTIMATE）
+        # 3) 每日盯市：持仓按当日收盘估值（ESTIMATE）。P0-03(15.6)：记录估值日期/陈旧标记/缺口天数
         mv = 0.0
+        _day_stale = False
+        _day_gap_days = 0
         for tid, st in active.items():
             s = st["s"]
             if s["buy_shares"] <= 0:
@@ -669,18 +699,32 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
             c = s["marks"].get(d)
             if c is not None:
                 st["last_close"] = c
+                st["last_close_date"] = d
             px = st["last_close"]
             if px is not None:
                 mv += st["remaining"] * float(px)
+                if st.get("last_close_date") != d:
+                    _gap = _days_between(st.get("last_close_date"), d)
+                    st["_stale"] = True; st["_gap_days"] = _gap
+                    _day_stale = True; _day_gap_days = max(_day_gap_days, _gap)
+                else:
+                    st["_stale"] = False; st["_gap_days"] = 0
             else:
-                mv += _cost_basis(st)      # 无收盘价：按成本近似
+                mv += _cost_basis(st)      # 无任何收盘价：按成本近似，标记估值缺失
+                st["_stale"] = True
+                _day_stale = True
         equity = cash + mv
         _basis_open = sum(_cost_basis(st) for st in active.values())
         _realized_today = (cash - init_cap) + _basis_open
         _unreal_today = mv - _basis_open
+        if _day_stale:
+            stale_valuation_days.append(d)
+            max_mark_age = max(max_mark_age, _day_gap_days)
         daily_equity.append({"date": d, "cash": round(cash, 2), "market_value": round(mv, 2),
                              "equity": round(equity, 2), "realized_pnl": round(_realized_today, 2),
-                             "unrealized_pnl": round(_unreal_today, 2)})
+                             "unrealized_pnl": round(_unreal_today, 2),
+                             "valuation_date": d, "stale_mark": bool(_day_stale),
+                             "mark_age_days": _day_gap_days, "valuation_gap_days": _day_gap_days})
         peak_acct = max(peak_acct, equity)
         dd = peak_acct - equity
         mdd_acct_abs = max(mdd_acct_abs, dd)
@@ -697,14 +741,19 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
 
     # P0-03：未平仓且全程缺少可靠收盘价 → 估值缺失，阻断完整净值验证（不静默忽略仓位）
     for _tid_gap, _st_gap in active.items():
-        if _st_gap["s"].get("is_open") and int(_st_gap["s"].get("buy_shares") or 0) > 0 \
-                and _st_gap.get("last_close") is None:
-            valuation_gaps.append({"trade_id": _tid_gap, "reason": "missing_close_for_open_position"})
+        if int(_st_gap["s"].get("buy_shares") or 0) > 0:
+            if _st_gap.get("last_close") is None:
+                valuation_gaps.append({"trade_id": _tid_gap, "reason": "missing_close_for_open_position"})
+            elif _st_gap.get("_stale"):
+                valuation_gaps.append({"trade_id": _tid_gap,
+                                       "reason": "stale_mark_open_position_stale_estimate"})
     final_equity = daily_equity[-1]["equity"] if daily_equity else init_cap
     taken_pnl = sum(float(t["net_pnl"]) for t in valid if _tid(t) in taken_tids)
     expected_final = init_cap + taken_pnl
     reconciled = abs(final_equity - expected_final) < 1e-4
-    if _open_trades or sell_anomalies or valuation_gaps or not ledger_integrity or active:
+    # P0-03(15.6)：存在陈旧估值（旧价冒充当日）即不可作为完整净值证据 → 不完整对账
+    if _open_trades or sell_anomalies or valuation_gaps or not ledger_integrity or active \
+            or stale_valuation_days:
         reconciled = False
 
     out.update({"final_equity": round(final_equity, 2),
@@ -719,6 +768,8 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
                 "final_cash": round(cash, 2), "open_positions_end": len(active),
                 "ledger_integrity": ledger_integrity,
                 "sell_anomalies": sell_anomalies, "valuation_gaps": valuation_gaps,
+                "stale_valuation_detected": bool(stale_valuation_days),
+                "stale_valuation_days": stale_valuation_days, "max_mark_age_days": max_mark_age,
                 "open_positions_unsettled": len(_open_trades),
                 "daily_equity": daily_equity,
                 "ledger": ledger,
