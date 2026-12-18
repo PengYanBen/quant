@@ -1000,6 +1000,17 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
             "sample_ids": [t.get("prediction_event_id") for t in trades],
             "evidence_fingerprint": fp,
             "evidence_fingerprint_valid": (bool(fp and len(str(fp)) == 32) and not evidence_completeness),
+            # P0-04：拆分为两个【独立】指标，二者不可混淆：
+            #   (B) backtest_input_fingerprint —— 本次回测真正使用的输入(事件/分布/anchor/eval/label/模型产物/
+            #       training manifest/标签&OHLC快照与内容哈希/provider/vintage/adjust/策略&TP·SL/成本/计算版本)
+            #       的稳定指纹；修改任一输入 → 必变；同一输入 → 稳定。
+            #   (A) source_evidence_verified —— 原始证据是否经【服务端重算并与存储指纹比对】通过。
+            #       运行指纹可生成 ≠ 源证据已核实；且不得仅凭哈希长度判有效。
+            #       当前 Evaluation/ModelArtifact/TrainingManifest/FeatureSnapshot 的指纹【重算】尚未实现(P0-01 遗留)，
+            #       故诚实置 False（绝不伪造为 True）。
+            "backtest_input_fingerprint": fp,
+            "evidence_fingerprint_length_valid": bool(fp and len(str(fp)) == 32),
+            "source_evidence_verified": False,
             "evidence_completeness": evidence_completeness,
             "calculation_version": CALC_VERSION,
             "metrics": metrics, "account": account, "trades": trades, "assumptions": ASSUMPTIONS}
