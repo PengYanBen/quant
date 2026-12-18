@@ -95,6 +95,15 @@ def load_verified_ohlc_for_label(label, event=None, date_from=None, date_to=None
     label_adjust = str(label.get("adjustment_version") or "")
     snap_provider = str(meta.get("source") or "")
     snap_adjust_ver = str(meta.get("adjust_factor_version") or "")
+    # P0-02(15.6)：来源字段完整性 —— Snapshot source / Label provider / Label dataset / Data Vintage 缺失即 BLOCKED
+    if not snap_provider:
+        block.append("ohlc_snapshot_source_missing")
+    if not label_provider:
+        block.append("label_provider_missing")
+    if not label_dataset:
+        block.append("label_dataset_missing")
+    if not label_vintage:
+        block.append("label_data_vintage_missing")
 
     v_evid = str(label.get("vendor_evidence_id") or "").strip()
     vv = None
@@ -124,6 +133,17 @@ def load_verified_ohlc_for_label(label, event=None, date_from=None, date_to=None
                 block.append("ohlc_vendor_dataset_mismatch")
             if label_vintage and str(vv.get("data_vintage_id") or "") != label_vintage:
                 block.append("ohlc_vendor_data_vintage_mismatch")
+            # P0-02(15.6)：Vendor Provider/Dataset 必存在；Snapshot Provider 与 Vendor Provider 必须完全一致；
+            #   Label Provider 与 Vendor Provider 必须完全一致（绝不因一侧为空而跳过）。
+            vv_provider = str(vv.get("provider") or "")
+            if not vv_provider:
+                block.append("ohlc_vendor_provider_missing")
+            if not str(vv.get("dataset") or "").strip():
+                block.append("ohlc_vendor_dataset_missing")
+            if snap_provider and vv_provider and snap_provider != vv_provider:
+                block.append("ohlc_snapshot_vs_vendor_provider_mismatch")
+            if label_provider and vv_provider and label_provider != vv_provider:
+                block.append("ohlc_label_vs_vendor_provider_mismatch")
             vadjust = str(vv.get("adjust_factor_version") or "")
             if label_adjust and vadjust and label_adjust != vadjust:
                 block.append("ohlc_vendor_adjustment_mismatch")
