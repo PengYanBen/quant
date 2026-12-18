@@ -204,6 +204,30 @@ def _net_from_batches(total_shares, entry_price, batches, cfg):
             "buy_shares": int(total_shares), "buy_price_used": round(float(entry_price), 4)}
 
 
+def _build_trade_ledger(trade_id, entry_date, fill_price, total_shares, batches, exit_window, net):
+    """P0-03：把单笔交易拆成可逐日结算的 BUY/SELL 交易事件账本（含费用/净现金流/剩余股数，可逐笔追溯）。"""
+    if not net or not net.get("buy_total_cost"):
+        return []
+    buy_total = float(net["buy_total_cost"])
+    ledger = [{"type": "BUY", "trade_id": trade_id, "date": entry_date,
+               "shares": int(total_shares), "price": round(float(fill_price), 4),
+               "amount": round(float(fill_price) * int(total_shares), 4),
+               "fees": net.get("buy_fees"), "net_cash_change": -round(buy_total, 4),
+               "remaining_shares": int(total_shares)}]
+    rem = int(total_shares)
+    for b in batches:
+        bi = b.get("bar_index")
+        d = exit_window[bi].get("date") if (isinstance(bi, int) and 0 <= bi < len(exit_window)) else None
+        s = int(b.get("shares") or 0)
+        rem -= s
+        ledger.append({"type": "SELL", "trade_id": trade_id, "date": d,
+                       "shares": s, "price": round(float(b.get("price") or 0), 4),
+                       "amount": b.get("amount"), "fees": b.get("fees"),
+                       "net_proceeds": b.get("net_proceeds"), "reason": b.get("reason"),
+                       "remaining_shares": rem})
+    return ledger
+
+
 def simulate_trade(pred_event, bars, cost_cfg=None, params=None):
     """回放单条预测 -> 分批成交/退出 -> 净收益 + 实际现金流。bars[0]=T+1（预测时点之后的日线）。"""
     params = params or {}
@@ -261,9 +285,17 @@ def simulate_trade(pred_event, bars, cost_cfg=None, params=None):
     if fill_idx is None:
         base["reason"] = "unfilled"
         return base
+    # P0-03 额外预算约束：实际买入总成本(含买入费用)必须 <= 单笔预算；整手取整后超预算则逐步递减
     shares = F.round_lot(int(capital // max(fill_price, 1e-9)), lot)
+    while shares > 0:
+        _bc = F.order_buy_cost(shares, fill_price, cfg)
+        if _bc.get("valid") and _bc["total_cost"] <= capital + 1e-9:
+            break
+        shares -= lot
     if shares <= 0:
-        base.update({"filled": True, "reason": "insufficient_capital_for_one_lot"})
+        base.update({"filled": False, "reason": "insufficient_capital_for_one_lot",
+                     "shares": 0, "invested_cash": 0.0, "budget": round(float(capital), 4),
+                     "skip_reason": "资金不足一手(含买入费用)，不产生虚假有效持仓"})
         return base
 
     tp1 = _num(high_dist.get("p50")) or _align(fill_price * (1 + float(params.get("tp1_pct", 0.05))))
@@ -299,6 +331,11 @@ def simulate_trade(pred_event, bars, cost_cfg=None, params=None):
         return base
 
     batches, remaining = _exit_batches(fill_price, exit_window, tp1, tp2, stop, shares, cfg, tp1_frac, lot)
+    # P0-03：为每个卖出批次绑定真实成交日期（bar_index -> exit_window 的 date），供逐日账本结算
+    for _b in batches:
+        _bi = _b.get("bar_index")
+        _b["date"] = (exit_window[_bi].get("date")
+                      if (_bi is not None and 0 <= _bi < len(exit_window)) else None)
     if not batches:
         base["reason"] = "incomplete_no_exit"
         return base
@@ -316,6 +353,11 @@ def simulate_trade(pred_event, bars, cost_cfg=None, params=None):
                                          "cost_config_version", "buy_fees", "sell_fees",
                                          "buy_total_cost", "sell_net_total")})
         base["invested_cash"] = net["buy_total_cost"]
+
+    # P0-03：为每笔交易生成明确的「交易事件账本」BUY + 各 SELL 批次（供账户逐日结算与逐笔追溯）
+    base["ledger"] = _build_trade_ledger(
+        trade_id=base.get("prediction_event_id"), entry_date=entry_date, fill_price=fill_price,
+        total_shares=shares, batches=batches, exit_window=exit_window, net=net)
 
     # 每日盯市标记（供账户 ESTIMATE 净值/未实现回撤）
     abs_exit = fill_idx + 1 + last_bar if last_bar is not None else fill_idx
@@ -413,96 +455,206 @@ def compute_metrics(trades, min_samples=20):
 
 
 def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
-    """真实资金账户模拟（P0-02）：实际现金流 + 每日盯市 + 已实现/账户最大回撤 + 对账。
+    """P0-03 逐笔事件账本账户模拟：BUY / SELL(TP1/TP2/STOP/TIME_EXIT) 按成交日分批结算
+    + 每日盯市(ESTIMATE) + 已实现/未实现 + 每日净值最大回撤 + 对账。
 
-    - 单笔预算 budget = initial_capital * position_fraction；若 trade 带 invested_cash 用实际值，否则回退 budget。
+    - 单笔预算 budget = initial_capital * position_fraction；trade 带 invested_cash 用实际值，否则回退 budget(assumed)。
+    - 分批卖出在各自成交日减少剩余持仓并计入「净卖出现金流」（不再整仓持有到最后一次退出日）。
+    - 账户净值 = 可用现金 + 持仓市值(按当日收盘盯市，ESTIMATE)。
+    - 终值必须 == 初始资金 + 已成交(taken)交易净利润之和，否则 reconciled=False。
     - 并发持仓受可用现金约束（同一笔资金不得同时买入多只）。
-    - 每日按收盘价整仓盯市计算净值（ESTIMATE）；最大回撤用每日净值。
     """
     init_cap = float(initial_capital)
-    budget = init_cap * float(position_fraction)
-    valid = [t for t in trades if t.get("net_pnl") is not None and t.get("entry_date") and t.get("exit_date")]
-    out = {"initial_capital": round(init_cap, 2), "position_fraction": float(position_fraction),
-           "cash_accounting": "actual_cash_flow", "equity_evidence_type": "ESTIMATE_daily_mark_to_market"}
+    pf = float(position_fraction)
+    out = {"initial_capital": round(init_cap, 2), "position_fraction": pf,
+           "cash_accounting": "per_event_ledger", "equity_evidence_type": "ESTIMATE_daily_mark_to_market",
+           "equity_definition": "equity = cash + position_market_value(close MTM)"}
+    # P0-03 额外预算约束：参数合法性校验
+    _param_errors = []
+    if not (init_cap > 0) or not math.isfinite(init_cap):
+        _param_errors.append("invalid_initial_capital(<=0)")
+    if not (0.0 < pf <= 1.0) or not math.isfinite(pf):
+        _param_errors.append("invalid_position_fraction(not in (0,1])")
+    if _param_errors:
+        out.update({"final_equity": round(init_cap, 2), "net_profit": 0.0, "net_return": 0.0,
+                    "max_drawdown_pct": None, "max_drawdown_abs": None,
+                    "realized_max_drawdown_abs": None, "unrealized_max_drawdown_abs": None,
+                    "trades_taken": 0, "trades_skipped_insufficient_cash": 0,
+                    "max_concurrent_positions": 0, "reconciled": False,
+                    "formal_ok": False, "param_errors": _param_errors, "ledger": [],
+                    "daily_equity": [], "note": "invalid_account_parameters"})
+        return out
+
+    budget = init_cap * pf
+    valid = [t for t in trades if t.get("net_pnl") is not None
+             and t.get("entry_date") and t.get("exit_date")]
     if not valid:
         out.update({"final_equity": round(init_cap, 2), "net_profit": 0.0, "net_return": 0.0,
                     "max_drawdown_pct": None, "max_drawdown_abs": None,
                     "realized_max_drawdown_abs": None, "unrealized_max_drawdown_abs": None,
                     "trades_taken": 0, "trades_skipped_insufficient_cash": 0,
-                    "max_concurrent_positions": 0, "reconciled": True, "note": "no_valid_dated_trades"})
+                    "max_concurrent_positions": 0, "reconciled": True, "ledger": [],
+                    "daily_equity": [], "note": "no_valid_dated_trades"})
         return out
 
-    all_dates = set()
+    trade_ids = {}
+
+    def _tid(t):
+        k = id(t)
+        if k not in trade_ids:
+            trade_ids[k] = "T%04d" % (len(trade_ids) + 1)
+        return trade_ids[k]
+
+    # 为每笔交易构建「逐笔事件计划」
+    schedules = []
     for t in valid:
-        all_dates.add(str(t["entry_date"])); all_dates.add(str(t["exit_date"]))
+        tid = _tid(t)
+        buy_cost = t.get("invested_cash")
+        buy_cost = float(buy_cost) if buy_cost is not None else float(budget)  # 无实际值->assumed budget
+        buy_shares = int(t.get("shares") or 0)
+        entry_date = str(t["entry_date"])
+        exit_date = str(t["exit_date"])
+        marks = {}
         for mk in (t.get("daily_marks") or []):
-            if mk.get("date"):
-                all_dates.add(str(mk["date"]))
+            if mk.get("date") is not None and _num(mk.get("close")) is not None:
+                marks[str(mk["date"])] = float(_num(mk.get("close")))
+        # P0-03：优先使用交易事件账本（BUY + 各 SELL 批次，含日期/股数/净现金流/剩余股数）
+        tled = [e for e in (t.get("ledger") or []) if isinstance(e, dict) and e.get("type") in ("BUY", "SELL")]
+        sells = []
+        if tled:
+            for e in tled:
+                if e.get("type") == "BUY":
+                    if e.get("net_cash_change") is not None:
+                        buy_cost = -float(e["net_cash_change"])
+                    if e.get("shares"):
+                        buy_shares = int(e["shares"])
+                else:
+                    sells.append((str(e.get("date") or exit_date), int(e.get("shares") or 0),
+                                  float(e.get("net_proceeds") or 0.0), e.get("reason"), e.get("price")))
+        else:
+            batches = [b for b in (t.get("batches") or []) if b.get("net_proceeds") is not None]
+            if batches:
+                # 分批卖出：使用真实成交日 / 股数 / 净卖出金额
+                for b in batches:
+                    bd = b.get("date")
+                    bd = str(bd) if bd is not None else exit_date
+                    sells.append((bd, int(b.get("shares") or 0), float(b["net_proceeds"]),
+                                  b.get("reason"), b.get("price")))
+            else:
+                # 原子交易(daily_marks/无批次)：在 exit_date 整笔退出
+                npnl = float(t.get("net_pnl") or 0.0)
+                sells.append((exit_date, buy_shares, buy_cost + npnl,
+                              t.get("primary_exit_reason") or t.get("reason") or "time_exit",
+                              t.get("exit_price")))
+        schedules.append({"t": t, "tid": tid, "buy_cost": buy_cost, "buy_shares": buy_shares,
+                          "entry_date": entry_date, "sells": sells, "marks": marks})
+
+    all_dates = set()
+    for s in schedules:
+        all_dates.add(s["entry_date"])
+        for sell in s["sells"]:
+            all_dates.add(sell[0])
+        all_dates.update(s["marks"].keys())
     all_dates = sorted(all_dates)
-    entries, exits = {}, {}
-    for t in valid:
-        entries.setdefault(str(t["entry_date"]), []).append(t)
-        exits.setdefault(str(t["exit_date"]), []).append(t)
+
+    buys_by_date, sells_by_date = {}, {}
+    for s in schedules:
+        buys_by_date.setdefault(s["entry_date"], []).append(s)
+        for sell in s["sells"]:
+            sells_by_date.setdefault(sell[0], []).append((s, sell))
 
     cash = init_cap
-    openpos = {}   # id(t) -> {"shares","invested","marks":{date:close},"last_close"}
+    active = {}          # tid -> {"s": schedule, "remaining": int, "last_close": float|None}
     taken, skipped, max_conc = 0, 0, 0
-    taken_ids = []
+    taken_tids = set()
+    daily_equity, ledger = [], []
+    peak_acct = init_cap
+    mdd_acct_abs = mdd_acct_pct = 0.0
+    peak_unreal = init_cap
+    mdd_unreal_abs = 0.0
     realized_curve = []
-    daily_equity = []
-    peak_acct = init_cap; mdd_acct_abs = mdd_acct_pct = 0.0
-    peak_unreal = init_cap; mdd_unreal_abs = 0.0
+    rpeak = init_cap
+    realized_mdd = 0.0
+
+    def _cost_basis(st):
+        s = st["s"]
+        if s["buy_shares"] > 0:
+            return st["remaining"] * (s["buy_cost"] / s["buy_shares"])
+        return s["buy_cost"] if st["remaining"] > 0 or s["buy_shares"] == 0 else 0.0
 
     for d in all_dates:
-        # 先退出释放资金
-        for t in exits.get(d, []):
-            tid = id(t)
-            if tid in openpos:
-                pos = openpos.pop(tid)
-                cash += pos["invested"] + float(t["net_pnl"])
-        # 再入场（受可用现金约束）
-        for t in entries.get(d, []):
-            inv = float(t.get("invested_cash") if t.get("invested_cash") is not None else budget)
-            if inv > 0 and cash >= inv - 1e-9:
-                cash -= inv
-                marks = {str(mk["date"]): _num(mk.get("close")) for mk in (t.get("daily_marks") or [])}
-                openpos[id(t)] = {"shares": int(t.get("shares") or 0), "invested": inv,
-                                  "marks": marks, "last_close": None}
-                taken += 1; taken_ids.append(id(t)); max_conc = max(max_conc, len(openpos))
+        # 1) 先处理卖出（释放可用资金）
+        for (s, sell) in sells_by_date.get(d, []):
+            st = active.get(s["tid"])
+            if st is None:
+                continue
+            (sd, shares, net_proceeds, reason, price) = sell
+            st["remaining"] = max(0, int(st["remaining"]) - int(shares))
+            cash += float(net_proceeds)
+            ledger.append({"trade_id": s["tid"], "date": sd, "type": "SELL",
+                           "shares": int(shares),
+                           "price": (round(float(price), 4) if price is not None else None),
+                           "net_proceeds": round(float(net_proceeds), 4), "reason": reason,
+                           "remaining_shares": int(st["remaining"])})
+            if st["remaining"] <= 0:
+                active.pop(s["tid"], None)
+        # 2) 再处理买入（受可用现金约束；不足则跳过并记录原因）
+        for s in buys_by_date.get(d, []):
+            if cash >= s["buy_cost"] - 1e-9:
+                cash -= s["buy_cost"]
+                active[s["tid"]] = {"s": s, "remaining": int(s["buy_shares"]), "last_close": None}
+                taken += 1
+                taken_tids.add(s["tid"])
+                max_conc = max(max_conc, len(active))
+                ledger.append({"trade_id": s["tid"], "date": s["entry_date"], "type": "BUY",
+                               "shares": int(s["buy_shares"]),
+                               "price": (round(float(s["t"].get("fill_price")), 4)
+                                         if s["t"].get("fill_price") is not None else None),
+                               "net_cash_change": round(-s["buy_cost"], 4),
+                               "remaining_shares": int(s["buy_shares"])})
             else:
                 skipped += 1
-        # 每日盯市
+                ledger.append({"trade_id": s["tid"], "date": d, "type": "SKIP",
+                               "reason": "insufficient_cash_for_trade",
+                               "required_cash": round(s["buy_cost"], 4), "cash_available": round(cash, 4)})
+        # 3) 每日盯市：持仓按当日收盘估值（ESTIMATE）
         mv = 0.0
-        for pos in openpos.values():
-            c = pos["marks"].get(d)
-            if c is None:
-                c = pos["last_close"]
+        for tid, st in active.items():
+            s = st["s"]
+            if s["buy_shares"] <= 0:
+                mv += s["buy_cost"]        # 无语义股数：按成本近似，不虚增/虚减
+                continue
+            c = s["marks"].get(d)
             if c is not None:
-                pos["last_close"] = c
-                mv += pos["shares"] * float(c)
+                st["last_close"] = c
+            px = st["last_close"]
+            if px is not None:
+                mv += st["remaining"] * float(px)
             else:
-                mv += pos["invested"]
+                mv += _cost_basis(st)      # 无收盘价：按成本近似
         equity = cash + mv
-        daily_equity.append((d, equity))
-        # 账户净值最大回撤
+        _basis_open = sum(_cost_basis(st) for st in active.values())
+        _realized_today = (cash - init_cap) + _basis_open
+        _unreal_today = mv - _basis_open
+        daily_equity.append({"date": d, "cash": round(cash, 2), "market_value": round(mv, 2),
+                             "equity": round(equity, 2), "realized_pnl": round(_realized_today, 2),
+                             "unrealized_pnl": round(_unreal_today, 2)})
         peak_acct = max(peak_acct, equity)
         dd = peak_acct - equity
         mdd_acct_abs = max(mdd_acct_abs, dd)
         if peak_acct > 0:
             mdd_acct_pct = max(mdd_acct_pct, dd / peak_acct)
-        # 未实现回撤（有持仓时）
-        if openpos:
+        if active:
             peak_unreal = max(peak_unreal, equity)
             mdd_unreal_abs = max(mdd_unreal_abs, peak_unreal - equity)
-        # 已实现净值曲线（现金 + 持仓按成本）
-        realized_curve.append(cash + sum(p["invested"] for p in openpos.values()))
+        # 已实现净值曲线（现金 + 持仓成本）
+        eqr = cash + _basis_open
+        realized_curve.append(eqr)
+        rpeak = max(rpeak, eqr)
+        realized_mdd = max(realized_mdd, rpeak - eqr)
 
-    final_equity = daily_equity[-1][1] if daily_equity else init_cap
-    realized_mdd = 0.0
-    rpeak = init_cap
-    for eqr in realized_curve:
-        rpeak = max(rpeak, eqr); realized_mdd = max(realized_mdd, rpeak - eqr)
-    taken_pnl = sum(float(t["net_pnl"]) for t in valid if id(t) in taken_ids)
+    final_equity = daily_equity[-1]["equity"] if daily_equity else init_cap
+    taken_pnl = sum(float(t["net_pnl"]) for t in valid if _tid(t) in taken_tids)
     expected_final = init_cap + taken_pnl
     reconciled = abs(final_equity - expected_final) < 1e-4
 
@@ -515,7 +667,10 @@ def simulate_account(trades, initial_capital=100000.0, position_fraction=1.0):
                 "trades_taken": taken, "trades_skipped_insufficient_cash": skipped,
                 "max_concurrent_positions": max_conc,
                 "reconciled": reconciled, "expected_final_equity": round(expected_final, 2),
-                "note": "仓位按 初始资金*position_fraction 固定预算(现金不足则跳过)；净值按收盘整仓盯市近似(ESTIMATE)"})
+                "final_cash": round(cash, 2), "open_positions_end": len(active),
+                "daily_equity": daily_equity,
+                "ledger": ledger,
+                "note": "逐笔 BUY/SELL 事件账本；分批卖出按成交日结算；净值按收盘整仓盯市(ESTIMATE)"})
     return out
 
 
