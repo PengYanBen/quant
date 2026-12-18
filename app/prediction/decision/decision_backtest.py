@@ -967,8 +967,10 @@ def _run_backtest(events, bars_provider, cost_cfg, params, min_samples, data_sta
     # P0-07：统一状态语义 —— BLOCKED / INSUFFICIENT / FIXTURE_ONLY / ESTIMATE / VALIDATED。
     #   不再并用 status=OK 与 formal_status=VALIDATED_ESTIMATE（含义不清）。证据门禁通过但净值仅按日线 OHLC
     #   盯市估算 → status=ESTIMATE（不得冒充 VALIDATED）；净值估算独立标注 EQUITY_ESTIMATE；
-    #   仅当成交/账户净值为真实证据(equity_evidence_real=True)才可为 VALIDATED。
-    equity_real = bool(params.get("equity_evidence_real", False))
+    #   P0-07：VALIDATED 绝不可由调用方控制。净值是否为"真实账户证据"只能来自服务端验证的真实成交/
+    #   资金流水/现金余额/持仓余额/净值证据（account.equity_evidence_verified_real，由服务端证据决定）；
+    #   正式路径仅日线 OHLC 盯市 → 恒为 EQUITY_ESTIMATE；即使调用方传入 equity_evidence_real=True 也不得变 VALIDATED。
+    equity_real = bool(account.get("equity_evidence_verified_real") is True)
     if not allow_ok:
         status = "FIXTURE_ONLY"
     elif valid == 0:
