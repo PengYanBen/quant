@@ -90,11 +90,11 @@ def test_select_valid_event(monkeypatch):
     def dist(p10=98.0):
         return json.dumps({"close": {"p10": p10, "p25": 99.0, "p50": 100.0, "p75": 101.0, "p90": 102.0}})
     failed = {"prediction_event_id": "e1", "prediction_status": "failed", "data_as_of": "2026-06-01",
-              "pred_distribution_json": dist()}
+              "prediction_cutoff": "2026-06-01", "pred_distribution_json": dist()}
     future = {"prediction_event_id": "e2", "prediction_status": "ok", "data_as_of": "2026-06-05",
-              "pred_distribution_json": dist()}
+              "prediction_cutoff": "2026-06-01", "pred_distribution_json": dist()}
     ok = {"prediction_event_id": "e3", "prediction_status": "ok", "data_as_of": "2026-06-01",
-          "pred_distribution_json": dist()}
+          "prediction_cutoff": "2026-06-01", "pred_distribution_json": dist()}
     monkeypatch.setattr(pe, "get_event_distribution", lambda e: json.loads(e["pred_distribution_json"]))
     assert es._select_valid_event([failed, future, ok], "2026-06-01", aid=None)["prediction_event_id"] == "e3"
     assert es._select_valid_event([failed], "2026-06-01") is None
@@ -116,7 +116,7 @@ def test_event_model_status_by_feasible(db, monkeypatch):
     assert b0["status"] == "NO_PREDICTION"
     # 有事件但无 OOS MAE → INSUFFICIENT（不可行/证据不足，不得 OK）
     ev = {"prediction_event_id": "e9", "prediction_status": "ok", "data_as_of": "2026-06-01",
-          "pit_status": "strict_pit_pass", "feature_version": FV,
+          "prediction_cutoff": "2026-06-01", "pit_status": "strict_pit_pass", "feature_version": FV,
           "pred_distribution_json": json.dumps({"close": {"p10": 9.8, "p25": 9.9, "p50": 10.0,
                                                           "p75": 10.1, "p90": 10.2}})}
     monkeypatch.setattr(pe, "get_event_distribution", lambda e: json.loads(e["pred_distribution_json"]))

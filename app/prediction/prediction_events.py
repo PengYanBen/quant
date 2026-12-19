@@ -158,6 +158,21 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
         raise PredictionEventError("feature_snapshot_id 必填")
     if not str(model_version or "").strip():
         raise PredictionEventError("model_version 必填")
+    # 13.9e P0-01：写入即校验制品身份（存在 + 与事件模型身份一致 + production），fail-closed
+    if model_artifact_id:
+        try:
+            from .models import artifact_registry as _ar
+            _art = _ar.get_artifact(model_artifact_id)
+        except Exception:
+            _art = None
+        if not _art:
+            raise PredictionEventError("model_artifact_id 未在制品注册表登记")
+        for _f, _evv in (("model_name", model_name), ("model_version", model_version), ("feature_version", feature_version)):
+            _rv = _art.get(_f)
+            if _evv not in (None, "") and _rv not in (None, "") and str(_evv) != str(_rv):
+                raise PredictionEventError("model_artifact_id 与事件模型身份不一致(%s)" % _f)
+        if str(_art.get("artifact_purpose") or "").lower() in ("fixture", "backtest", "synthetic", "test"):
+            raise PredictionEventError("model_artifact_id 非 production 用途")
 
     ev = dict(pit_evidence or {})
     for k, v in (("data_as_of", data_as_of), ("first_observed_at", first_observed_at),

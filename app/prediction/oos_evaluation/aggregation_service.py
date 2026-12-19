@@ -83,11 +83,12 @@ def _summarize(recs):
 
 
 def aggregate(symbol=None, horizon=None, model_name=None, model_version=None,
-              feature_version=None, calibration_version=None,
+              feature_version=None, calibration_version=None, model_artifact_id=None,
               min_samples=DEFAULT_MIN_SAMPLES, include_fixtures=False):
     recs = repository.list_evaluations(
         symbol=symbol, horizon=horizon, model_name=model_name, model_version=model_version,
         feature_version=feature_version, calibration_version=calibration_version,
+        model_artifact_id=model_artifact_id,
         eligibility_status=schemas.ELIGIBLE, include_fixtures=include_fixtures)
     n = len(recs)
     metrics = _summarize(recs)

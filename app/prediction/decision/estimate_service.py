@@ -164,11 +164,14 @@ def _model_reliability(symbol):
         return {"status": "BLOCKED", "models": [], "note": "模型可靠性查询失败：%s" % type(e).__name__}
 
 
-def _model_oos(symbol, horizon, model_name, model_version):
+def _model_oos(symbol, horizon, model_name, model_version, feature_version=None,
+                calibration_version=None, artifact_id=None):
     try:
         from ..oos_evaluation import aggregation_service as agg
         res = agg.aggregate(symbol=symbol, horizon=horizon, model_name=model_name,
-                            model_version=model_version, include_fixtures=False)
+                            model_version=model_version, feature_version=feature_version,
+                            calibration_version=calibration_version, model_artifact_id=artifact_id,
+                            include_fixtures=False)
         if res.get("status") == "OK":
             m = res.get("metrics") or {}
             return {"status": "OK", "sample_count": res.get("sample_count"),
@@ -288,8 +291,9 @@ def _statistical_block(df, symbol, cur_price, prev_close, board, is_st, cfg, ris
 
 
 def _select_valid_event(events, analysis_date, aid=None):
-    """P1-02：选有效事件（status/分布/PIT/日期/制品一致）；无→None。"""
+    """13.9e P1-02/P1-04：选有效事件（status/分布/PIT/日期/时间一致/制品一致）；无→None。"""
     from .. import prediction_events as pe
+    from .. import timeutil
     best = None
     for ev in (events or []):
         if str(ev.get("prediction_status") or "").lower() not in _VALID_PRED_STATUS:
@@ -299,11 +303,28 @@ def _select_valid_event(events, analysis_date, aid=None):
             continue
         if str(ev.get("pit_status") or "").upper() in ("BLOCKED",):
             continue
+        # P1-04：prediction_cutoff 必须存在且不晚于分析日期（禁止未来数据/缺 cutoff 冒充当前）
+        cutoff = str(ev.get("prediction_cutoff") or "")[:10]
+        if not cutoff:
+            continue
+        if analysis_date and cutoff > str(analysis_date)[:10]:
+            continue
         das = str(ev.get("data_as_of") or "")[:10]
         if das and analysis_date and das > str(analysis_date)[:10]:
-            continue  # 未来事件不可用
+            continue
+        # 时间顺序兜底（写库已校验，这里不信任调用方；解析失败不阻断）
+        try:
+            _st = timeutil.to_aware(ev.get("prediction_started_at"))
+            _ct = timeutil.to_aware(ev.get("prediction_completed_at"))
+            _fa = timeutil.to_aware(ev.get("feature_available_at"))
+            if _st and _ct and _ct < _st:
+                continue
+            if _st and _fa and _fa > _st:
+                continue
+        except Exception:
+            pass
         if aid and ev.get("model_artifact_id") and ev.get("model_artifact_id") != aid:
-            continue  # 制品不一致
+            continue
         if best is None or das > str(best.get("data_as_of") or "")[:10]:
             best = ev
     return best
@@ -323,16 +344,13 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
     aid = None
     try:
         from ..models import artifact_registry as ar
-        ev_aid = (any_ev or {}).get("model_artifact_id")
-        if ev_aid and ar.get_artifact(ev_aid):
-            aid = ev_aid
-        else:
-            res = ar.resolve_artifact_identity(model_name, model_version, purpose="production", feature_version=fv)
-            aid = res.get("artifact_id") if res.get("status") == "OK" else None
+        _res = ar.resolve_and_validate_event_artifact(any_ev, model_name=model_name,
+                                                      model_version=model_version, feature_version=fv)
+        aid = _res.get("artifact_id") if _res.get("status") == "OK" else None
     except Exception:
         aid = None
     horizons = {}
-    any_feasible = False; any_pred = False
+    any_feasible = False; strict_feasible = False; any_pred = False
     calib_used = "nominal_uncalibrated"
     for label, h in HORIZONS:
         ev = _select_valid_event(events_by_h.get(label), trade_date, aid)
@@ -344,6 +362,13 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
         dist = pe.get_event_distribution(ev) or {}
         targets = {"high": dist.get("high") or dist["close"], "low": dist.get("low") or dist["close"],
                    "close": dist["close"]}
+        # 13.9e P1-01：严格 PIT 分级（DB 重算证据模式，不信事件自报字符串）
+        emode = None
+        try:
+            emode = (pe.classify_evidence_mode(ev) or {}).get("mode")
+        except Exception:
+            emode = None
+        pit_strict = (emode == "STRICT_PIT")
         # P1-04：按完整身份读校准证据，validated+未过期才扩区间
         cal_status = "nominal_uncalibrated"
         try:
@@ -359,7 +384,8 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
                 cal_status = "split_conformal_oos_validated"; calib_used = cal_status
             except Exception:
                 cal_status = "nominal_uncalibrated"
-        oos = _model_oos(symbol, label, model_name, model_version)
+        oos = _model_oos(symbol, label, model_name, model_version, feature_version=fv,
+                            calibration_version=ev.get("calibration_version"), artifact_id=aid)
         mae = oos.get("mae"); mfe = oos.get("mfe")
         if mae is None:
             horizons[label] = {"status": "INSUFFICIENT", "target_date": None, "horizon_days": h,
@@ -373,22 +399,31 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
                                capital, trade_date, mae, mfe, model_name, model_version, {}, base_time,
                                mae_source="oos", calibration_status=cal_status, path_meta={"intraday_available": False})
         hd["calibration_status"] = cal_status
+        hd["evidence_mode"] = emode
+        hd["pit_strict"] = bool(pit_strict)
         horizons[label] = hd
         any_pred = True
         if (hd.get("buy") or {}).get("feasible"):
             any_feasible = True
-    # P1-03：状态按 buy.feasible 判定
-    if any_feasible:
+            if pit_strict:
+                strict_feasible = True
+    # P1-03 + P1-01：状态按 buy.feasible + 严格 PIT 判定（非严格 PIT 不得标 OK）
+    if strict_feasible:
         status = "OK"
+    elif any_feasible:
+        status = "ESTIMATE"  # 可行但 PIT 非严格 → 仅估算，不冒充验证过的 real_model
     elif any_pred:
         status = "INSUFFICIENT"
     else:
         status = "NO_PREDICTION"
-    oos0 = _model_oos(symbol, "T+1", model_name, model_version)
+    oos0 = _model_oos(symbol, "T+1", model_name, model_version, feature_version=fv,
+                      calibration_version=(any_ev or {}).get("calibration_version"), artifact_id=aid)
+    pit_qual = ("strict" if strict_feasible else ("non_strict" if any_feasible
+                else ("insufficient" if any_pred else "none")))
     return {"model_name": model_name, "model_version": model_version, "artifact_id": aid,
             "feature_version": fv, "source": "prediction_event", "status": status,
             "horizons": horizons, "oos": oos0, "calibration": {"status": calib_used},
-            "decision_basis": "real_model"}
+            "pit_qualification": pit_qual, "decision_basis": "real_model"}
 
 
 def build_center_payload(symbol="600000", capital=30000, history_days=120):

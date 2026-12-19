@@ -31,13 +31,9 @@ def _date10(x):
 def _resolve_artifact_id(model_name, model_version, feature_version=None, event=None):
     try:
         from ..models import artifact_registry as ar
-        # P0-02：优先用事件持久化的可信 artifact_id，避免重新猜测
-        if event and event.get("model_artifact_id"):
-            hit = ar.get_artifact(event.get("model_artifact_id"))
-            if hit:
-                return hit.get("artifact_id")
-        res = ar.resolve_artifact_identity(model_name=model_name, model_version=model_version,
-                                           purpose="production", feature_version=feature_version)
+        # 13.9e P0-01：统一身份校验（存在性 + 身份一致 + production），不一致→None（下游 BLOCK）
+        res = ar.resolve_and_validate_event_artifact(event, model_name=model_name,
+                                                     model_version=model_version, feature_version=feature_version)
         return res.get("artifact_id") if res.get("status") == "OK" else None
     except Exception:
         return None
@@ -201,6 +197,9 @@ def build_calibration(symbol, horizon, model_name, model_version, feature_versio
     calib_period = ("%s~%s" % (calib_dates[0], calib_dates[-1])) if calib_dates else None
     val_period = ("%s~%s" % (val_dates[0], val_dates[-1])) if val_dates else None
     aid = _resolve_artifact_id(model_name, model_version, feature_version)
+    if not aid:  # 13.9e P1-03：制品无法唯一确认/身份缺失 → 不登记 validated，fail-closed
+        return {"status": "INSUFFICIENT", "reason": "artifact_identity_unresolved_for_calibration",
+                "calibration_sample_count": n_calib, "validation_sample_count": n_val}
     ev = cal_store.register_evidence({
         "symbol": symbol, "horizon": horizon, "model_name": model_name, "model_version": model_version,
         "artifact_id": aid, "feature_version": feature_version, "calibration_version": calibration_version,
