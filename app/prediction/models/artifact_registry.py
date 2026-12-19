@@ -118,6 +118,25 @@ def get_artifact(artifact_id):
     return dict(zip(_COLS, row)) if row else None
 
 
+def find_artifact_by_model(model_name, model_version=None, purpose="production"):
+    """按 model_name(+model_version+purpose) 找最近的制品身份记录（供 OOS 闭环解析 artifact_id）。"""
+    _ensure()
+    where, args = ["model_name=?"], [str(model_name)]
+    if model_version not in (None, ""):
+        where.append("model_version=?"); args.append(str(model_version))
+    if purpose not in (None, ""):
+        where.append("artifact_purpose=?"); args.append(str(purpose))
+    sql = "SELECT %s FROM model_artifacts WHERE %s ORDER BY created_at DESC LIMIT 1" % (
+        ",".join(_COLS), " AND ".join(where))
+    with _lock:
+        c = _conn()
+        try:
+            row = c.execute(sql, tuple(args)).fetchone()
+        finally:
+            c.close()
+    return dict(zip(_COLS, row)) if row else None
+
+
 def list_artifacts(model_name=None):
     _ensure()
     sql = "SELECT %s FROM model_artifacts" % ",".join(_COLS)

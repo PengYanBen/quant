@@ -52,3 +52,36 @@ def oos_groups():
         return JSONResponse({"groups": agg.aggregate_grouped()})
     except Exception as e:  # noqa
         return JSONResponse({"groups": [], "error": type(e).__name__}, status_code=200)
+
+
+@router.post("/oos/run")
+def oos_run(symbol: str = None, horizon: str = None, limit: int = 5000):
+    """真实 OOS 生产闭环：真实成熟标签 + 预测事件 → OOS 评估。"""
+    from . import pipeline
+    try:
+        return JSONResponse(pipeline.run_oos_evaluation(symbol=symbol, horizon=horizon, limit=int(limit)))
+    except Exception as e:  # noqa
+        return JSONResponse({"status": "ERROR", "error": type(e).__name__}, status_code=200)
+
+
+@router.post("/oos/calibrate")
+def oos_calibrate(symbol: str, horizon: str, model_name: str, model_version: str,
+                  feature_version: str = None, calibration_version: str = None):
+    """由真实 ELIGIBLE OOS 残差构建并登记校准证据（达标才 validated）。"""
+    from . import pipeline
+    try:
+        return JSONResponse(pipeline.build_calibration(
+            symbol=symbol, horizon=horizon, model_name=model_name, model_version=model_version,
+            feature_version=feature_version, calibration_version=calibration_version))
+    except Exception as e:  # noqa
+        return JSONResponse({"status": "ERROR", "error": type(e).__name__}, status_code=200)
+
+
+@router.get("/oos/calibration")
+def oos_calibration(model_name: str = None, horizon: str = None, limit: int = 100):
+    """查询校准证据库。"""
+    from ..calibration import store as cal_store
+    try:
+        return JSONResponse({"evidence": cal_store.list_evidence(model_name=model_name, horizon=horizon, limit=int(limit))})
+    except Exception as e:  # noqa
+        return JSONResponse({"evidence": [], "error": type(e).__name__}, status_code=200)
