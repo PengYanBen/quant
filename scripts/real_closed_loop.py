@@ -7,7 +7,7 @@
   → 买入价 / 卖出计划 / 净收益 / 最大亏损（多周期 T+1/T+3/T+5，多资金 1万/3万/5万）。
 
 诚实边界（务必阅读）：
-  * 行情=东方财富真实前复权日线；模型=真实统计模型在这些真实数据上的经验分布；成本=公开标准费率的 user_confirmed 配置。
+  * 行情=东方财富真实前复权日线；模型=真实统计模型在这些真实数据上的经验分布；成本=公开标准费率的 server_managed_default（程序内置估算）。
   * 价格类型=最新行情(LATEST_MARKET_QUOTE)/历史收盘(HISTORICAL_CLOSE)，**不是**实时可执行盘口 → 不 LIVE_READY。
   * 成本是 user_confirmed 公开标准费率，**不是**券商账户核验(broker_verified) → 不标 executable。
   * 当前无真实 OOS/校准证据 → 决策为 ESTIMATE，**非正式 OK / 非可执行建议**。
@@ -65,7 +65,7 @@ def empirical_horizon(df, cur_close, h, rule):
     rng = np.random.default_rng(20261219)
     idx = rng.integers(0, len(rc), size=10000)
     sh, sl, sc = cur_close * (1 + rh[idx]), cur_close * (1 + rl[idx]), cur_close * (1 + rc[idx])
-    if rule.applies_limit:
+    if rule.applies_limit and h == 1:  # 仅单日按涨跌停裁剪；多日终点不应被单日价格带裁剪
         lo_b = cur_close * (1 - rule.limit_down_pct); hi_b = cur_close * (1 + rule.limit_up_pct)
         sh, sl, sc = np.clip(sh, lo_b, hi_b), np.clip(sl, lo_b, hi_b), np.clip(sc, lo_b, hi_b)
     targets = {"high": _q(sh), "low": _q(sl), "close": _q(sc)}
@@ -103,12 +103,12 @@ def main():
           % (board, is_st, rule.limit_up_pct * 100))
 
     # 3) 券商成本（用户确认·公开标准费率；非券商账户核验）
-    cfg = F.TradingCostConfig(cost_status="user_confirmed", commission_rate=0.00025, commission_min=5.0,
+    cfg = F.TradingCostConfig(cost_status="server_managed_default", commission_rate=0.00025, commission_min=5.0,
                               stamp_tax_rate=0.0005, transfer_fee_rate=0.00001,
                               buy_slippage_rate=0.0005, sell_slippage_rate=0.0005,
-                              version="cn_a_share_user_confirmed_v1", effective_date="2026-01-01")
-    print("\n[券商成本] user_confirmed 公开标准费率：佣金0.025%%(最低5元) 印花税0.05%%(卖) 过户费0.001%% 滑点0.05%%")
-    print("  说明：这是 user_confirmed 配置，未做券商账户核验(broker_verified) → 不标 executable。")
+                              version="cn_a_share_server_managed_v1", effective_date="2026-01-01")
+    print("\n[券商成本] server_managed_default 公开标准费率（程序内置估算，非user_confirmed/非broker_verified）：佣金0.025%%(最低5元) 印花税0.05%%(卖) 过户费0.001%% 滑点0.05%%")
+    print("  说明：这是 server_managed_default（程序内置）配置，未做券商核验 → 不标 executable。")
 
     risk_params = {"r_min": 0.005, "dd_max_ratio": 0.10, "rr_min": 1.0, "alpha": 1.5,
                    "gap_ratio": 0.01, "min_stop_dist": 0.005, "max_acceptable_loss_ratio": 0.08}
@@ -172,7 +172,7 @@ def main():
 
     print("\n" + "=" * 84)
     print("[证据状态 · 诚实结论]")
-    print("  price_class=LATEST_MARKET_QUOTE(非实时可执行) | cost=user_confirmed(非broker_verified)")
+    print("  price_class=LATEST_MARKET_QUOTE(非实时可执行) | cost=server_managed_default(非broker_verified)")
     print("  OOS样本=0 | 校准证据=无 → 决策=ESTIMATE，非正式OK、非可执行建议、非LIVE_READY")
     print("  以上买入价/卖出价/净收益均为真实行情+真实统计模型上的估算级数值，可用于研究判断，不构成投资建议。")
     print("=" * 84)

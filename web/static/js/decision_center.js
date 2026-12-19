@@ -36,7 +36,7 @@
       if (!r.ok) throw new Error(r.error || "生成失败");
       LAST = r;
       renderAll(r);
-      $("dcStatus").textContent = "完成 · " + r.name + "(" + r.symbol + ") · " + r.quote.quote_time;
+      $("dcStatus").textContent = "完成 · " + r.name + "(" + r.symbol + ") · " + (r.quote && r.quote.quote_time ? r.quote.quote_time : "报价时间UNKNOWN");
     } catch (e) {
       $("dcStatus").textContent = "失败：" + e.message;
       $("dcBody").innerHTML = '<div class="p-down tiny">' + esc(e.message) + '</div>';
@@ -52,6 +52,7 @@
 
     let h = "";
     h += renderOverview(p);
+    h += renderModels(p);
     h += renderHorizons(p);
     h += '<div class="dc-charts grid-3">' +
          '<div class="dc-mod"><div class="dc-mod-h">C. 价格走势图（K线+买区+止盈止损+预测终点区间）</div><div id="dcPriceChart" style="height:340px"></div><div class="pc-note">预测区间为<b>终点价格分布</b>（P10–P90），非必然路径；止盈止损为参考价，不保证成交。</div></div>' +
@@ -68,11 +69,12 @@
   function kv(k, v, cls) { return '<div class="dc-kv"><div class="dc-k">' + esc(k) + '</div><div class="dc-v ' + (cls || "") + '">' + v + '</div></div>'; }
   function renderOverview(p) {
     const o = p.overview || {}, q = p.quote || {};
-    const recTxt = o.recommended_horizon ? esc(o.recommended_horizon) : "无可行周期";
+    const _rank = o.estimated_horizon_ranking || []; const recTxt = _rank.length ? _rank.map(function(x){return esc(x.horizon);}).join(" → ") : "无可行周期";
     let h = '<div class="dc-mod"><div class="dc-mod-h">A. 交易决策总览　' + badge(o.decision_status || "?", statusCls(o.decision_status)) + '</div><div class="dc-grid">';
     h += kv("标的", esc(p.name || "") + " (" + esc(p.symbol) + ")");
-    h += kv("当前参考价 / 时间", fm(q.current_price) + "　<span class='muted tiny'>" + esc(q.quote_time || "") + "</span>");
-    h += kv("推荐持有周期", '<b>' + recTxt + '</b>');
+    h += kv("当前参考价 / 时间", fm(q.current_price) + "　<span class='muted tiny'>" + esc(q.quote_time || "UNKNOWN（非实时，无行情源报价时间）") + "</span>");
+    h += kv("估算周期排序(estimated)", '<b>' + recTxt + '</b>');
+    h += kv("估算最佳(仅排序，非验证)", o.estimated_best_horizon ? esc(o.estimated_best_horizon) : "-", "muted");
     h += kv("合理买入区间", fm(o.buy_range_low) + " ~ " + fm(o.buy_range_high));
     h += kv("最高可接受买入价", fm(o.max_acceptable_buy_price), "b-blue");
     h += kv("优先买入价", o.preferred_entry_price != null ? fm(o.preferred_entry_price) : "—（缺入场价值模型）", "muted");
@@ -116,6 +118,24 @@
   }
   function row2(k, v) { return '<tr><td class="muted tiny" style="white-space:nowrap">' + esc(k) + '</td><td>' + v + '</td></tr>'; }
 
+  // ---------- Module B-2: 多模型预测对比 ----------
+  function renderModels(p) {
+    const models = p.models || [];
+    if (!models.length) return "";
+    function cellP50(m, hz) { const v = (m.horizons || {})[hz] || {}; const cq = (v.quantiles || {}).close || {}; return cq.p50 != null ? fm(cq.p50) : "—"; }
+    function cellNR(m, hz) { const v = (m.horizons || {})[hz] || {}; const b = v.buy || {}; return b.net_return != null ? ('<span class="' + signCls(b.net_return) + '">' + pct(b.net_return) + '</span>') : "—"; }
+    let h = '<div class="dc-mod"><div class="dc-mod-h">B·多模型预测对比（各模型独立，不混算/不平均冒充 Ensemble；无事件→NO_PREDICTION）</div><div class="pc-matrix-wrap"><table class="pc-table"><thead><tr><th>模型</th><th>版本</th><th>来源</th><th>状态</th><th class="num">T+1 P50</th><th class="num">T+3 P50</th><th class="num">T+5 P50</th><th class="num">T+1净收益</th><th>OOS</th></tr></thead><tbody>';
+    models.forEach(function (m) {
+      const oos = m.oos || {};
+      h += '<tr><td>' + esc(m.model_name) + '</td><td>' + esc(m.model_version || "-") + '</td><td class="tiny">' + esc(m.source) + '</td><td>' +
+        badge(m.status, m.status === "OK" ? "b-ok" : (m.status === "NO_PREDICTION" ? "b-mut" : "b-warn")) + '</td>' +
+        '<td class="num">' + cellP50(m, "T+1") + '</td><td class="num">' + cellP50(m, "T+3") + '</td><td class="num">' + cellP50(m, "T+5") + '</td>' +
+        '<td class="num">' + cellNR(m, "T+1") + '</td><td class="tiny">' + esc(oos.status || "-") + '</td></tr>';
+    });
+    h += '</tbody></table></div><div class="pc-note">各模型独立查询自身 OOS/校准，绝不混算或把不同模型 P10/P50/P90 平均冒充融合；无真实预测事件的模型显示 NO_PREDICTION。</div></div>';
+    return h;
+  }
+
   // ---------- Module C: price chart ----------
   function renderPriceChart(p) {
     const el = $("dcPriceChart"); if (!el || !hasEcharts()) { if (el) el.innerHTML = '<div class="muted tiny">图表库未加载</div>'; return; }
@@ -123,7 +143,7 @@
     const downsample = hist.slice(-90);
     const dates = downsample.map(x => x.date);
     const closes = downsample.map(x => +(+x.close).toFixed(3));
-    const o = p.overview || {}, rec = (p.horizons || {})[o.recommended_horizon] || {};
+    const o = p.overview || {}, rec = (p.horizons || {})[o.estimated_best_horizon] || {};
     const hs = ["T+1", "T+3", "T+5"];
     const targetLabels = hs.map(h => ((c.horizons || {})[h] || {}).target_date || h);
     const cats = dates.concat(targetLabels);
@@ -140,7 +160,7 @@
     if (!el._c) el._c = echarts.init(el, "dark");
     el._c.setOption({
       backgroundColor: "transparent",
-      title: { text: "价格走势 + 预测终点区间（推荐" + (o.recommended_horizon || "-") + "）", left: "center", textStyle: { color: "#c9d1d9", fontSize: 12, fontWeight: "normal" } },
+      title: { text: "价格走势 + 预测终点区间（估算最佳" + (o.estimated_best_horizon || "-") + "）", left: "center", textStyle: { color: "#c9d1d9", fontSize: 12, fontWeight: "normal" } },
       tooltip: { trigger: "axis" },
       legend: { data: ["历史收盘", "P90", "P50", "P10"], top: 22, textStyle: { color: "#8b97a8" } },
       grid: { left: 56, right: 16, top: 52, bottom: 40 },
@@ -158,7 +178,7 @@
 
   // ---------- Module D: scenario chart ----------
   function renderScenarioChart(p) {
-    const o = p.overview || {}, rec = (p.horizons || {})[o.recommended_horizon];
+    const o = p.overview || {}, rec = (p.horizons || {})[o.estimated_best_horizon];
     const el = $("dcScenarioChart"), note = $("dcScenarioNote");
     if (!rec || !rec.sell || !rec.sell.net_profit_breakdown) {
       if (el) el.innerHTML = '<div class="muted tiny">推荐周期无可行卖出计划（证据/约束不足），无可视化收益场景。</div>';
@@ -193,7 +213,7 @@
 
   // ---------- Module E: model reliability ----------
   function renderModelReliability(p) {
-    const mr = p.model_reliability || {}, o = p.overview || {}, rec = (p.horizons || {})[o.recommended_horizon] || {}, r = rec.risk || {};
+    const mr = p.model_reliability || {}, o = p.overview || {}, rec = (p.horizons || {})[o.estimated_best_horizon] || {}, r = rec.risk || {};
     let h = '<div class="dc-mod"><div class="dc-mod-h">E. 模型可靠性（OOS 独立聚合，不混版本/周期）　' + badge(mr.status || "?", mr.status === "OK" ? "b-ok" : "b-warn") + '</div>';
     h += '<div class="pc-matrix-wrap"><table class="pc-table"><thead><tr><th>模型</th><th>版本</th><th class="num">MAE</th><th class="num">Pinball</th><th class="num">80%覆盖</th><th class="num">区间宽度</th><th class="num">OOS样本</th><th>状态</th></tr></thead><tbody>';
     const models = mr.models || [];

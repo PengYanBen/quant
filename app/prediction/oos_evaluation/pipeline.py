@@ -1,19 +1,17 @@
-"""真实 OOS 生产闭环（增量13.9 收尾）。
+"""真实 OOS 生产闭环 — Increment 13.9c 加固。
 
-把「真实预测事件 + 成熟真实标签」经服务器端 fail-closed 评估转成 OOS 证据，再由 ELIGIBLE
-样本的共形残差计算校准证据，从而打通 预测 → OOS → 校准 → 决策 的证据链。
+P0-03：run_oos_evaluation 遍历**所有**匹配的预测事件（同一 symbol/horizon/anchor 下可能有多模型事件），
+       每个 prediction_event_id 独立评价、独立绑定身份；一个模型失败不影响其他；幂等。
+P0-01：build_calibration 采用**时间隔离**：按 sample_date 升序切分「校准集/验证集」——
+       校准集只算 qhat，独立验证集检验覆盖率/区间宽度/有效样本量；样本不足→INSUFFICIENT；
+       记录 calibration_sample_ids / validation_sample_ids / 期间 / method_version；禁止随机打乱。
 
-- run_oos_evaluation()：枚举成熟标签与预测事件，按 (symbol, horizon, anchor_date==event.data_as_of)
-  匹配，逐对调用 evaluation_service.evaluate 生成 OOS 记录（validator 全程 fail-closed）。
-- build_calibration()：读取某 (model, version, horizon) 的 ELIGIBLE OOS 记录，用 split-conformal
-  计算 qhat 与覆盖率；样本/覆盖达标 → 登记校准证据；否则 INSUFFICIENT（绝不伪造）。
-
-注意：本模块只处理**已在库中的真实**预测事件与成熟标签；无真实数据时如实返回 0/BLOCKED，
-绝不用合成数据冒充真实预测结果。
+只处理**已在库中的真实**预测事件与成熟标签；无真实数据如实返回 0/BLOCKED，绝不合成冒充。
 """
 from __future__ import annotations
 
 import json
+import math
 
 from .. import config as pconfig
 from .. import prediction_events as pe
@@ -31,18 +29,54 @@ def _date10(x):
 
 
 def _resolve_artifact_id(model_name, model_version):
-    """从可信制品注册表按 model_name+model_version 找到 production 制品 artifact_id。"""
     try:
         from ..models import artifact_registry as ar
-        rec = ar.find_artifact_by_model(model_name=model_name, model_version=model_version,
-                                        purpose="production")
+        rec = ar.find_artifact_by_model(model_name=model_name, model_version=model_version, purpose="production")
         return (rec or {}).get("artifact_id")
     except Exception:
         return None
 
 
+# ============================================================
+# P0-03：多模型事件全部进入 OOS 评价
+# ============================================================
+def _evaluate_one(summary, ev, lb, include_fixtures):
+    mi = {"model_name": ev.get("model_name"), "model_version": ev.get("model_version"),
+          "feature_version": ev.get("feature_version")}
+    aid = _resolve_artifact_id(ev.get("model_name"), ev.get("model_version"))
+    out = {"label_id": lb.get("label_id"), "event_id": ev.get("prediction_event_id"),
+           "model_name": ev.get("model_name"), "model_version": ev.get("model_version"),
+           "feature_version": ev.get("feature_version"), "artifact_id": aid}
+    mk = "%s@%s" % (ev.get("model_name"), ev.get("model_version"))
+    bm = summary["by_model"].setdefault(mk, {"evaluated": 0, "eligible": 0, "blocked": 0, "rejected": 0})
+    try:
+        rec = evaluation_service.evaluate(
+            ev.get("prediction_event_id"), lb.get("label_id"),
+            expected_symbol=lb.get("symbol"), expected_horizon=lb.get("horizon"),
+            model_info=mi, artifact_id=aid, fixture_mode=include_fixtures)
+    except Exception as e:  # noqa  单个模型失败不影响其他
+        summary["rejected"] += 1
+        bm["rejected"] += 1
+        out["eligibility_status"] = "ERROR"
+        out["error"] = "%s:%s" % (type(e).__name__, str(e)[:120])
+        summary["records"].append(out)
+        return
+    summary["evaluated"] += 1
+    bm["evaluated"] += 1
+    st = rec.get("eligibility_status")
+    if st == schemas.ELIGIBLE:
+        summary["eligible"] += 1; bm["eligible"] += 1
+    elif st == schemas.BLOCKED:
+        summary["blocked"] += 1; bm["blocked"] += 1
+    elif st == schemas.REJECTED:
+        summary["rejected"] += 1; bm["rejected"] += 1
+    out["eligibility_status"] = st
+    out["evaluation_id"] = rec.get("evaluation_id")
+    summary["records"].append(out)
+
+
 def run_oos_evaluation(symbol=None, horizon=None, limit=5000, include_fixtures=False):
-    """真实 OOS 评估闭环：真实成熟标签 + 预测事件 → OOS 记录。返回汇总（含逐条结果）。"""
+    """真实 OOS 评估闭环：遍历所有匹配预测事件（每模型独立评价，幂等，互不影响）。"""
     horizon = _norm_horizon(horizon) if horizon else None
     labels = ps.list_multitarget_labels(symbol=symbol, horizon=horizon, status="mature", limit=limit)
     events = pe.list_prediction_events(symbol=symbol, horizon=horizon, limit=limit)
@@ -51,43 +85,22 @@ def run_oos_evaluation(symbol=None, horizon=None, limit=5000, include_fixtures=F
         key = (str(ev.get("symbol")), _norm_horizon(ev.get("horizon")), _date10(ev.get("data_as_of")))
         idx.setdefault(key, []).append(ev)
     summary = {"labels_considered": len(labels), "events_considered": len(events),
-               "matched": 0, "evaluated": 0, "eligible": 0, "blocked": 0, "rejected": 0, "records": []}
+               "matched": 0, "evaluated": 0, "eligible": 0, "blocked": 0, "rejected": 0,
+               "by_model": {}, "records": []}
     for lb in labels:
         key = (str(lb.get("symbol")), _norm_horizon(lb.get("horizon")), _date10(lb.get("anchor_date")))
         cand = idx.get(key) or []
         if not cand:
             continue
         summary["matched"] += 1
-        ev = cand[0]
-        mi = {"model_name": ev.get("model_name"), "model_version": ev.get("model_version"),
-              "feature_version": ev.get("feature_version")}
-        aid = _resolve_artifact_id(ev.get("model_name"), ev.get("model_version"))
-        try:
-            rec = evaluation_service.evaluate(
-                ev.get("prediction_event_id"), lb.get("label_id"),
-                expected_symbol=lb.get("symbol"), expected_horizon=lb.get("horizon"),
-                model_info=mi, artifact_id=aid, fixture_mode=include_fixtures)
-        except Exception as e:  # noqa
-            summary["rejected"] += 1
-            summary["records"].append({"label_id": lb.get("label_id"),
-                                       "error": "%s:%s" % (type(e).__name__, str(e)[:120])})
-            continue
-        summary["evaluated"] += 1
-        st = rec.get("eligibility_status")
-        if st == schemas.ELIGIBLE:
-            summary["eligible"] += 1
-        elif st == schemas.BLOCKED:
-            summary["blocked"] += 1
-        elif st == schemas.REJECTED:
-            summary["rejected"] += 1
-        summary["records"].append({"label_id": lb.get("label_id"),
-                                   "event_id": ev.get("prediction_event_id"),
-                                   "eligibility_status": st,
-                                   "evaluation_id": rec.get("evaluation_id"),
-                                   "artifact_id": aid})
+        for ev in cand:                      # P0-03：遍历全部模型事件，不再 cand[0]
+            _evaluate_one(summary, ev, lb, include_fixtures)
     return summary
 
 
+# ============================================================
+# P0-01：时间隔离的校准/验证
+# ============================================================
 def _records_for_group(symbol, horizon, model_name, model_version, feature_version=None,
                        calibration_version=None, include_fixtures=False):
     return repository.list_evaluations(
@@ -96,65 +109,103 @@ def _records_for_group(symbol, horizon, model_name, model_version, feature_versi
         eligibility_status=schemas.ELIGIBLE, include_fixtures=include_fixtures)
 
 
-def build_calibration(symbol, horizon, model_name, model_version, feature_version=None,
-                      calibration_version=None, alpha=None, min_samples=None, include_fixtures=False):
-    """由真实 ELIGIBLE OOS 残差构建 split-conformal 校准证据（达标才登记，否则 INSUFFICIENT）。"""
-    horizon = _norm_horizon(horizon)
-    alpha = float(alpha) if alpha is not None else float(getattr(pconfig, "PREDICTION_CALIBRATION_ALPHA", 0.20))
-    min_samples = (int(min_samples) if min_samples is not None
-                   else int(getattr(pconfig, "PREDICTION_CALIBRATION_MIN_SAMPLES", 20)))
-    recs = _records_for_group(symbol, horizon, model_name, model_version, feature_version=feature_version,
-                              calibration_version=calibration_version, include_fixtures=include_fixtures)
-    per_target = {t: [] for t in ("high", "low", "close")}
-    dates = []
+def _pair_records(recs):
+    """解析每条 OOS 记录为 (sample_date, eval_id, per_target{a:(actual,p10,p90)})，按时间升序。"""
+    out = []
     for r in recs:
         try:
             dist = json.loads(r.get("prediction_distribution_json") or "{}")
             act = json.loads(r.get("actual_ohlc_json") or "{}")
         except Exception:
             continue
+        per, ok = {}, False
         for t in ("high", "low", "close"):
             qd = dist.get(t) or {}
             a = act.get(t)
             if a is not None and qd.get("p10") is not None and qd.get("p90") is not None:
                 try:
-                    per_target[t].append((float(a), float(qd["p10"]), float(qd["p90"])))
+                    per[t] = (float(a), float(qd["p10"]), float(qd["p90"]))
+                    ok = True
                 except Exception:
-                    continue
-        if r.get("sample_date"):
-            dates.append(str(r.get("sample_date")))
-    primary = per_target["close"] or per_target["high"] or per_target["low"]
-    n = len(primary)
-    if n < min_samples:
-        return {"status": "INSUFFICIENT", "reason": "insufficient_samples(%d<%d)" % (n, min_samples),
-                "sample_count": n, "min_samples": min_samples}
-    qhat_by_target, covs = {}, []
-    for t in ("high", "low", "close"):
-        rt = per_target[t]
-        if len(rt) < min_samples:
+                    pass
+        if not ok:
             continue
-        q = conformal.conformal_qhat(rt, alpha=alpha)
+        out.append({"sample_date": str(r.get("sample_date") or r.get("label_date") or ""),
+                    "evaluation_id": r.get("evaluation_id"), "label_id": r.get("label_id"),
+                    "per_target": per})
+    # 时间升序稳定排序（禁止随机打乱时间序列）
+    out.sort(key=lambda x: (x["sample_date"], str(x["evaluation_id"])))
+    return out
+
+
+def build_calibration(symbol, horizon, model_name, model_version, feature_version=None,
+                      calibration_version=None, alpha=None, min_samples=None, include_fixtures=False):
+    """时间隔离的 split-conformal 校准：校准集算 qhat，独立验证集检验；达标才登记 validated。"""
+    horizon = _norm_horizon(horizon)
+    alpha = float(alpha) if alpha is not None else float(getattr(pconfig, "PREDICTION_CALIBRATION_ALPHA", 0.20))
+    min_samples = (int(min_samples) if min_samples is not None
+                   else int(getattr(pconfig, "PREDICTION_CALIBRATION_MIN_SAMPLES", 20)))
+    split_ratio = float(getattr(pconfig, "PREDICTION_CALIBRATION_SPLIT_RATIO", 0.7) or 0.7)
+    recs = _records_for_group(symbol, horizon, model_name, model_version, feature_version=feature_version,
+                              calibration_version=calibration_version, include_fixtures=include_fixtures)
+    rows = _pair_records(recs)
+    n = len(rows)
+    n_calib = int(math.floor(n * split_ratio))
+    calib, val = rows[:n_calib], rows[n_calib:]
+    n_val = len(val)
+    min_calib = min_samples
+    min_val = max(5, int(math.ceil(min_samples * (1.0 - split_ratio))))
+    if n_calib < min_calib or n_val < min_val:
+        return {"status": "INSUFFICIENT",
+                "reason": "insufficient_time_split(calib=%d/%d,val=%d/%d)" % (n_calib, min_calib, n_val, min_val),
+                "calibration_sample_count": n_calib, "validation_sample_count": n_val}
+
+    qhat_by_target, val_covs = {}, []
+    for t in ("high", "low", "close"):
+        calib_t = [rr["per_target"][t] for rr in calib if t in rr["per_target"]]
+        val_t = [rr["per_target"][t] for rr in val if t in rr["per_target"]]
+        if len(calib_t) < min_calib or len(val_t) < min_val:
+            continue
+        q = conformal.conformal_qhat(calib_t, alpha=alpha)     # qhat 仅来自校准集
         if q is None:
             continue
+        cov = conformal.calibrate_coverage(val_t, q)           # 在独立验证集上检验
+        if not cov:
+            continue
         qhat_by_target[t] = q
-        cov = conformal.calibrate_coverage(rt, q)
-        if cov:
-            covs.append(cov)
-    if not qhat_by_target or not covs:
-        return {"status": "INSUFFICIENT", "reason": "no_calibratable_targets", "sample_count": n,
-                "min_samples": min_samples}
-    calibrated_cov = round(sum(c["calibrated_coverage"] for c in covs) / len(covs), 4)
-    nominal_cov = round(sum(c["nominal_coverage"] for c in covs) / len(covs), 4)
-    dates.sort()
-    period = ("%s~%s" % (dates[0], dates[-1])) if dates else None
-    if calibrated_cov + 1e-9 < (1.0 - alpha):
+        val_covs.append(cov)
+    if not qhat_by_target or not val_covs:
+        return {"status": "INSUFFICIENT", "reason": "no_calibratable_targets_after_split",
+                "calibration_sample_count": n_calib, "validation_sample_count": n_val}
+
+    val_cov = round(sum(c["calibrated_coverage"] for c in val_covs) / len(val_covs), 4)
+    nominal_cov = round(sum(c["nominal_coverage"] for c in val_covs) / len(val_covs), 4)
+    widths = [c["calibrated_width"] for c in val_covs if c.get("calibrated_width") is not None]
+    val_width = round(sum(widths) / len(widths), 4) if widths else None
+    if val_cov + 1e-9 < (1.0 - alpha):
         return {"status": "INSUFFICIENT",
-                "reason": "coverage_below_target(%.4f<%.4f)" % (calibrated_cov, 1.0 - alpha),
-                "sample_count": n, "calibrated_coverage": calibrated_cov, "nominal_coverage": nominal_cov}
+                "reason": "validation_coverage_below_target(%.4f<%.4f)" % (val_cov, 1.0 - alpha),
+                "calibration_sample_count": n_calib, "validation_sample_count": n_val,
+                "validation_coverage": val_cov, "nominal_coverage": nominal_cov}
+
+    calib_dates = sorted(x["sample_date"] for x in calib if x["sample_date"])
+    val_dates = sorted(x["sample_date"] for x in val if x["sample_date"])
+    calib_period = ("%s~%s" % (calib_dates[0], calib_dates[-1])) if calib_dates else None
+    val_period = ("%s~%s" % (val_dates[0], val_dates[-1])) if val_dates else None
+    aid = _resolve_artifact_id(model_name, model_version)
     ev = cal_store.register_evidence({
-        "model_name": model_name, "model_version": model_version, "feature_version": feature_version,
-        "horizon": horizon, "calibration_version": calibration_version, "method": "split_conformal",
-        "alpha": alpha, "nominal_coverage": nominal_cov, "calibrated_coverage": calibrated_cov,
-        "sample_count": n, "sample_period": period, "qhat_json": qhat_by_target, "status": "validated"})
-    return {"status": "OK", "evidence": ev, "sample_count": n, "calibrated_coverage": calibrated_cov,
-            "nominal_coverage": nominal_cov, "alpha": alpha, "period": period, "qhat": qhat_by_target}
+        "symbol": symbol, "horizon": horizon, "model_name": model_name, "model_version": model_version,
+        "artifact_id": aid, "feature_version": feature_version, "calibration_version": calibration_version,
+        "method": "split_conformal_time_split", "method_version": "v2",
+        "alpha": alpha, "nominal_coverage": nominal_cov, "calibrated_coverage": val_cov,
+        "validation_coverage": val_cov,
+        "sample_count": n_val, "calibration_sample_count": n_calib, "validation_sample_count": n_val,
+        "sample_period": ("%s~%s" % (calib_dates[0] if calib_dates else "", val_dates[-1] if val_dates else "")) or None,
+        "calibration_period": calib_period, "validation_period": val_period,
+        "calibration_sample_ids": [x["evaluation_id"] for x in calib],
+        "validation_sample_ids": [x["evaluation_id"] for x in val],
+        "qhat_json": qhat_by_target, "status": "validated"})
+    return {"status": "OK", "evidence": ev, "calibration_sample_count": n_calib,
+            "validation_sample_count": n_val, "calibrated_coverage": val_cov, "nominal_coverage": nominal_cov,
+            "validation_width": val_width, "alpha": alpha, "calibration_period": calib_period,
+            "validation_period": val_period, "qhat": qhat_by_target, "artifact_id": aid}

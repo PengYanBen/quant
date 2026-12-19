@@ -147,7 +147,19 @@ def _resolve_calibration(ev, horizon):
     rec = None
     if callable(lookup):
         try:
-            rec = lookup(model_name=ev.get("model_name"), model_version=ev.get("model_version"),
+            _aid = None
+            try:
+                from ..models import artifact_registry as _ar
+                _hit = _ar.find_artifact_by_model(model_name=ev.get("model_name"),
+                                                  model_version=ev.get("model_version"),
+                                                  purpose="production")
+                _aid = (_hit or {}).get("artifact_id")
+            except Exception:
+                _aid = None
+            # P0-02：按完整身份（symbol+model+version+artifact_id+feature_version+horizon+cal_version）查询
+            rec = lookup(symbol=ev.get("symbol"),
+                         model_name=ev.get("model_name"), model_version=ev.get("model_version"),
+                         artifact_id=_aid, feature_version=ev.get("feature_version"),
                          horizon=horizon, calibration_version=cal_version)
         except Exception:
             rec = None
