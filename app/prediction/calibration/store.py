@@ -150,12 +150,20 @@ def register_evidence(rec: dict) -> dict:
 
 def get_calibration_evidence(symbol=None, horizon=None, model_name=None, model_version=None,
                              artifact_id=None, feature_version=None, calibration_version=None,
-                             now=None):
-    """按**完整身份**查询最近一条校准证据（含 validated/expired 语义）。无则 None。
+                             method=None, method_version=None, now=None, require_full_identity=True):
+    """P0-01：按**完整身份**查询校准证据（validated/expired 语义）。无则 None。
 
-    传入 symbol/artifact_id/feature_version 时严格过滤（禁止跨股票/跨制品/跨特征版本共享）。
-    旧证据这些列为 NULL，不会匹配带值的查询 → 不会被当作 validated 服务。
+    完整身份 = symbol/horizon/model_name/model_version/artifact_id/feature_version/
+    calibration_version/method/method_version。require_full_identity=True（默认，决策用）时，
+    任何关键身份缺失→直接 None（fail-closed），绝不省略条件去命中其他股票/制品/特征版本。
     """
+    if require_full_identity:
+        _req = {"symbol": symbol, "horizon": horizon, "model_name": model_name,
+                "model_version": model_version, "artifact_id": artifact_id,
+                "feature_version": feature_version, "calibration_version": calibration_version,
+                "method": method, "method_version": method_version}
+        if any(v in (None, "") for v in _req.values()):
+            return None
     try:
         _ensure()
     except Exception:
@@ -163,7 +171,8 @@ def get_calibration_evidence(symbol=None, horizon=None, model_name=None, model_v
     where, args = [], []
     for col, val in (("symbol", symbol), ("horizon", horizon), ("model_name", model_name),
                      ("model_version", model_version), ("artifact_id", artifact_id),
-                     ("feature_version", feature_version), ("calibration_version", calibration_version)):
+                     ("feature_version", feature_version), ("calibration_version", calibration_version),
+                     ("method", method), ("method_version", method_version)):
         if val not in (None, ""):
             where.append("%s=?" % col)
             args.append(str(val))
@@ -186,8 +195,10 @@ def get_calibration_evidence(symbol=None, horizon=None, model_name=None, model_v
     nown = time.time() if now is None else now
     exp = rec.get("expires_at")
     expired = bool(exp is not None and float(nown) > float(exp))
-    # 完整身份必须有 symbol + artifact_id 才可视为“已验证”（旧证据缺失→不升级）
-    identity_complete = bool(rec.get("symbol")) and bool(rec.get("artifact_id"))
+    # P0-01：完整身份（9 项）全部存在才算 identity_complete（旧证据缺失→不升级）
+    _idf = ("symbol", "horizon", "model_name", "model_version", "artifact_id",
+            "feature_version", "calibration_version", "method", "method_version")
+    identity_complete = all(rec.get(k) not in (None, "") for k in _idf)
     validated = (str(rec.get("status")) == "validated") and (not expired) and identity_complete
     coverage = rec.get("calibrated_coverage")
     def _j(x):

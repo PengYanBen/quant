@@ -28,11 +28,17 @@ def _date10(x):
     return str(x)[:10] if x else None
 
 
-def _resolve_artifact_id(model_name, model_version):
+def _resolve_artifact_id(model_name, model_version, feature_version=None, event=None):
     try:
         from ..models import artifact_registry as ar
-        rec = ar.find_artifact_by_model(model_name=model_name, model_version=model_version, purpose="production")
-        return (rec or {}).get("artifact_id")
+        # P0-02：优先用事件持久化的可信 artifact_id，避免重新猜测
+        if event and event.get("model_artifact_id"):
+            hit = ar.get_artifact(event.get("model_artifact_id"))
+            if hit:
+                return hit.get("artifact_id")
+        res = ar.resolve_artifact_identity(model_name=model_name, model_version=model_version,
+                                           purpose="production", feature_version=feature_version)
+        return res.get("artifact_id") if res.get("status") == "OK" else None
     except Exception:
         return None
 
@@ -43,7 +49,7 @@ def _resolve_artifact_id(model_name, model_version):
 def _evaluate_one(summary, ev, lb, include_fixtures):
     mi = {"model_name": ev.get("model_name"), "model_version": ev.get("model_version"),
           "feature_version": ev.get("feature_version")}
-    aid = _resolve_artifact_id(ev.get("model_name"), ev.get("model_version"))
+    aid = _resolve_artifact_id(ev.get("model_name"), ev.get("model_version"), ev.get("feature_version"), ev)
     out = {"label_id": lb.get("label_id"), "event_id": ev.get("prediction_event_id"),
            "model_name": ev.get("model_name"), "model_version": ev.get("model_version"),
            "feature_version": ev.get("feature_version"), "artifact_id": aid}
@@ -142,6 +148,8 @@ def build_calibration(symbol, horizon, model_name, model_version, feature_versio
                       calibration_version=None, alpha=None, min_samples=None, include_fixtures=False):
     """时间隔离的 split-conformal 校准：校准集算 qhat，独立验证集检验；达标才登记 validated。"""
     horizon = _norm_horizon(horizon)
+    if not feature_version:  # P0-01：校准身份必须绑定 feature_version，缺失 fail-closed
+        return {"status": "INSUFFICIENT", "reason": "feature_version_required_for_calibration_identity"}
     alpha = float(alpha) if alpha is not None else float(getattr(pconfig, "PREDICTION_CALIBRATION_ALPHA", 0.20))
     min_samples = (int(min_samples) if min_samples is not None
                    else int(getattr(pconfig, "PREDICTION_CALIBRATION_MIN_SAMPLES", 20)))
@@ -192,7 +200,7 @@ def build_calibration(symbol, horizon, model_name, model_version, feature_versio
     val_dates = sorted(x["sample_date"] for x in val if x["sample_date"])
     calib_period = ("%s~%s" % (calib_dates[0], calib_dates[-1])) if calib_dates else None
     val_period = ("%s~%s" % (val_dates[0], val_dates[-1])) if val_dates else None
-    aid = _resolve_artifact_id(model_name, model_version)
+    aid = _resolve_artifact_id(model_name, model_version, feature_version)
     ev = cal_store.register_evidence({
         "symbol": symbol, "horizon": horizon, "model_name": model_name, "model_version": model_version,
         "artifact_id": aid, "feature_version": feature_version, "calibration_version": calibration_version,

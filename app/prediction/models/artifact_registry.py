@@ -118,23 +118,42 @@ def get_artifact(artifact_id):
     return dict(zip(_COLS, row)) if row else None
 
 
-def find_artifact_by_model(model_name, model_version=None, purpose="production"):
-    """按 model_name(+model_version+purpose) 找最近的制品身份记录（供 OOS 闭环解析 artifact_id）。"""
+def resolve_artifact_identity(model_name, model_version=None, purpose="production", feature_version=None):
+    """P0-02：按 model(+version+purpose+feature_version) 解析**唯一**制品身份。
+
+    - 无候选 → NOT_FOUND；多个候选（如不同 feature_version/artifact 并存且未按 feature_version 收敛）
+      → AMBIGUOUS_ARTIFACT（阻断，绝不取“最新”猜测串用）；唯一 → OK。
+    """
     _ensure()
     where, args = ["model_name=?"], [str(model_name)]
     if model_version not in (None, ""):
         where.append("model_version=?"); args.append(str(model_version))
     if purpose not in (None, ""):
         where.append("artifact_purpose=?"); args.append(str(purpose))
-    sql = "SELECT %s FROM model_artifacts WHERE %s ORDER BY created_at DESC LIMIT 1" % (
-        ",".join(_COLS), " AND ".join(where))
+    if feature_version not in (None, ""):
+        where.append("feature_version=?"); args.append(str(feature_version))
+    sql = "SELECT %s FROM model_artifacts WHERE %s" % (",".join(_COLS), " AND ".join(where))
     with _lock:
         c = _conn()
         try:
-            row = c.execute(sql, tuple(args)).fetchone()
+            rows = c.execute(sql, tuple(args)).fetchall()
         finally:
             c.close()
-    return dict(zip(_COLS, row)) if row else None
+    cands = [dict(zip(_COLS, r)) for r in rows]
+    if len(cands) == 0:
+        return {"status": "NOT_FOUND", "artifact_id": None, "candidates": []}
+    if len(cands) > 1:
+        return {"status": "AMBIGUOUS_ARTIFACT", "artifact_id": None,
+                "candidates": [{"artifact_id": x.get("artifact_id"),
+                                "feature_version": x.get("feature_version")} for x in cands]}
+    return {"status": "OK", "artifact_id": cands[0].get("artifact_id"), "candidates": cands}
+
+
+def find_artifact_by_model(model_name, model_version=None, purpose="production", feature_version=None):
+    """兼容入口：仅当能**唯一**解析时返回制品行，否则 None（AMBIGUOUS/NOT_FOUND 均 None，fail-closed）。"""
+    res = resolve_artifact_identity(model_name, model_version=model_version, purpose=purpose,
+                                    feature_version=feature_version)
+    return res["candidates"][0] if res["status"] == "OK" else None
 
 
 def list_artifacts(model_name=None):

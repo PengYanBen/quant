@@ -1,14 +1,16 @@
-"""决策中心（Section 7）数据服务 — Increment 13.9c 加固。
+"""决策中心数据服务 — Increment 13.9d（多模型交易决策闭环修复）。
 
-修复：
-- P0-04：程序默认费率标注 server_managed_default（**非** user_confirmed）；记录来源/版本/确认时间。
-- P1 报价时间：读取行情源真实 quote_time（东方财富 f86），缺失→None（非实时），不用 datetime.now() 冒充。
-- P1 多周期路径：T+3/T+5 用**逐日路径模拟**（每日按当日涨跌停约束，终点不被单日价格带裁剪），区分路径最高/最低/终点。
-- P1 命名：recommended_horizon → estimated_horizon_ranking（未验证排序不得称“最佳周期”）。
-- P1 多模型：读取真实预测事件，按 model 独立产决策；无事件的模型显示 NO_PREDICTION，不冒充、不混算。
+在 13.9c 基础上修复：
+- P1-01：总览/买卖价/收益/周期排序改为**采纳真实模型**（若有可行真实模型），否则明确 statistical_baseline_only；
+         无合格模型→NO_VALID_MODEL_DECISION；绝不把统计基线伪装成多模型结论。
+- P1-02：事件选择校验有效性（status/分布/PIT/日期/制品一致），过期/失败/不一致事件不入决策。
+- P1-03：模型状态按 buy.feasible 判定（OK/ESTIMATE/INSUFFICIENT/NO_PREDICTION/BLOCKED），不可行不显示 OK。
+- P1-04：按完整身份读取校准证据，validated+未过期→qhat 扩区间并重新校验单调/边界/LOW≤CLOSE≤HIGH；否则 nominal。
+- P1-05：逐日路径模拟区分 close_path_high/low 与 intraday_path_high/low；无 OHLC 时不冒充真实盘中 MAE/MFE；按证券状态取涨跌停。
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 
@@ -24,6 +26,7 @@ HORIZONS = [("T+1", 1), ("T+3", 3), ("T+5", 5)]
 CAPITALS = [10000, 30000, 50000]
 _QKEYS = ("p10", "p25", "p50", "p75", "p90")
 REQUIRED_MODELS = ["lightgbm", "xgboost", "arima", "garch", "hmm", "ensemble"]
+_VALID_PRED_STATUS = {"ok", "done", "valid", "success", "completed", "ready"}
 
 
 def _board_of(code):
@@ -42,8 +45,18 @@ def _q(arr):
             for p, k in zip((0.10, 0.25, 0.50, 0.75, 0.90), _QKEYS)}
 
 
+def _build_rule(symbol, trade_date, ref_price, board, is_st):
+    """按证券状态构建交易规则（ST 走 5% 等）；规则不确定时返回 uncertainty 标记。"""
+    status = {"board": board, "is_st": bool(is_st), "is_st_known": True}
+    try:
+        rule = trading_rules.get_rule(symbol, trade_date=trade_date, reference_price=ref_price, status=status)
+    except Exception:
+        rule = trading_rules.get_rule(symbol, reference_price=ref_price)
+    uncertain = bool(getattr(rule, "status_uncertain", False))
+    return rule, uncertain
+
+
 def _real_quote_time(symbol, secid):
-    """读取行情源真实报价时间（东方财富 f86，unix 秒）。缺失返回 None（不伪造）。"""
     try:
         j = em_client._get_json("https://push2.eastmoney.com/api/qt/stock/get",
                                 {"secid": secid, "fields": "f43,f86,f57,f58"})
@@ -56,45 +69,76 @@ def _real_quote_time(symbol, secid):
     return None
 
 
-def _simulate_path_dist(df, cur_close, h, rule, n_sims=8000):
-    """逐日路径模拟：每日按**当日**涨跌停约束；记录持有期最高/最低/终点。
-    终点价格不被单日价格带裁剪（多日可累积超单日幅度）。"""
+# ============================================================
+# P1-05：逐日路径模拟（区分 intraday / close path；按状态涨跌停）
+# ============================================================
+def _simulate_path_dist(df, cur_close, h, rule, n_sims=8000, status_uncertain=False):
     d = df.reset_index(drop=True)
-    c = d["close"].to_numpy()
-    rets = c[1:] / c[:-1] - 1.0
-    rets = rets[np.isfinite(rets)]
-    if rets.size < 30:
-        rets = np.array([0.0])
+    c = d["close"].to_numpy().astype(float)
+    intraday_available = ("high" in d.columns and "low" in d.columns)
+    cprev = c[:-1]
+    if intraday_available:
+        hi = d["high"].to_numpy().astype(float); lo = d["low"].to_numpy().astype(float)
+        r_high = hi[1:] / cprev - 1.0
+        r_low = lo[1:] / cprev - 1.0
+        r_close = c[1:] / cprev - 1.0
+    else:
+        r_close = c[1:] / c[:-1] - 1.0
+        r_high = np.maximum(r_close, 0.0); r_low = np.minimum(r_close, 0.0)
+    m = np.isfinite(r_high) & np.isfinite(r_low) & np.isfinite(r_close)
+    r_high, r_low, r_close = r_high[m], r_low[m], r_close[m]
+    if r_close.size < 30:
+        r_high = r_low = r_close = np.array([0.0])
     ldn = rule.limit_down_pct if rule.applies_limit else 0.10
     lup = rule.limit_up_pct if rule.applies_limit else 0.10
     rng = np.random.default_rng(20261219)
-    highs = np.empty(n_sims); lows = np.empty(n_sims); terms = np.empty(n_sims)
+    ih = np.empty(n_sims); il = np.empty(n_sims); ch = np.empty(n_sims); cl = np.empty(n_sims); term = np.empty(n_sims)
     for i in range(n_sims):
-        px = cur_close; hi = cur_close; lo = cur_close
+        px = cur_close
+        _ih = _il = _ch = _cl = px
         for _ in range(h):
-            r = rets[rng.integers(0, rets.size)]
-            nxt = px * (1.0 + r)
+            j = rng.integers(0, r_close.size)
+            dhi = px * (1 + r_high[j]); dlo = px * (1 + r_low[j]); dcl = px * (1 + r_close[j])
             if rule.applies_limit:
-                nxt = min(max(nxt, px * (1.0 - ldn)), px * (1.0 + lup))  # 当日相对前收的涨跌停
-            px = nxt
-            if px > hi: hi = px
-            if px < lo: lo = px
-        highs[i] = hi; lows[i] = lo; terms[i] = px
-    targets = {"high": _q(highs), "low": _q(lows), "close": _q(terms)}
-    mae = abs(float(np.mean(lows / cur_close - 1.0)))
-    mfe = max(0.0, float(np.mean(highs / cur_close - 1.0)))
+                up = px * (1 + lup); dn = px * (1 - ldn)
+                dhi = min(max(dhi, dn), up); dcl = min(max(dcl, dn), up); dlo = min(max(dlo, dn), up)
+            if dhi > _ih: _ih = dhi
+            if dlo < _il: _il = dlo
+            if dcl > _ch: _ch = dcl
+            if dcl < _cl: _cl = dcl
+            px = dcl
+        ih[i] = _ih; il[i] = _il; ch[i] = _ch; cl[i] = _cl; term[i] = px
+    if intraday_available:
+        targets = {"high": _q(ih), "low": _q(il), "close": _q(term)}
+        mae = abs(float(np.mean(il / cur_close - 1.0)))
+        mfe = max(0.0, float(np.mean(ih / cur_close - 1.0)))
+        label = "bootstrap_intraday_path"
+    else:
+        targets = {"high": _q(ch), "low": _q(cl), "close": _q(term)}
+        mae = abs(float(np.mean(cl / cur_close - 1.0)))
+        mfe = max(0.0, float(np.mean(ch / cur_close - 1.0)))
+        label = "close_path_only"
     from .. import config as _pcfg
     flat_th = float(getattr(_pcfg, "PREDICTION_FLAT_THRESHOLD", 0.005))
-    ret = terms / cur_close - 1.0
+    ret = term / cur_close - 1.0
     up = float(np.mean(ret > flat_th)); down = float(np.mean(ret < -flat_th))
+    path_meta = {
+        "method": "daily_path_simulation",
+        "intraday_available": bool(intraday_available),
+        "source": "historical_ohlc_bootstrap" if intraday_available else "close_only_bootstrap",
+        "mae_mfe_label": label,
+        "intraday_path_high_p50": round(float(np.median(ih)), 3),
+        "intraday_path_low_p50": round(float(np.median(il)), 3),
+        "close_path_high_p50": round(float(np.median(ch)), 3),
+        "close_path_low_p50": round(float(np.median(cl)), 3),
+        "terminal_p50": targets["close"]["p50"],
+        "rule_uncertain": bool(status_uncertain),
+    }
     return targets, mae, mfe, {"up": round(up, 4), "down": round(down, 4),
-                               "flat": round(max(0.0, 1 - up - down), 4)}, \
-        {"path_high_p50": targets["high"]["p50"], "path_low_p50": targets["low"]["p50"],
-         "terminal_p50": targets["close"]["p50"], "method": "daily_path_simulation"}
+                               "flat": round(max(0.0, 1 - up - down), 4)}, path_meta
 
 
 def _cost_cfg():
-    """P0-04：程序默认费率 **server_managed_default**（估算），非 user_confirmed、非 broker_verified。"""
     return F.TradingCostConfig(cost_status="server_managed_default", commission_rate=0.00025,
                                commission_min=5.0, stamp_tax_rate=0.0005, transfer_fee_rate=0.00001,
                                buy_slippage_rate=0.0005, sell_slippage_rate=0.0005,
@@ -150,8 +194,7 @@ def _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cf
         "calibration_status": calibration_status, "pit_status": pit_status, "base_time": base_time,
         "expected_mae": (None if mae is None else round(mae, 6)),
         "expected_mfe": (None if mfe is None else round(mfe, 6)),
-        "mae_horizon": label, "mae_source": mae_source,
-        "sample_count": None, "sample_period": None,
+        "mae_horizon": label, "mae_source": mae_source, "sample_count": None, "sample_period": None,
     }
     risk = risk_analyzer.analyze(hpred, risk_params, require_provenance=False)
     buy = decision_builder.build_buy(cur_price, hpred, risk, risk_params, cfg,
@@ -200,73 +243,152 @@ def _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cf
     }
 
 
+def _apply_qhat(targets, qhat, cur_close, rule):
+    """P1-04：按每目标 qhat 外扩 P10/P90，再重新施加涨跌停 + 一致性 + 单调校验；失败抛异常（调用方回退）。"""
+    out = copy.deepcopy(targets)
+    for tgt in ("high", "low", "close"):
+        td = out.get(tgt) or {}
+        q = qhat.get(tgt) if isinstance(qhat, dict) else None
+        if isinstance(q, dict):
+            q = q.get("80") or q.get(80)
+        if q is None:
+            continue
+        if td.get("p10") is not None:
+            td["p10"] = round(float(td["p10"]) - float(q), 3)
+        if td.get("p90") is not None:
+            td["p90"] = round(float(td["p90"]) + float(q), 3)
+    from ..models._common import finalize_targets
+    out = finalize_targets(out, float(cur_close), rule)
+    for k in _QKEYS:
+        lo = (out.get("low") or {}).get(k); cl = (out.get("close") or {}).get(k); hi = (out.get("high") or {}).get(k)
+        if None not in (lo, cl, hi) and not (float(lo) - 1e-6 <= float(cl) <= float(hi) + 1e-6):
+            raise ValueError("calibration consistency violated")
+    return out
+
+
 def _statistical_block(df, symbol, cur_price, prev_close, board, is_st, cfg, risk_params, capital,
-                       trade_date, base_time):
-    """统计模型（真实分布，ESTIMATE）。T+1 用仓库统计模型；T+3/T+5 用逐日路径模拟。"""
+                       trade_date, base_time, rule, status_uncertain):
     horizons = {}
     for label, h in HORIZONS:
         if h == 1:
-            mc = predict_statistical(df, symbol, rule=trading_rules.get_rule(symbol, reference_price=cur_price))
-            tgt = mc["targets"]; probs = mc.get("probabilities") or {}; path_meta = None
-            # T+1 path MAE/MFE 用 1 日经验（与分布一致）
-            _, mae, mfe, _, _ = _simulate_path_dist(df, cur_price, 1, trading_rules.get_rule(symbol, reference_price=cur_price))
+            mc = predict_statistical(df, symbol, rule=rule)
+            tgt = mc["targets"]; probs = mc.get("probabilities") or {}
+            _, mae, mfe, _, path_meta = _simulate_path_dist(df, cur_price, 1, rule, status_uncertain=status_uncertain)
         else:
-            tgt, mae, mfe, probs, path_meta = _simulate_path_dist(
-                df, cur_price, h, trading_rules.get_rule(symbol, reference_price=cur_price))
+            tgt, mae, mfe, probs, path_meta = _simulate_path_dist(df, cur_price, h, rule, status_uncertain=status_uncertain)
         horizons[label] = _horizon_decision(label, h, tgt, cur_price, prev_close, board, is_st, cfg,
                                             risk_params, capital, trade_date, mae, mfe,
                                             "statistical_mc", "real_path_simulation", probs, base_time,
+                                            mae_source=(path_meta or {}).get("mae_mfe_label", "historical_path_computed"),
                                             path_meta=path_meta)
     return {"model_name": "statistical_mc", "model_version": "real_path_simulation_v2",
             "artifact_id": None, "source": "computed_estimate_on_real_kline", "status": "ESTIMATE",
-            "horizons": horizons,
-            "oos": {"status": "BLOCKED", "sample_count": 0},
-            "calibration": {"status": "nominal_uncalibrated"}}
+            "horizons": horizons, "oos": {"status": "BLOCKED", "sample_count": 0},
+            "calibration": {"status": "nominal_uncalibrated"}, "decision_basis": "statistical_baseline"}
 
 
-def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price, prev_close, board,
-                       is_st, cfg, risk_params, capital, trade_date, base_time):
-    """从真实预测事件构建该模型的决策（每周期独立；无该周期事件→该周期 NO_PREDICTION）。"""
+def _select_valid_event(events, analysis_date, aid=None):
+    """P1-02：选有效事件（status/分布/PIT/日期/制品一致）；无→None。"""
     from .. import prediction_events as pe
-    aid = None
-    try:
-        from ..models import artifact_registry as ar
-        aid = (ar.find_artifact_by_model(model_name, model_version, purpose="production") or {}).get("artifact_id")
-    except Exception:
-        aid = None
-    horizons = {}
-    for label, h in HORIZONS:
-        ev = (events_by_h.get(label) or [None])[0]
-        if not ev:
-            horizons[label] = {"status": "NO_PREDICTION", "target_date": None, "horizon_days": h,
-                               "quantiles": None, "buy": None, "sell": None, "capital_pnls": [],
-                               "risk": None, "reason": "无该周期真实预测事件"}
+    best = None
+    for ev in (events or []):
+        if str(ev.get("prediction_status") or "").lower() not in _VALID_PRED_STATUS:
             continue
         dist = pe.get_event_distribution(ev) or {}
         if not (dist.get("close") and dist["close"].get("p10") is not None):
+            continue
+        if str(ev.get("pit_status") or "").upper() in ("BLOCKED",):
+            continue
+        das = str(ev.get("data_as_of") or "")[:10]
+        if das and analysis_date and das > str(analysis_date)[:10]:
+            continue  # 未来事件不可用
+        if aid and ev.get("model_artifact_id") and ev.get("model_artifact_id") != aid:
+            continue  # 制品不一致
+        if best is None or das > str(best.get("data_as_of") or "")[:10]:
+            best = ev
+    return best
+
+
+def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price, prev_close, board,
+                       is_st, cfg, risk_params, capital, trade_date, base_time, rule, feature_version=None):
+    """P1-02/03/04：真实事件→逐周期决策（有效事件校验/状态按 feasible/校准证据消费/制品一致）。"""
+    from .. import prediction_events as pe
+    from ..calibration import store as cal_store
+    any_ev = None
+    for l, _ in HORIZONS:
+        evs = events_by_h.get(l) or []
+        if evs:
+            any_ev = evs[0]; break
+    fv = feature_version or (any_ev or {}).get("feature_version")
+    aid = None
+    try:
+        from ..models import artifact_registry as ar
+        ev_aid = (any_ev or {}).get("model_artifact_id")
+        if ev_aid and ar.get_artifact(ev_aid):
+            aid = ev_aid
+        else:
+            res = ar.resolve_artifact_identity(model_name, model_version, purpose="production", feature_version=fv)
+            aid = res.get("artifact_id") if res.get("status") == "OK" else None
+    except Exception:
+        aid = None
+    horizons = {}
+    any_feasible = False; any_pred = False
+    calib_used = "nominal_uncalibrated"
+    for label, h in HORIZONS:
+        ev = _select_valid_event(events_by_h.get(label), trade_date, aid)
+        if not ev:
             horizons[label] = {"status": "NO_PREDICTION", "target_date": None, "horizon_days": h,
                                "quantiles": None, "buy": None, "sell": None, "capital_pnls": [],
-                               "risk": None, "reason": "事件无预测分布"}
+                               "risk": None, "reason": "无有效预测事件(状态/分布/PIT/日期/制品不满足)"}
             continue
+        dist = pe.get_event_distribution(ev) or {}
         targets = {"high": dist.get("high") or dist["close"], "low": dist.get("low") or dist["close"],
                    "close": dist["close"]}
+        # P1-04：按完整身份读校准证据，validated+未过期才扩区间
+        cal_status = "nominal_uncalibrated"
+        try:
+            cal_ev = cal_store.get_calibration_evidence(
+                symbol=symbol, horizon=label, model_name=model_name, model_version=model_version,
+                artifact_id=aid, feature_version=fv, calibration_version=ev.get("calibration_version"),
+                method="split_conformal_time_split", method_version="v2")
+        except Exception:
+            cal_ev = None
+        if cal_ev and cal_ev.get("validated") and not cal_ev.get("expired") and cal_ev.get("qhat"):
+            try:
+                targets = _apply_qhat(targets, cal_ev["qhat"], cur_price, rule)
+                cal_status = "split_conformal_oos_validated"; calib_used = cal_status
+            except Exception:
+                cal_status = "nominal_uncalibrated"
         oos = _model_oos(symbol, label, model_name, model_version)
         mae = oos.get("mae"); mfe = oos.get("mfe")
-        if mae is None:  # 无合格 OOS → 无法量化风险 → 该模型该周期证据不足
+        if mae is None:
             horizons[label] = {"status": "INSUFFICIENT", "target_date": None, "horizon_days": h,
                                "quantiles": targets, "buy": None, "sell": None, "capital_pnls": [],
                                "risk": {"mae": None, "mfe": None, "mae_source": "oos_missing"},
+                               "calibration_status": cal_status,
                                "reason": "该模型缺合格 OOS MAE/MFE，风险不可量化 → INSUFFICIENT"}
+            any_pred = True
             continue
-        horizons[label] = _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cfg,
-                                            risk_params, capital, trade_date, mae, mfe,
-                                            model_name, model_version, {}, base_time,
-                                            mae_source="oos", path_meta=None)
+        hd = _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cfg, risk_params,
+                               capital, trade_date, mae, mfe, model_name, model_version, {}, base_time,
+                               mae_source="oos", calibration_status=cal_status, path_meta={"intraday_available": False})
+        hd["calibration_status"] = cal_status
+        horizons[label] = hd
+        any_pred = True
+        if (hd.get("buy") or {}).get("feasible"):
+            any_feasible = True
+    # P1-03：状态按 buy.feasible 判定
+    if any_feasible:
+        status = "OK"
+    elif any_pred:
+        status = "INSUFFICIENT"
+    else:
+        status = "NO_PREDICTION"
     oos0 = _model_oos(symbol, "T+1", model_name, model_version)
     return {"model_name": model_name, "model_version": model_version, "artifact_id": aid,
-            "source": "prediction_event", "status": "OK" if any(
-                (horizons.get(l, {}) or {}).get("buy") for l, _ in HORIZONS) else "INSUFFICIENT",
-            "horizons": horizons, "oos": oos0, "calibration": {"status": "nominal_uncalibrated"}}
+            "feature_version": fv, "source": "prediction_event", "status": status,
+            "horizons": horizons, "oos": oos0, "calibration": {"status": calib_used},
+            "decision_basis": "real_model"}
 
 
 def build_center_payload(symbol="600000", capital=30000, history_days=120):
@@ -283,50 +405,67 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
     last_close = float(df["close"].iloc[-1])
     secid = em_client.secid(symbol)
     spot = em_client.spot_by_code().get(symbol) or {}
-    quote_time = _real_quote_time(symbol, secid)   # P1：真实行情时间；缺失 None
+    quote_time = _real_quote_time(symbol, secid)
     current_price = float(spot.get("price") or last_close)
     prev_close = float(spot.get("pre_close") or last_close)
     name = spot.get("name") or str(df["name"].iloc[-1])
     is_st = "ST" in str(name).upper()
     board = _board_of(symbol)
     cfg = _cost_cfg()
+    rule, status_uncertain = _build_rule(symbol, last_date, current_price, board, is_st)
     risk_params = {"r_min": 0.005, "dd_max_ratio": 0.10, "rr_min": 1.0, "alpha": 1.5,
                    "gap_ratio": 0.01, "min_stop_dist": 0.005, "max_acceptable_loss_ratio": 0.08}
 
-    # ---- 多模型：统计估算 + 各真实事件的模型 + 缺失模型的 NO_PREDICTION ----
     models = []
     stat_block = _statistical_block(df, symbol, current_price, prev_close, board, is_st, cfg,
-                                     risk_params, capital, last_date, quote_time)
+                                    risk_params, capital, last_date, quote_time, rule, status_uncertain)
     models.append(stat_block)
-
     try:
         from .. import prediction_events as pe
         all_events = pe.list_prediction_events(symbol=symbol) or []
     except Exception:
         all_events = []
-    # 按 (model_name, model_version) 分组；每模型每周期取一条事件
     grouped = {}
     for ev in all_events:
         key = (str(ev.get("model_name")), str(ev.get("model_version")))
         grouped.setdefault(key, {}).setdefault(str(ev.get("horizon")), []).append(ev)
     for (mn, mv), byh in grouped.items():
         models.append(_event_model_block(mn, mv, byh, symbol, current_price, prev_close, board,
-                                         is_st, cfg, risk_params, capital, last_date, quote_time))
+                                         is_st, cfg, risk_params, capital, last_date, quote_time, rule))
     present = set(str(k[0]) for k in grouped.keys())
     for rm in REQUIRED_MODELS:
         if rm not in present:
             models.append({"model_name": rm, "model_version": None, "artifact_id": None,
-                           "source": "prediction_event", "status": "NO_PREDICTION",
+                           "source": "prediction_event", "status": "NO_PREDICTION", "feature_version": None,
                            "horizons": {l: {"status": "NO_PREDICTION", "horizon_days": h, "quantiles": None,
                                             "buy": None, "sell": None, "capital_pnls": [], "risk": None,
                                             "reason": "无该模型真实预测事件"} for l, h in HORIZONS},
                            "oos": {"status": "NO_PREDICTION", "sample_count": 0},
-                           "calibration": {"status": "nominal_uncalibrated"}})
+                           "calibration": {"status": "nominal_uncalibrated"}, "decision_basis": "none"})
 
-    # 顶层 horizons 用统计估算（供总览/图表用，标注 ESTIMATE）
-    horizons = stat_block["horizons"]
+    # P1-01：采纳真实模型（OK 且至少一周期 feasible），否则统计基线；否则无有效模型
+    def _best_nr(m):
+        nrs = [((m["horizons"].get(l) or {}).get("buy") or {}).get("net_return") for l, _ in HORIZONS]
+        nrs = [x for x in nrs if x is not None]
+        return max(nrs) if nrs else -9e9
+    real_ok = [m for m in models if m.get("source") == "prediction_event" and m.get("status") == "OK"]
+    if real_ok:
+        adopted = max(real_ok, key=_best_nr)
+        horizons = adopted["horizons"]
+        decision_basis = "real_model"
+        adopted_model = {"model_name": adopted["model_name"], "model_version": adopted["model_version"],
+                         "artifact_id": adopted["artifact_id"], "feature_version": adopted.get("feature_version"),
+                         "source": "prediction_event"}
+    elif any(((stat_block["horizons"].get(l) or {}).get("buy") or {}).get("feasible") for l, _ in HORIZONS):
+        horizons = stat_block["horizons"]
+        decision_basis = "statistical_baseline_only"
+        adopted_model = {"model_name": "statistical_mc", "model_version": stat_block["model_version"],
+                         "artifact_id": None, "source": "computed_estimate_on_real_kline"}
+    else:
+        horizons = stat_block["horizons"]
+        decision_basis = "none"
+        adopted_model = None
 
-    # 估算周期排序（不称“最佳/推荐”）
     ranking = []
     for label, h in HORIZONS:
         b = (horizons.get(label) or {}).get("buy") or {}
@@ -342,10 +481,16 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
     history = [{"date": str(r["date"])[:10], "open": float(r["open"]), "close": float(r["close"]),
                 "high": float(r["high"]), "low": float(r["low"])} for _, r in hist.iterrows()]
 
+    if decision_basis == "none":
+        decision_status = "NO_VALID_MODEL_DECISION"
+    else:
+        decision_status = rec.get("status") or "BLOCKED"
     overview = {
+        "decision_basis": decision_basis,
+        "adopted_model": adopted_model,
         "estimated_horizon_ranking": ranking,
         "estimated_best_horizon": est_best,
-        "decision_status": rec.get("status") if rec else "BLOCKED",
+        "decision_status": decision_status,
         "buy_range_low": rbuy.get("legal_price_limit_low"),
         "buy_range_high": rbuy.get("max_acceptable_buy_price"),
         "max_acceptable_buy_price": rbuy.get("max_acceptable_buy_price"),
@@ -356,12 +501,13 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
         "expected_net_return": rbuy.get("net_return"),
         "potential_loss_rate": (None if not rbuy.get("loss_amt") or not capital else round(-abs(rbuy["loss_amt"]) / capital, 4)),
         "capital": capital,
-        "note": "周期排序为未经验证的估算排序（estimated_horizon_ranking），不称“最佳投资周期”；合理买入下限/首选入场价需经验证入场模型，当前 null。",
+        "note": "decision_basis=real_model 时为真实模型结论；statistical_baseline_only 仅为统计估算基线（非多模型结论）；none=无合格模型。周期排序为未验证估算排序。",
     }
 
     evidence = {
         "price_class": "LATEST_MARKET_QUOTE" if quote_time else "UNKNOWN",
         "quote_time_available": bool(quote_time),
+        "rule_uncertain": bool(status_uncertain),
         "cost_status": cfg.cost_status,
         "cost_note": "server_managed_default 公开标准费率（程序内置估算，非 user_confirmed、非 broker_verified）",
         "oos_status": _model_reliability(symbol).get("status"),
@@ -370,8 +516,8 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
         "not_live_ready_reason": ("行情报价时间缺失(UNKNOWN)" if not quote_time else "最新行情非实时可执行盘口") +
                                  " + 成本未券商核验 + 无 OOS/校准证据",
         "block_reasons": ([] if quote_time else ["quote_time=UNKNOWN"]) +
-                         ["oos_sample=0", "calibration_evidence=none", "cost=server_managed_default",
-                          "price=LATEST_MARKET_QUOTE"],
+                         ["oos_sample=0", "cost=server_managed_default", "price=LATEST_MARKET_QUOTE"] +
+                         (["rule_uncertain"] if status_uncertain else []),
     }
 
     calc_trace = {
@@ -381,11 +527,12 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
         "cost": {**cfg.to_dict(), "source": "server_managed_default(program_builtin)", "confirmed_at": None},
         "models": [{"model_name": m["model_name"], "model_version": m["model_version"],
                     "source": m["source"], "status": m["status"]} for m in models],
+        "decision_basis": decision_basis,
         "formula": {"buy": "反向逐 tick 求解 净收益≥r_min / 最大亏损≤dd_max / 净RR≥rr_min / 止损可执行 / 整手资金 / 涨跌停 的最高买入价",
                     "sell": "build_exit_plan：止盈=P75/P90终点情景，首选卖出=P50，止损=stop_ref，保本价覆盖双边成本，时间退出用交易日历",
                     "net": "net_pnl = order_sell_proceeds - order_buy_cost",
-                    "multi_day": "T+3/T+5 逐日路径模拟（每日按当日前收涨跌停约束），终点不被单日价格带裁剪"},
-        "block_reason_detail": "ESTIMATE 级：无真实 OOS + 校准、成本 server_managed_default、价格最新行情；非正式 OK / 非 LIVE_READY。",
+                    "multi_day": "T+3/T+5 逐日路径模拟（每日按当日前收涨跌停约束），区分 intraday_path 与 close_path"},
+        "block_reason_detail": "ESTIMATE 级：无真实 OOS/校准时如实标注；成本 server_managed_default、价格最新行情；非正式 OK / 非 LIVE_READY。",
     }
 
     return {
