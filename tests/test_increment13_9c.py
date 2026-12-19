@@ -48,7 +48,7 @@ def _add_elig_dated(symbol, horizon, mn, mv, i, date_str):
     rec.update({
         "prediction_event_id": "pe%d" % i, "label_id": "lb%d" % i,
         "symbol": symbol, "horizon": horizon, "model_name": mn, "model_version": mv,
-        "feature_version": FV, "calibration_version": "cv1",
+        "feature_version": FV, "calibration_version": "cv1", "model_artifact_id": "A1",
         "prediction_distribution_json": json.dumps(_dist()),
         "actual_ohlc_json": json.dumps({"high": 100.5, "low": 99.5, "close": 100.0}),
         "eligibility_status": schemas.ELIGIBLE, "evaluation_status": schemas.EVAL_EVALUATED,

@@ -158,28 +158,31 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
         raise PredictionEventError("feature_snapshot_id 必填")
     if not str(model_version or "").strip():
         raise PredictionEventError("model_version 必填")
-    # 13.9e P0-01：写入即校验制品身份（存在 + 与事件模型身份一致 + production），fail-closed
+    # 13.9g P1-02：写入前统一执行制品身份解析（无论是否传入 model_artifact_id）
+    # 真实的持久化 ML 模型必须绑定可唯一解析的 production 制品；计算型/统计基线模型无持久制品，不强制绑定。
+    from .models import artifact_registry as _ar
+    _REQUIRED_ARTIFACT_MODELS = {"lightgbm", "xgboost"}
+    _ev_ident = {"model_name": model_name, "model_version": model_version,
+                 "feature_version": feature_version}
     if model_artifact_id:
-        try:
-            from .models import artifact_registry as _ar
-            _art = _ar.get_artifact(model_artifact_id)
-        except Exception:
-            _art = None
+        _art = _ar.get_artifact(model_artifact_id)
         if not _art:
             raise PredictionEventError("model_artifact_id 未在制品注册表登记")
-        _reg_missing = _ar.missing_identity_fields(_art)
-        if _reg_missing:
-            raise PredictionEventError("模型制品身份字段不完整(%s)，拒绝写入" % ",".join(_reg_missing))
-        _ev_ident = {"model_name": model_name, "model_version": model_version,
-                     "feature_version": feature_version}
-        _ev_missing = _ar.missing_identity_fields(_ev_ident)
-        if _ev_missing:
-            raise PredictionEventError("预测事件身份字段不完整(%s)，拒绝写入" % ",".join(_ev_missing))
-        for _f in _ar.REQUIRED_IDENTITY_FIELDS:
-            if str(_ev_ident[_f]) != str(_art.get(_f)):
-                raise PredictionEventError("model_artifact_id 与事件模型身份不一致(%s)" % _f)
-        if not _ar.is_production_purpose(_art.get("artifact_purpose")):
-            raise PredictionEventError("model_artifact_id 非 production 用途")
+        _res = _ar.resolve_and_validate_event_artifact(
+            dict(_ev_ident, model_artifact_id=model_artifact_id),
+            model_name=model_name, model_version=model_version, feature_version=feature_version)
+        if _res.get("status") != "OK":
+            raise PredictionEventError("model_artifact_id 身份校验失败(%s)" % _res.get("reason"))
+    else:
+        _res = _ar.resolve_and_validate_event_artifact(
+            dict(_ev_ident), model_name=model_name, model_version=model_version,
+            feature_version=feature_version)
+        if _res.get("status") == "OK":
+            model_artifact_id = _res["artifact_id"]      # 13.9g P1-02：唯一解析成功→自动绑定
+        elif model_name in _REQUIRED_ARTIFACT_MODELS:
+            raise PredictionEventError("事件制品身份无法唯一解析(%s)，拒绝写入" % _res.get("status"))
+        else:
+            model_artifact_id = None                     # 计算型模型：无持久制品，不强绑
 
     ev = dict(pit_evidence or {})
     for k, v in (("data_as_of", data_as_of), ("first_observed_at", first_observed_at),

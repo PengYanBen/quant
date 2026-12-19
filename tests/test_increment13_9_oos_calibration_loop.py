@@ -48,7 +48,7 @@ def _add_elig(symbol, horizon, mn, mv, dist, actual, i):
     rec.update({
         "prediction_event_id": "pe%d" % i, "label_id": "lb%d" % i,
         "symbol": symbol, "horizon": horizon, "model_name": mn, "model_version": mv,
-        "feature_version": FV, "calibration_version": "cv1",
+        "feature_version": FV, "calibration_version": "cv1", "model_artifact_id": "A1",
         "prediction_distribution_json": json.dumps(dist), "actual_ohlc_json": json.dumps(actual),
         "eligibility_status": schemas.ELIGIBLE, "evaluation_status": schemas.EVAL_EVALUATED,
         "oos_status": schemas.OOS_VALID, "sample_date": "2026-05-%02d" % ((i % 28) + 1),

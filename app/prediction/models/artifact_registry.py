@@ -178,21 +178,32 @@ def find_artifact_by_model(model_name, model_version=None, purpose="production",
 
 
 def resolve_and_validate_event_artifact(event, model_name=None, model_version=None, feature_version=None):
-    """13.9f P0-01/P0-02：统一校验「事件声明的模型身份 vs 制品注册表」，供 OOS/校准/决策复用。
+    """13.9f P0-01/P0-02 + 13.9g P1-01：统一校验「事件声明的模型身份 vs 制品注册表」。
 
     返回 {status, artifact_id, artifact, reason}，status ∈ OK/REJECT/BLOCKED/AMBIGUOUS/NOT_FOUND。
-    fail-closed 核心原则：制品身份无法**完整**确认时，一律不得返回 OK。
+    fail-closed：制品身份无法完整确认时一律不得 OK。
 
-    - 事件携带 model_artifact_id：存在性 + artifact_id 与实际记录对应 + 注册表必要身份字段完整
-      + 事件必要身份字段完整 + model_name/model_version/feature_version 严格相等 + production 用途。
-    - 事件未携带 model_artifact_id：必须能按 (model_name, model_version, feature_version) 唯一解析到
-      **完整身份且 production** 的制品；字段缺失/多候选/无候选一律阻断（禁止"双方为空视为一致"）。
+    13.9g P1-01：先独立检查**事件自身**的 model_name/model_version/feature_version，缺失即 BLOCKED；
+    调用方传入的身份参数只作"期望身份约束"，与事件自身不一致→REJECT，绝不填补/覆盖事件身份字段。
     """
     event = event or {}
-    mn = model_name if model_name not in (None, "") else event.get("model_name")
-    mv = model_version if model_version not in (None, "") else event.get("model_version")
-    fv = feature_version if feature_version not in (None, "") else event.get("feature_version")
-    effective = {"model_name": mn, "model_version": mv, "feature_version": fv}
+    ev_ident = {"model_name": event.get("model_name"),
+                "model_version": event.get("model_version"),
+                "feature_version": event.get("feature_version")}
+    ev_missing = missing_identity_fields(ev_ident)
+    if ev_missing:
+        return {"status": "BLOCKED", "artifact_id": event.get("model_artifact_id"), "artifact": None,
+                "reason": "event_identity_incomplete(%s)" % ",".join(ev_missing)}
+    expect = {"model_name": model_name, "model_version": model_version, "feature_version": feature_version}
+    exp_mism = []
+    for f in REQUIRED_IDENTITY_FIELDS:
+        evv = expect[f]
+        if evv not in (None, "") and str(evv) != str(ev_ident[f]):
+            exp_mism.append("%s:event=%s,expected=%s" % (f, ev_ident[f], evv))
+    if exp_mism:
+        return {"status": "REJECT", "artifact_id": event.get("model_artifact_id"), "artifact": None,
+                "reason": "event_identity_conflicts_caller(%s)" % ",".join(exp_mism)}
+    effective = dict(ev_ident)
     ev_aid = event.get("model_artifact_id")
     if ev_aid:
         art = get_artifact(ev_aid)
@@ -206,10 +217,6 @@ def resolve_and_validate_event_artifact(event, model_name=None, model_version=No
         if reg_missing:
             return {"status": "BLOCKED", "artifact_id": ev_aid, "artifact": art,
                     "reason": "registry_identity_incomplete(%s)" % ",".join(reg_missing)}
-        ev_missing = missing_identity_fields(effective)
-        if ev_missing:
-            return {"status": "REJECT", "artifact_id": ev_aid, "artifact": art,
-                    "reason": "event_identity_incomplete(%s)" % ",".join(ev_missing)}
         mism = []
         for field in REQUIRED_IDENTITY_FIELDS:
             if str(effective[field]) != str(art.get(field)):
@@ -221,12 +228,11 @@ def resolve_and_validate_event_artifact(event, model_name=None, model_version=No
             return {"status": "BLOCKED", "artifact_id": ev_aid, "artifact": art,
                     "reason": "artifact_not_production_purpose(%s)" % art.get("artifact_purpose")}
         return {"status": "OK", "artifact_id": ev_aid, "artifact": art, "reason": None}
-    # 无 artifact_id：必须按完整身份唯一解析（禁止把"缺失/多候选/无候选"当作兼容通过）
-    ev_missing = missing_identity_fields(effective)
-    if ev_missing:
-        return {"status": "BLOCKED", "artifact_id": None, "artifact": None,
-                "reason": "event_identity_incomplete(%s)" % ",".join(ev_missing)}
-    res = resolve_artifact_identity(model_name=mn, model_version=mv, purpose=PRODUCTION_PURPOSE, feature_version=fv)
+    # 无 artifact_id：按事件自身完整身份唯一解析（缺失已在函数入口阻断）
+    res = resolve_artifact_identity(model_name=effective["model_name"],
+                                    model_version=effective["model_version"],
+                                    purpose=PRODUCTION_PURPOSE,
+                                    feature_version=effective["feature_version"])
     if res["status"] == "AMBIGUOUS_ARTIFACT":
         return {"status": "AMBIGUOUS", "artifact_id": None, "artifact": None,
                 "reason": "artifact_ambiguous(%d candidates)" % len(res["candidates"])}

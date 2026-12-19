@@ -310,12 +310,14 @@ def _strict_time_ordering(ev):
     return True, None
 
 
-def _select_valid_event(events, analysis_date, aid=None):
-    """13.9e P1-02/P1-04 + 13.9f P1-01：选有效事件（status/分布/PIT/日期/制品一致），并标注严格时间顺序。
+def _select_valid_event(events, analysis_date, aid=None, model_name=None, model_version=None,
+                        feature_version=None):
+    """13.9e P1-02/P1-04 + 13.9f P1-01 + 13.9g P0-01：选有效事件并**逐条独立**校验制品身份。
 
-    时间字段缺失/不可解析/顺序错误不再直接丢弃，而是标记 _strict_time_ok=False（保留研究用途，
-    但不得进入严格可信决策）。"""
+    每条候选事件必须独立通过 resolve_and_validate_event_artifact 解析出与本次决策一致的 artifact_id，
+    不得继承其他事件的 artifact_id；解析失败/多候选/缺失/不一致 → 丢弃该候选（不调用 OOS/校准）。"""
     from .. import prediction_events as pe
+    from ..models import artifact_registry as ar
     best = None
     best_das = None
     for ev in (events or []):
@@ -326,7 +328,6 @@ def _select_valid_event(events, analysis_date, aid=None):
             continue
         if str(ev.get("pit_status") or "").upper() in ("BLOCKED",):
             continue
-        # P1-04：prediction_cutoff 必须存在且不晚于分析日期（禁止未来数据/缺 cutoff 冒充当前）
         cutoff = str(ev.get("prediction_cutoff") or "")[:10]
         if not cutoff:
             continue
@@ -335,8 +336,21 @@ def _select_valid_event(events, analysis_date, aid=None):
         das = str(ev.get("data_as_of") or "")[:10]
         if das and analysis_date and das > str(analysis_date)[:10]:
             continue
-        if aid and ev.get("model_artifact_id") and ev.get("model_artifact_id") != aid:
-            continue
+        # 13.9g P0-01：逐条独立解析，必须等于本次决策 artifact_id（禁止继承/补身份）。
+        # 仅补齐分组键 model_name/model_version（缺失时用本组模型；绝不补 artifact_id / feature_version）。
+        if aid is not None:
+            _eff = dict(ev)
+            if _eff.get("model_name") in (None, ""):
+                _eff["model_name"] = model_name
+            if _eff.get("model_version") in (None, ""):
+                _eff["model_version"] = model_version
+            try:
+                _r = ar.resolve_and_validate_event_artifact(
+                    _eff, model_name=model_name, model_version=model_version, feature_version=feature_version)
+            except Exception:
+                _r = {"status": "ERROR"}
+            if _r.get("status") != "OK" or _r.get("artifact_id") != aid:
+                continue
         _time_ok, _time_reason = _strict_time_ordering(ev)
         cand = dict(ev)
         cand["_strict_time_ok"] = bool(_time_ok)
@@ -373,7 +387,13 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
     art_reason = None
     try:
         from ..models import artifact_registry as ar
-        _res = ar.resolve_and_validate_event_artifact(any_ev, model_name=model_name,
+        # 仅补齐分组键（缺失时用本组模型；绝不补 artifact_id / feature_version）
+        _any_eff = dict(any_ev)
+        if _any_eff.get("model_name") in (None, ""):
+            _any_eff["model_name"] = model_name
+        if _any_eff.get("model_version") in (None, ""):
+            _any_eff["model_version"] = model_version
+        _res = ar.resolve_and_validate_event_artifact(_any_eff, model_name=model_name,
                                                       model_version=model_version, feature_version=fv)
         art_status = _res.get("status") or "ERROR"
         art_reason = _res.get("reason")
@@ -399,7 +419,9 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
     any_feasible = False; strict_feasible = False; any_pred = False
     calib_used = "nominal_uncalibrated"
     for label, h in HORIZONS:
-        ev = _select_valid_event(events_by_h.get(label), trade_date, aid)
+        ev = _select_valid_event(events_by_h.get(label), trade_date, aid,
+                               model_name=model_name, model_version=model_version,
+                               feature_version=fv)
         if not ev:
             horizons[label] = {"status": "NO_PREDICTION", "target_date": None, "horizon_days": h,
                                "quantiles": None, "buy": None, "sell": None, "capital_pnls": [],

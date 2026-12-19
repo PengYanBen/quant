@@ -104,10 +104,11 @@ def run_oos_evaluation(symbol=None, horizon=None, limit=5000, include_fixtures=F
 # P0-01：时间隔离的校准/验证
 # ============================================================
 def _records_for_group(symbol, horizon, model_name, model_version, feature_version=None,
-                       calibration_version=None, include_fixtures=False):
+                       calibration_version=None, artifact_id=None, include_fixtures=False):
     return repository.list_evaluations(
         symbol=symbol, horizon=horizon, model_name=model_name, model_version=model_version,
         feature_version=feature_version, calibration_version=calibration_version,
+        model_artifact_id=artifact_id,
         eligibility_status=schemas.ELIGIBLE, include_fixtures=include_fixtures)
 
 
@@ -150,8 +151,17 @@ def build_calibration(symbol, horizon, model_name, model_version, feature_versio
     min_samples = (int(min_samples) if min_samples is not None
                    else int(getattr(pconfig, "PREDICTION_CALIBRATION_MIN_SAMPLES", 20)))
     split_ratio = float(getattr(pconfig, "PREDICTION_CALIBRATION_SPLIT_RATIO", 0.7) or 0.7)
+    # 13.9g P1-03：先唯一解析 production artifact_id，再按 artifact_id 取样本（禁止跨制品校准）
+    from ..models import artifact_registry as _ar
+    _aid_res = _ar.resolve_artifact_identity(model_name, model_version=model_version,
+                                             purpose=_ar.PRODUCTION_PURPOSE, feature_version=feature_version)
+    if _aid_res.get("status") != "OK" or not _aid_res.get("artifact_id"):
+        return {"status": "INSUFFICIENT",
+                "reason": "artifact_identity_unresolved_for_calibration(%s)" % _aid_res.get("status")}
+    aid = _aid_res["artifact_id"]
     recs = _records_for_group(symbol, horizon, model_name, model_version, feature_version=feature_version,
-                              calibration_version=calibration_version, include_fixtures=include_fixtures)
+                              calibration_version=calibration_version, artifact_id=aid,
+                              include_fixtures=include_fixtures)
     rows = _pair_records(recs)
     n = len(rows)
     n_calib = int(math.floor(n * split_ratio))
@@ -196,10 +206,7 @@ def build_calibration(symbol, horizon, model_name, model_version, feature_versio
     val_dates = sorted(x["sample_date"] for x in val if x["sample_date"])
     calib_period = ("%s~%s" % (calib_dates[0], calib_dates[-1])) if calib_dates else None
     val_period = ("%s~%s" % (val_dates[0], val_dates[-1])) if val_dates else None
-    aid = _resolve_artifact_id(model_name, model_version, feature_version)
-    if not aid:  # 13.9e P1-03：制品无法唯一确认/身份缺失 → 不登记 validated，fail-closed
-        return {"status": "INSUFFICIENT", "reason": "artifact_identity_unresolved_for_calibration",
-                "calibration_sample_count": n_calib, "validation_sample_count": n_val}
+    # 13.9g P1-03：aid 已在取样本前唯一解析并绑定（见上），此处不再二次解析
     ev = cal_store.register_evidence({
         "symbol": symbol, "horizon": horizon, "model_name": model_name, "model_version": model_version,
         "artifact_id": aid, "feature_version": feature_version, "calibration_version": calibration_version,
