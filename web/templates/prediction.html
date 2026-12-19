@@ -32,6 +32,28 @@
   .grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
   @media(max-width:900px){.grid-3{grid-template-columns:1fr}}
   .p-up{color:#22c55e}.p-down{color:#ef4444}
+
+  .dc-banner{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35);border-radius:10px;padding:8px 12px;font-size:13px;margin-bottom:10px;color:var(--txt)}
+  .dc-mod{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:12px}
+  .dc-mod-h{font-weight:600;font-size:14px;margin-bottom:8px;color:var(--txt)}
+  .dc-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  @media(max-width:900px){.dc-grid{grid-template-columns:1fr 1fr}}
+  .dc-kv{background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:8px 10px}
+  .dc-k{font-size:11px;color:var(--muted,#8b97a8)}
+  .dc-v{font-size:15px;font-weight:600;color:var(--txt);margin-top:2px}
+  .dc-hz-wrap{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  @media(max-width:1000px){.dc-hz-wrap{grid-template-columns:1fr}}
+  .dc-hz-card{border:1px solid var(--line);border-radius:10px;padding:10px}
+  .dc-hz-title{font-weight:600;font-size:13px;margin-bottom:6px;color:var(--txt)}
+  .dc-charts{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:1000px){.dc-charts{grid-template-columns:1fr}}
+  .dc-link{color:#3b82f6;cursor:pointer}
+  .dc-modal{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;display:flex;align-items:center;justify-content:center}
+  .dc-modal-inner{background:var(--card,#0f1620);border:1px solid var(--line);border-radius:12px;max-width:900px;width:92%;max-height:82vh;overflow:auto;padding:16px}
+  .dc-modal-h{font-weight:700;font-size:15px;margin-bottom:10px;color:var(--txt)}
+  .dc-x{float:right;cursor:pointer;color:#ef4444}
+  .dc-trace h4{margin:12px 0 4px;font-size:13px;color:var(--txt)}
+  .dc-trace pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;font-size:11px;white-space:pre-wrap;word-break:break-all;color:var(--txt);max-height:220px;overflow:auto}
 </style>
 
 <!-- 统一预测入口 -->
@@ -100,6 +122,23 @@
   </div>
 </div>
 
+<!-- 交易决策中心（Section 7） -->
+<div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 4px">交易决策中心 <span class="muted tiny">Section 7 · 真实行情 + 实时报价 + 用户确认成本 · 后端全算 · ESTIMATE 级（非可执行建议）</span></h3>
+  <div class="pc-row" style="margin:8px 0 10px">
+    <input id="dcSymbol" placeholder="股票代码，如 600000" value="600000" style="padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);width:150px">
+    <select id="dcCapital" style="padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt)">
+      <option value="10000">资金 1万</option>
+      <option value="30000" selected>资金 3万</option>
+      <option value="50000">资金 5万</option>
+    </select>
+    <button class="btn primary" id="dcRunBtn" onclick="dcRun()">生成决策</button>
+    <span id="dcStatus" class="muted tiny"></span>
+  </div>
+  <div id="dcEvidence"></div>
+  <div id="dcBody"><div class="muted tiny">输入代码后点击「生成决策」。全部数值由后端基于真实行情/报价/成本计算，ESTIMATE 级，非可执行建议。</div></div>
+</div>
+
 <!-- 历史追踪三标签页 -->
 <div class="card" style="margin-top:14px">
   <div class="pc-tabs">
@@ -121,4 +160,5 @@
   <div id="pcTabBody"><div class="muted tiny">切换标签页加载数据。</div></div>
 </div>
 {% endblock %}
-{% block scripts %}<script src="/static/js/prediction.js"></script>{% endblock %}
+{% block scripts %}<script src="/static/js/prediction.js"></script>
+<script src="/static/js/decision_center.js"></script>{% endblock %}

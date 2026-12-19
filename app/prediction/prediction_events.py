@@ -38,10 +38,12 @@ _EVENT_COLS = [
     "pit_status", "claimed_pit_status", "pit_evidence_ref", "pit_evidence_json",
     "vendor", "source_record_id", "pred_distribution_json", "data_fetched_at",
     "vendor_published_at", "first_observed_at", "data_as_of", "created_at",
+    "model_artifact_id",
 ]
 
 _ADDED_COLS = {"claimed_pit_status": "TEXT", "pit_evidence_json": "TEXT",
-               "vendor": "TEXT", "source_record_id": "TEXT", "pred_distribution_json": "TEXT"}
+               "vendor": "TEXT", "source_record_id": "TEXT", "pred_distribution_json": "TEXT",
+               "model_artifact_id": "TEXT"}
 
 
 class PredictionEventError(ValueError):
@@ -137,7 +139,7 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
                             claimed_pit_status=None, data_fetched_at=None, first_observed_at=None,
                             prediction_snapshot_id=None, data_as_of=None, vendor_published_at=None,
                             source_record_id=None, trusted_publish_time=None, local_hash_verified=None,
-                            vendor=None, pred_distribution=None) -> dict:
+                            vendor=None, pred_distribution=None, model_artifact_id=None) -> dict:
     """校验并落库一条预测事件。pit_status 由 compute_pit_status 计算；pred_distribution 由真实推理产出。"""
     st = _aware(prediction_started_at); ct = _aware(prediction_completed_at); fa = _aware(feature_available_at)
     if st is None:
@@ -156,6 +158,31 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
         raise PredictionEventError("feature_snapshot_id 必填")
     if not str(model_version or "").strip():
         raise PredictionEventError("model_version 必填")
+    # 13.9g P1-02：写入前统一执行制品身份解析（无论是否传入 model_artifact_id）
+    # 真实的持久化 ML 模型必须绑定可唯一解析的 production 制品；计算型/统计基线模型无持久制品，不强制绑定。
+    from .models import artifact_registry as _ar
+    _REQUIRED_ARTIFACT_MODELS = {"lightgbm", "xgboost"}
+    _ev_ident = {"model_name": model_name, "model_version": model_version,
+                 "feature_version": feature_version}
+    if model_artifact_id:
+        _art = _ar.get_artifact(model_artifact_id)
+        if not _art:
+            raise PredictionEventError("model_artifact_id 未在制品注册表登记")
+        _res = _ar.resolve_and_validate_event_artifact(
+            dict(_ev_ident, model_artifact_id=model_artifact_id),
+            model_name=model_name, model_version=model_version, feature_version=feature_version)
+        if _res.get("status") != "OK":
+            raise PredictionEventError("model_artifact_id 身份校验失败(%s)" % _res.get("reason"))
+    else:
+        _res = _ar.resolve_and_validate_event_artifact(
+            dict(_ev_ident), model_name=model_name, model_version=model_version,
+            feature_version=feature_version)
+        if _res.get("status") == "OK":
+            model_artifact_id = _res["artifact_id"]      # 13.9g P1-02：唯一解析成功→自动绑定
+        elif model_name in _REQUIRED_ARTIFACT_MODELS:
+            raise PredictionEventError("事件制品身份无法唯一解析(%s)，拒绝写入" % _res.get("status"))
+        else:
+            model_artifact_id = None                     # 计算型模型：无持久制品，不强绑
 
     ev = dict(pit_evidence or {})
     for k, v in (("data_as_of", data_as_of), ("first_observed_at", first_observed_at),
@@ -175,7 +202,7 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
         "feature_snapshot_id": str(feature_snapshot_id),
         "feature_available_at": fa.isoformat(),
         "prediction_started_at": st.isoformat(), "prediction_completed_at": ct.isoformat(),
-        "model_name": model_name, "model_version": model_version,
+        "model_name": model_name, "model_version": model_version, "model_artifact_id": model_artifact_id,
         "feature_version": feature_version, "calibration_version": calibration_version,
         "prediction_cutoff": (prediction_cutoff or None), "prediction_status": prediction_status,
         "pit_status": pit_status, "claimed_pit_status": claimed_pit_status,

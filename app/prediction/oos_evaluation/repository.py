@@ -113,13 +113,14 @@ def get_evaluation(evaluation_id: str):
 
 
 def list_evaluations(symbol=None, horizon=None, model_name=None, model_version=None,
-                     feature_version=None, calibration_version=None,
+                     feature_version=None, calibration_version=None, model_artifact_id=None,
                      eligibility_status=None, include_fixtures=False, limit=100000):
     _ensure()
     where, args = [], []
     for col, val in (("symbol", symbol), ("horizon", horizon), ("model_name", model_name),
                      ("model_version", model_version), ("feature_version", feature_version),
                      ("calibration_version", calibration_version),
+                     ("model_artifact_id", model_artifact_id),
                      ("eligibility_status", eligibility_status)):
         if val is not None:
             where.append("%s=?" % col)

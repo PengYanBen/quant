@@ -147,8 +147,26 @@ def _resolve_calibration(ev, horizon):
     rec = None
     if callable(lookup):
         try:
-            rec = lookup(model_name=ev.get("model_name"), model_version=ev.get("model_version"),
-                         horizon=horizon, calibration_version=cal_version)
+            _aid = None; _astatus = "NOT_FOUND"
+            try:
+                from ..models import artifact_registry as _ar
+                _res = _ar.resolve_artifact_identity(model_name=ev.get("model_name"),
+                                                     model_version=ev.get("model_version"),
+                                                     purpose="production",
+                                                     feature_version=ev.get("feature_version"))
+                _astatus = _res.get("status"); _aid = _res.get("artifact_id")
+            except Exception:
+                _aid = None
+            # P0-02：制品无法唯一确认 → 不消费校准（fail-closed）
+            if _astatus == "OK" and _aid:
+                # P0-01：完整身份 + method/method_version 严格匹配
+                rec = lookup(symbol=ev.get("symbol"), horizon=horizon,
+                             model_name=ev.get("model_name"), model_version=ev.get("model_version"),
+                             artifact_id=_aid, feature_version=ev.get("feature_version"),
+                             calibration_version=cal_version,
+                             method="split_conformal_time_split", method_version="v2")
+            else:
+                out["calibration_blocked_reason"] = "artifact_%s" % _astatus
         except Exception:
             rec = None
     if isinstance(rec, dict) and rec.get("validated") and not rec.get("expired"):

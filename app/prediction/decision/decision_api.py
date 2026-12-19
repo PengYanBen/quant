@@ -288,6 +288,16 @@ def history(symbol: str | None = None, limit: int = 100):
     return {"ok": True, "count": len(rows), "decisions": rows}
 
 
+@router.get("/center")
+def decision_center(symbol: str = "600000", capital: float = 30000):
+    """决策中心（Section 7）：真实行情+实时报价+用户确认成本 → 决策面板 payload（ESTIMATE 级，后端全算）。"""
+    from . import estimate_service
+    try:
+        return estimate_service.build_center_payload(symbol=symbol, capital=capital)
+    except Exception as e:  # noqa
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+
+
 @router.get("/{decision_id}")
 def get_one(decision_id: str):
     rec = decision_repository.get_decision(decision_id)
