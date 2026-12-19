@@ -26,15 +26,46 @@ def _period(recs):
     return ("%s~%s" % (dates[0], dates[-1])) if dates else None
 
 
-def aggregate(symbol=None, horizon=None, model_name=None, model_version=None,
-              feature_version=None, calibration_version=None,
-              min_samples=DEFAULT_MIN_SAMPLES, include_fixtures=False):
-    recs = repository.list_evaluations(
-        symbol=symbol, horizon=horizon, model_name=model_name, model_version=model_version,
-        feature_version=feature_version, calibration_version=calibration_version,
-        eligibility_status=schemas.ELIGIBLE, include_fixtures=include_fixtures)
-    n = len(recs)
-    metrics = {
+_PINBALL_KEYS = ("p10", "p25", "p50", "p75", "p90")
+
+
+def _pinball_mean(recs):
+    """P0-02：按目标聚合 Pinball Loss（P10..P90），跨记录求均值；无则 None。"""
+    agg = {}
+    for field in ("high_pinball_json", "low_pinball_json", "close_pinball_json"):
+        per = {k: [] for k in _PINBALL_KEYS}
+        for r in recs:
+            raw = r.get(field)
+            if not raw:
+                continue
+            try:
+                d = json.loads(raw) if isinstance(raw, str) else raw
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            for k in _PINBALL_KEYS:
+                v = d.get(k)
+                if isinstance(v, (int, float)):
+                    per[k].append(float(v))
+        if any(per[k] for k in per):
+            agg[field.replace("_json", "")] = {k: _mean(per[k]) for k in _PINBALL_KEYS}
+    return agg or None
+
+
+def _market_state_dist(recs):
+    """P0-02：市场状态分布（若记录含 market_state/market_regime 字段）。"""
+    dist = {}
+    for r in recs:
+        st = r.get("market_state") or r.get("market_regime")
+        if st:
+            dist[str(st)] = dist.get(str(st), 0) + 1
+    return dist or None
+
+
+def _summarize(recs):
+    """P0-02：统一指标汇总（供 aggregate 与 aggregate_model_comparison 共用）。"""
+    return {
         "path_mae": _mean([r.get("path_mae") for r in recs]),
         "path_mfe": _mean([r.get("path_mfe") for r in recs]),
         "high_mae": _mean([r.get("high_mae") for r in recs]),
@@ -45,8 +76,21 @@ def aggregate(symbol=None, horizon=None, model_name=None, model_version=None,
         "interval_width_80": _mean([r.get("interval_width_80") for r in recs]),
         "endpoint_return": _mean([r.get("endpoint_return") for r in recs]),
         "executable_return": _mean([r.get("executable_return") for r in recs]),
+        "pinball_loss": _pinball_mean(recs),
+        "market_state_distribution": _market_state_dist(recs),
         "calculation_version": (recs[0].get("calculation_version") if recs else None),
     }
+
+
+def aggregate(symbol=None, horizon=None, model_name=None, model_version=None,
+              feature_version=None, calibration_version=None,
+              min_samples=DEFAULT_MIN_SAMPLES, include_fixtures=False):
+    recs = repository.list_evaluations(
+        symbol=symbol, horizon=horizon, model_name=model_name, model_version=model_version,
+        feature_version=feature_version, calibration_version=calibration_version,
+        eligibility_status=schemas.ELIGIBLE, include_fixtures=include_fixtures)
+    n = len(recs)
+    metrics = _summarize(recs)
     ok = (n >= min_samples and metrics["path_mae"] is not None)
     return {
         "status": "OK" if ok else ("INSUFFICIENT" if n > 0 else "BLOCKED"),
@@ -123,3 +167,38 @@ def overview(include_fixtures=False):
         "top_blocked_reasons": dict(sorted(reasons.items(), key=lambda kv: -kv[1])[:10]),
         "last_evaluated_at": last,
     }
+
+
+
+def aggregate_model_comparison(symbol=None, horizon=None, min_samples=DEFAULT_MIN_SAMPLES,
+                               include_fixtures=False):
+    """P0-02（增量13.9）：模型 OOS 评价对比。
+
+    按 (model_name, model_version, feature_version, calibration_version) 独立分组，
+    每组给出 MAE/MFE/Pinball/覆盖率/区间宽度/样本量/样本区间/状态；样本不足→INSUFFICIENT，
+    无样本→BLOCKED。不同模型/版本绝不混合（LightGBM/XGBoost/ARIMA/GARCH/HMM/MonteCarlo/Ensemble）。
+    """
+    recs = repository.list_evaluations(symbol=symbol, horizon=horizon,
+                                       eligibility_status=schemas.ELIGIBLE,
+                                       include_fixtures=include_fixtures)
+    buckets = {}
+    for r in recs:
+        key = (r.get("model_name"), r.get("model_version"),
+               r.get("feature_version"), r.get("calibration_version"))
+        buckets.setdefault(key, []).append(r)
+    models = []
+    for key, rs in buckets.items():
+        n = len(rs)
+        m = _summarize(rs)
+        status = ("OK" if (n >= min_samples and m.get("path_mae") is not None)
+                  else ("INSUFFICIENT" if n > 0 else "BLOCKED"))
+        models.append({
+            "model_name": key[0], "model_version": key[1], "feature_version": key[2],
+            "calibration_version": key[3], "sample_count": n, "min_samples": int(min_samples),
+            "sample_period": _period(rs), "status": status, "metrics": m,
+        })
+    models.sort(key=lambda x: (str(x["model_name"]), str(x["model_version"])))
+    return {"symbol": symbol, "horizon": horizon, "min_samples": int(min_samples),
+            "model_count": len(models), "models": models,
+            "note": "每个 model_name+model_version+feature_version+calibration_version 独立聚合，绝不混算；"
+                    "无合格真实 OOS 样本的模型为 INSUFFICIENT/BLOCKED，不填充虚构数据。"}

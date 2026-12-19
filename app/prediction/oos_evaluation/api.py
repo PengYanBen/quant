@@ -37,6 +37,15 @@ def oos_aggregate(symbol: str = None, horizon: str = None, model_name: str = Non
         return JSONResponse({"status": "BLOCKED", "error": type(e).__name__}, status_code=200)
 
 
+@router.get("/oos/models")
+def oos_models(symbol: str = None, horizon: str = None, min_samples: int = agg.DEFAULT_MIN_SAMPLES):
+    try:
+        return JSONResponse(agg.aggregate_model_comparison(
+            symbol=symbol, horizon=horizon, min_samples=min_samples))
+    except Exception as e:  # noqa
+        return JSONResponse({"status": "BLOCKED", "error": type(e).__name__}, status_code=200)
+
+
 @router.get("/oos/groups")
 def oos_groups():
     try:

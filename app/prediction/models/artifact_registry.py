@@ -1,0 +1,157 @@
+"""模型制品注册表（P0-05，增量13.9）：训练产物身份的服务器端可信存储。
+
+Validator 必须按 ``artifact_id`` 从本表**重读**模型身份（model_name / model_version /
+algorithm_version / training_cutoff / training_dataset_fingerprint / feature_version /
+feature_schema_version / artifact_purpose / training_sample_count / validation_receipt /
+artifact_hash / created_at），**不得**直接相信调用方（客户端）传入的这些字段。
+
+- 存于 ``PREDICTION_DB_PATH``，独立表 ``model_artifacts``，与 OOS 评估表同库不同表。
+- 按 ``artifact_id`` 幂等 upsert；不触碰历史 OOS 评估记录。
+- 训练持久化（multitarget.train_and_persist_artifact）在保存产物后调用 register_from_manifest 注册。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+
+from .. import config as pconfig
+
+_lock = threading.RLock()
+_inited = set()
+
+COLUMNS = {
+    "artifact_id": "TEXT PRIMARY KEY",
+    "model_name": "TEXT",
+    "model_version": "TEXT",
+    "algorithm_version": "TEXT",
+    "training_cutoff": "TEXT",
+    "training_dataset_fingerprint": "TEXT",
+    "feature_version": "TEXT",
+    "feature_schema_version": "TEXT",
+    "artifact_purpose": "TEXT",
+    "training_sample_count": "INTEGER",
+    "validation_receipt": "TEXT",
+    "artifact_hash": "TEXT",
+    "created_at": "REAL",
+}
+_COLS = list(COLUMNS.keys())
+
+
+def _db_path():
+    return pconfig.PREDICTION_DB_PATH
+
+
+def _conn():
+    c = sqlite3.connect(_db_path(), timeout=30, check_same_thread=False)
+    c.execute("PRAGMA journal_mode=WAL")
+    return c
+
+
+def reset_for_tests():
+    """测试：切换 PREDICTION_DB_PATH 后清空已初始化缓存。"""
+    _inited.clear()
+
+
+def init_table():
+    path = _db_path()
+    with _lock:
+        c = _conn()
+        try:
+            cols_sql = ", ".join("%s %s" % (n, t) for n, t in COLUMNS.items())
+            c.execute("CREATE TABLE IF NOT EXISTS model_artifacts(%s)" % cols_sql)
+            existing = {row[1] for row in c.execute("PRAGMA table_info(model_artifacts)").fetchall()}
+            for n, t in COLUMNS.items():
+                if n not in existing and "PRIMARY KEY" not in t:
+                    try:
+                        c.execute("ALTER TABLE model_artifacts ADD COLUMN %s %s" % (n, t))
+                    except Exception:
+                        pass
+            c.commit()
+        finally:
+            c.close()
+        _inited.add(path)
+
+
+def _ensure():
+    if _db_path() not in _inited:
+        init_table()
+
+
+def register_artifact(rec: dict) -> dict:
+    """注册/幂等更新一条模型制品身份记录（按 artifact_id）。返回库中实际记录。"""
+    _ensure()
+    d = dict(rec)
+    if not d.get("artifact_id"):
+        raise ValueError("artifact_id_required")
+    if d.get("created_at") is None:
+        d["created_at"] = time.time()
+    if isinstance(d.get("validation_receipt"), (dict, list)):
+        d["validation_receipt"] = json.dumps(d["validation_receipt"], ensure_ascii=False, default=str)
+    vals = [d.get(c) for c in _COLS]
+    with _lock:
+        c = _conn()
+        try:
+            c.execute("INSERT OR REPLACE INTO model_artifacts(%s) VALUES(%s)"
+                      % (",".join(_COLS), ",".join(["?"] * len(_COLS))), tuple(vals))
+            c.commit()
+            row = c.execute("SELECT %s FROM model_artifacts WHERE artifact_id=?" % ",".join(_COLS),
+                            (str(d["artifact_id"]),)).fetchone()
+        finally:
+            c.close()
+    return dict(zip(_COLS, row)) if row else d
+
+
+def get_artifact(artifact_id):
+    """按 artifact_id 从可信表重读模型制品身份；不存在返回 None。"""
+    if not artifact_id:
+        return None
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            row = c.execute("SELECT %s FROM model_artifacts WHERE artifact_id=?" % ",".join(_COLS),
+                            (str(artifact_id),)).fetchone()
+        finally:
+            c.close()
+    return dict(zip(_COLS, row)) if row else None
+
+
+def list_artifacts(model_name=None):
+    _ensure()
+    sql = "SELECT %s FROM model_artifacts" % ",".join(_COLS)
+    args = ()
+    if model_name:
+        sql += " WHERE model_name=?"
+        args = (str(model_name),)
+    with _lock:
+        c = _conn()
+        try:
+            rows = c.execute(sql, args).fetchall()
+        finally:
+            c.close()
+    return [dict(zip(_COLS, r)) for r in rows]
+
+
+def register_from_manifest(manifest: dict, model_name=None):
+    """从 multitarget 产物 manifest 注册一条模型身份记录（训练持久化时调用）。"""
+    m = manifest or {}
+    aid = m.get("artifact_id")
+    if not aid:
+        return None
+    rec = {
+        "artifact_id": aid,
+        "model_name": model_name or m.get("model_type"),
+        "model_version": m.get("model_version"),
+        "algorithm_version": m.get("objective") or m.get("model_type"),
+        "training_cutoff": m.get("training_cutoff"),
+        "training_dataset_fingerprint": m.get("dataset_fingerprint") or m.get("matrix_fingerprint"),
+        "feature_version": m.get("feature_version") or m.get("feature_schema_version"),
+        "feature_schema_version": m.get("feature_schema_version"),
+        "artifact_purpose": m.get("purpose") or "production",
+        "training_sample_count": m.get("training_sample_count") or m.get("sample_count"),
+        "validation_receipt": m.get("validation_receipt"),
+        "artifact_hash": m.get("pickle_sha256"),
+    }
+    return register_artifact(rec)

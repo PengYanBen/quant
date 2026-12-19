@@ -111,6 +111,55 @@ def _classify_trade_price(adjust, adjust_method, close):
     return "ADJUSTMENT_UNKNOWN", None, None, basis
 
 
+# P0-04（增量13.9）：统一价格类型枚举
+PRICE_CLASS_HISTORICAL_CLOSE = "HISTORICAL_CLOSE"
+PRICE_CLASS_LATEST_MARKET_QUOTE = "LATEST_MARKET_QUOTE"
+PRICE_CLASS_LIVE_EXECUTABLE_QUOTE = "LIVE_EXECUTABLE_QUOTE"
+PRICE_CLASS_ADJUSTED_REFERENCE_PRICE = "ADJUSTED_REFERENCE_PRICE"
+PRICE_CLASS_UNKNOWN = "UNKNOWN"
+PRICE_CLASSES = (PRICE_CLASS_HISTORICAL_CLOSE, PRICE_CLASS_LATEST_MARKET_QUOTE,
+                 PRICE_CLASS_LIVE_EXECUTABLE_QUOTE, PRICE_CLASS_ADJUSTED_REFERENCE_PRICE,
+                 PRICE_CLASS_UNKNOWN)
+
+
+def _classify_price_class(meta, trading_price_status):
+    """P0-04：区分历史收盘 / 最新行情 / 实时可执行 / 复权参考 / 未知。
+    Data Snapshot 默认为历史收盘；只有快照显式声明实时报价且带有效报价时间，才可能归为实时类型。
+    返回 (price_class, quote_time)。
+    """
+    m = meta or {}
+    q = str(m.get("quote_type") or m.get("price_type") or "").strip().lower()
+    qt = m.get("quote_time") or m.get("quote_timestamp")
+    if trading_price_status == "ADJUSTED_ONLY_NOT_TRADABLE":
+        return PRICE_CLASS_ADJUSTED_REFERENCE_PRICE, None
+    if trading_price_status == "ADJUSTMENT_UNKNOWN":
+        return PRICE_CLASS_UNKNOWN, None
+    if q in ("live", "realtime", "real_time", "live_executable", "tick") and qt:
+        return PRICE_CLASS_LIVE_EXECUTABLE_QUOTE, qt
+    if q in ("latest", "latest_market_quote", "snapshot_quote", "quote") and qt:
+        return PRICE_CLASS_LATEST_MARKET_QUOTE, qt
+    return PRICE_CLASS_HISTORICAL_CLOSE, None
+
+
+def _classify_execution_price_status(price_class, quote_time, freshness_ok, status_uncertain,
+                                     rule_confirmed, cost_confirmed):
+    """P0-04：实时执行资格。历史/复权参考价只能作参考，绝不 LIVE_READY；
+    实时可执行报价须同时具备有效报价时间、行情新鲜、状态已知、交易规则与成本确认。
+    返回 {LIVE_READY, LIVE_ESTIMATE, HISTORICAL_REFERENCE, UNKNOWN}。
+    """
+    if price_class == PRICE_CLASS_UNKNOWN:
+        return "UNKNOWN"
+    if price_class in (PRICE_CLASS_HISTORICAL_CLOSE, PRICE_CLASS_ADJUSTED_REFERENCE_PRICE):
+        return "HISTORICAL_REFERENCE"
+    if price_class == PRICE_CLASS_LIVE_EXECUTABLE_QUOTE:
+        if quote_time and freshness_ok and not status_uncertain and rule_confirmed and cost_confirmed:
+            return "LIVE_READY"
+        return "LIVE_ESTIMATE"
+    if price_class == PRICE_CLASS_LATEST_MARKET_QUOTE:
+        return "LIVE_ESTIMATE"
+    return "UNKNOWN"
+
+
 def _verify_snapshot_content(meta, df):
     """P0-03：验证 metadata 与重建 OHLCV 内容一致。返回 (ok, issues, info)。"""
     import pandas as pd
@@ -320,6 +369,11 @@ def resolve_trusted_inputs(symbol, event, user_risk_params=None):
     market_input_status = "PASS" if not status_uncertain else "UNCERTAIN"
     trading_rule_status = "PASS" if (not status_uncertain and not rule.status_uncertain) else "UNCERTAIN"
     cost_config_status = "PASS" if F.cost_evidence_confirmed(cost_ev) else "UNCERTAIN"
+    # ===== P0-04：统一价格类型 + 实时可执行资格（历史快照绝不 LIVE_READY）=====
+    price_class, quote_time = _classify_price_class(meta, trading_price_status)
+    execution_price_status = _classify_execution_price_status(
+        price_class, quote_time, freshness_ok, status_uncertain,
+        F.market_rule_confirmed(rule_ev), F.cost_evidence_confirmed(cost_ev))
     tradable = (trading_price_status == "RAW_TRADE_PRICE")
     decision_input_ready = bool(
         tradable and freshness_ok and not status_uncertain and not rule.status_uncertain
@@ -332,6 +386,8 @@ def resolve_trusted_inputs(symbol, event, user_risk_params=None):
         "raw_trade_price": (round(raw_trade_price, 4) if raw_trade_price is not None else None),
         "reference_price": (round(reference_price_trade, 4) if reference_price_trade is not None else None),
         "trading_price_status": trading_price_status, "price_classification_basis": price_basis,
+        "price_class": price_class, "quote_time": quote_time,
+        "execution_price_status": execution_price_status,
         "data_as_of": db_data_as_of, "data_as_of_source": "db_data_snapshot",
         "date_conflict": date_conflict, "trade_date": trade_date,
         "snapshot_consistency": snap_info,
@@ -359,6 +415,8 @@ def resolve_trusted_inputs(symbol, event, user_risk_params=None):
         "status_uncertain": status_uncertain, "security_type": security_type,
         "adjusted_price": adjusted_price, "raw_trade_price": raw_trade_price,
         "reference_price": reference_price_trade, "trading_price_status": trading_price_status,
+        "price_class": price_class, "quote_time": quote_time,
+        "execution_price_status": execution_price_status,
         "freshness_ok": freshness_ok, "calendar_authoritative": cal_auth,
         "cost_cfg": cost_cfg, "cost_evidence": cost_ev, "market_rule_evidence": rule_ev,
         "risk_params": rp_norm, "evidence_mode": evmode,

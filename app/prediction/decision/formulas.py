@@ -5,7 +5,7 @@
 第四轮修订：
 - P0-03 订单规模与成本真实性分离：
   * ``order_size_status`` ∈ {provided_shares, provided_capital, estimated_size, invalid_size}
-  * ``cost_status`` ∈ {broker_verified, user_configured, estimated_default, missing}
+  * ``cost_status`` ∈ {broker_verified, user_confirmed, user_configured, estimated_default, server_managed_default, missing}
   * ``executable`` 仅当「股数合法 + 资金足够 + 整手 + 真实成本已确认(broker_verified/user_configured)
     + 成本版本有效 + 市场规则确认 + 涨跌停规则确认 + tick 对齐 + 全部成本按真实配置计算」时才为 True。
     默认 TradingCostConfig 标记 estimated_default → 绝不可标记为 executable。
@@ -24,8 +24,15 @@ from dataclasses import dataclass, asdict
 
 _ALLOWED_SECURITY_TYPES = {"stock", "etf", "lof", "fund", "bond", "reit", "index", "bse_stock"}
 _ALLOWED_MARKETS = {"cn_a_share", "sh", "sz", "bj", "cn"}
-_ALLOWED_COST_STATUS = {"broker_verified", "user_configured", "estimated_default", "missing"}
-_VERIFIED_COST_STATUS = {"broker_verified", "user_configured"}
+# P0-01（增量13.9）：统一成本状态枚举，消除 server_managed_default 与数学层枚举的冲突。
+#   broker_verified / user_confirmed  → 已核验（可参与“真实可执行”判定；券商核验与用户确认严格区分）
+#   user_configured                   → user_confirmed 的历史别名（保留兼容，归入已核验）
+#   server_managed_default            → 服务器版本化默认成本（估算，绝不可 executable）
+#   estimated_default                 → 估算默认（不可 executable）
+#   missing                           → 未配置
+_ALLOWED_COST_STATUS = {"broker_verified", "user_confirmed", "user_configured",
+                        "estimated_default", "server_managed_default", "missing"}
+_VERIFIED_COST_STATUS = {"broker_verified", "user_confirmed", "user_configured"}
 
 
 @dataclass
