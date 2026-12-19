@@ -122,10 +122,14 @@ def test_non_strict_pit_cannot_be_ok(db, monkeypatch):
     cfg = es._cost_cfg()
     rp = {"r_min": 0.005, "dd_max_ratio": 0.10, "rr_min": 1.0, "alpha": 1.5,
           "gap_ratio": 0.01, "min_stop_dist": 0.005, "max_acceptable_loss_ratio": 0.08}
+    _art()  # 13.9f P0-03：fail-closed 要求制品身份可解析；注册 production 制品 A1
     dist = json.dumps({"close": {"p10": 9.9, "p25": 10.2, "p50": 10.5, "p75": 10.8, "p90": 11.0}})
     ev = {"prediction_event_id": "e1", "prediction_status": "ok", "data_as_of": "2026-06-01",
           "prediction_cutoff": "2026-06-01T14:00:00+08:00", "pit_status": "forward_observed",
-          "feature_version": FV, "pred_distribution_json": dist}
+          "feature_version": FV, "model_artifact_id": "A1", "pred_distribution_json": dist,
+          "feature_available_at": "2026-06-01T13:00:00+08:00",
+          "prediction_started_at": "2026-06-01T14:00:00+08:00",
+          "prediction_completed_at": "2026-06-01T14:30:00+08:00"}
     monkeypatch.setattr(pe, "get_event_distribution", lambda e: json.loads(e["pred_distribution_json"]))
     monkeypatch.setattr(pe, "classify_evidence_mode", lambda e: {"mode": "NONE"})
     monkeypatch.setattr(es, "_model_oos", lambda *a, **k: {"status": "OK", "sample_count": 5,

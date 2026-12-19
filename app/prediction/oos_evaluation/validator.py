@@ -121,9 +121,10 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
 
     # ---- 模型 OOS 追溯 ----
     purpose = model_info.get("artifact_purpose")
+    from ..models import artifact_registry as _ar_purpose
     if not purpose:
         reasons_block.append("model_artifact_purpose_missing")
-    elif str(purpose).lower() in {"fixture", "backtest", "synthetic", "test"}:
+    elif not _ar_purpose.is_production_purpose(purpose):
         reasons_block.append("model_not_production_purpose(%s)" % purpose)
     if not str(model_info.get("model_version") or "").strip():
         reasons_block.append("model_version_missing")

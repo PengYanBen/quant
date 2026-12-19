@@ -290,11 +290,34 @@ def _statistical_block(df, symbol, cur_price, prev_close, board, is_st, cfg, ris
             "calibration": {"status": "nominal_uncalibrated"}, "decision_basis": "statistical_baseline"}
 
 
-def _select_valid_event(events, analysis_date, aid=None):
-    """13.9e P1-02/P1-04：选有效事件（status/分布/PIT/日期/时间一致/制品一致）；无→None。"""
-    from .. import prediction_events as pe
+def _strict_time_ordering(ev):
+    """13.9f P1-01：严格时间顺序校验 feature_available_at <= prediction_started_at <= prediction_completed_at。
+
+    任一字段缺失/不可解析，或顺序错误，返回 (False, reason)。"""
     from .. import timeutil
+    try:
+        _fa = timeutil.to_aware((ev or {}).get("feature_available_at"))
+        _st = timeutil.to_aware((ev or {}).get("prediction_started_at"))
+        _ct = timeutil.to_aware((ev or {}).get("prediction_completed_at"))
+    except Exception:
+        return False, "time_unparseable"
+    if _fa is None or _st is None or _ct is None:
+        return False, "time_missing"
+    if _fa > _st:
+        return False, "feature_after_start"
+    if _st > _ct:
+        return False, "start_after_complete"
+    return True, None
+
+
+def _select_valid_event(events, analysis_date, aid=None):
+    """13.9e P1-02/P1-04 + 13.9f P1-01：选有效事件（status/分布/PIT/日期/制品一致），并标注严格时间顺序。
+
+    时间字段缺失/不可解析/顺序错误不再直接丢弃，而是标记 _strict_time_ok=False（保留研究用途，
+    但不得进入严格可信决策）。"""
+    from .. import prediction_events as pe
     best = None
+    best_das = None
     for ev in (events or []):
         if str(ev.get("prediction_status") or "").lower() not in _VALID_PRED_STATUS:
             continue
@@ -312,21 +335,15 @@ def _select_valid_event(events, analysis_date, aid=None):
         das = str(ev.get("data_as_of") or "")[:10]
         if das and analysis_date and das > str(analysis_date)[:10]:
             continue
-        # 时间顺序兜底（写库已校验，这里不信任调用方；解析失败不阻断）
-        try:
-            _st = timeutil.to_aware(ev.get("prediction_started_at"))
-            _ct = timeutil.to_aware(ev.get("prediction_completed_at"))
-            _fa = timeutil.to_aware(ev.get("feature_available_at"))
-            if _st and _ct and _ct < _st:
-                continue
-            if _st and _fa and _fa > _st:
-                continue
-        except Exception:
-            pass
         if aid and ev.get("model_artifact_id") and ev.get("model_artifact_id") != aid:
             continue
-        if best is None or das > str(best.get("data_as_of") or "")[:10]:
-            best = ev
+        _time_ok, _time_reason = _strict_time_ordering(ev)
+        cand = dict(ev)
+        cand["_strict_time_ok"] = bool(_time_ok)
+        cand["_strict_time_reason"] = _time_reason
+        if best is None or (das or "") > (best_das or ""):
+            best = cand
+            best_das = das or ""
     return best
 
 
@@ -340,15 +357,44 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
         evs = events_by_h.get(l) or []
         if evs:
             any_ev = evs[0]; break
+    if any_ev is None:
+        # 13.9f：无任何真实预测事件 → 不冒充真实模型结论，不计算 OOS/校准
+        return {"model_name": model_name, "model_version": model_version, "artifact_id": None,
+                "feature_version": feature_version, "source": "prediction_event", "status": "NO_PREDICTION",
+                "horizons": {l: {"status": "NO_PREDICTION", "target_date": None, "horizon_days": h,
+                                 "quantiles": None, "buy": None, "sell": None, "capital_pnls": [],
+                                 "risk": None, "reason": "无该模型真实预测事件"} for l, h in HORIZONS},
+                "oos": {"status": "NO_PREDICTION", "sample_count": 0},
+                "calibration": {"status": "nominal_uncalibrated"}, "pit_qualification": "none",
+                "decision_basis": "real_model"}
     fv = feature_version or (any_ev or {}).get("feature_version")
     aid = None
+    art_status = "ERROR"
+    art_reason = None
     try:
         from ..models import artifact_registry as ar
         _res = ar.resolve_and_validate_event_artifact(any_ev, model_name=model_name,
                                                       model_version=model_version, feature_version=fv)
-        aid = _res.get("artifact_id") if _res.get("status") == "OK" else None
-    except Exception:
-        aid = None
+        art_status = _res.get("status") or "ERROR"
+        art_reason = _res.get("reason")
+        aid = _res.get("artifact_id") if art_status == "OK" else None
+    except Exception as e:  # noqa
+        art_status = "ERROR"; art_reason = "%s:%s" % (type(e).__name__, e); aid = None
+    if art_status != "OK" or not aid:
+        # 13.9f P0-03：制品身份无法确认 → 正式模型决策 BLOCKED/INSUFFICIENT；
+        # 禁止 OOS/校准/跨 artifact_id 聚合，禁止未验证事件进入 OK。
+        _blocked = {l: {"status": "BLOCKED", "target_date": None, "horizon_days": h,
+                        "quantiles": None, "buy": None, "sell": None, "capital_pnls": [],
+                        "risk": None,
+                        "reason": "制品身份无法确认(%s) → BLOCKED；禁止使用其他制品 OOS/校准证据" % art_status}
+                    for l, h in HORIZONS}
+        return {"model_name": model_name, "model_version": model_version, "artifact_id": None,
+                "feature_version": fv, "source": "prediction_event", "status": "INSUFFICIENT",
+                "horizons": _blocked, "oos": {"status": "BLOCKED", "sample_count": 0},
+                "calibration": {"status": "nominal_uncalibrated"}, "pit_qualification": "none",
+                "decision_basis": "real_model",
+                "block_reason_detail": "artifact_identity_unresolved(%s)%s" % (
+                    art_status, (":" + str(art_reason)) if art_reason else "")}
     horizons = {}
     any_feasible = False; strict_feasible = False; any_pred = False
     calib_used = "nominal_uncalibrated"
@@ -368,7 +414,8 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
             emode = (pe.classify_evidence_mode(ev) or {}).get("mode")
         except Exception:
             emode = None
-        pit_strict = (emode == "STRICT_PIT")
+        _time_ok = ev.get("_strict_time_ok", False)
+        pit_strict = (emode == "STRICT_PIT") and bool(_time_ok)
         # P1-04：按完整身份读校准证据，validated+未过期才扩区间
         cal_status = "nominal_uncalibrated"
         try:

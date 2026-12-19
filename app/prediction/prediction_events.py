@@ -167,11 +167,18 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
             _art = None
         if not _art:
             raise PredictionEventError("model_artifact_id 未在制品注册表登记")
-        for _f, _evv in (("model_name", model_name), ("model_version", model_version), ("feature_version", feature_version)):
-            _rv = _art.get(_f)
-            if _evv not in (None, "") and _rv not in (None, "") and str(_evv) != str(_rv):
+        _reg_missing = _ar.missing_identity_fields(_art)
+        if _reg_missing:
+            raise PredictionEventError("模型制品身份字段不完整(%s)，拒绝写入" % ",".join(_reg_missing))
+        _ev_ident = {"model_name": model_name, "model_version": model_version,
+                     "feature_version": feature_version}
+        _ev_missing = _ar.missing_identity_fields(_ev_ident)
+        if _ev_missing:
+            raise PredictionEventError("预测事件身份字段不完整(%s)，拒绝写入" % ",".join(_ev_missing))
+        for _f in _ar.REQUIRED_IDENTITY_FIELDS:
+            if str(_ev_ident[_f]) != str(_art.get(_f)):
                 raise PredictionEventError("model_artifact_id 与事件模型身份不一致(%s)" % _f)
-        if str(_art.get("artifact_purpose") or "").lower() in ("fixture", "backtest", "synthetic", "test"):
+        if not _ar.is_production_purpose(_art.get("artifact_purpose")):
             raise PredictionEventError("model_artifact_id 非 production 用途")
 
     ev = dict(pit_evidence or {})
