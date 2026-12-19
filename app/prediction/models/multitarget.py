@@ -816,6 +816,12 @@ def train_and_persist_artifact(dataset, code, kind, n_estimators=None, purpose="
     models = train_quantile_models(dataset, kind, n_estimators=n_estimators)
     reg = ModelArtifactRegistry(purpose=purpose)
     manifest = reg.save(code, kind, dataset, models)
+    # P0-05（增量13.9）：训练持久化后登记到服务器端可信制品注册表（供 OOS Validator 重读身份）。
+    try:
+        from . import artifact_registry as _ar
+        _ar.register_from_manifest(manifest, model_name=kind)
+    except Exception:
+        pass
     reloaded = reg.load(code, kind, expected_fingerprint=dataset["matrix_fingerprint"])
     if reloaded is None:
         raise ArtifactError("reload_verify_failed: 产物保存后无法通过校验加载")

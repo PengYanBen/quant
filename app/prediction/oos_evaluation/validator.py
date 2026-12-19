@@ -43,9 +43,39 @@ def _verdict(status, reasons, event, label, emode, model_info=None, fixture_mode
 
 
 def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_horizon=None,
-             model_info=None, fixture_mode=False) -> dict:
+             model_info=None, artifact_id=None, fixture_mode=False) -> dict:
     model_info = model_info or {}
     reasons_block, reasons_reject = [], []
+
+    # ---- P0-05（增量13.9）：按 artifact_id 从可信注册表重读模型身份（不信任调用方身份字段）----
+    trusted_artifact = None
+    artifact_verified = False
+    _aid = artifact_id or model_info.get("artifact_id") or model_info.get("model_artifact_id")
+    if _aid:
+        try:
+            from ..models import artifact_registry as _ar
+            trusted_artifact = _ar.get_artifact(_aid)
+        except Exception:
+            trusted_artifact = None
+        if not trusted_artifact:
+            reasons_block.append("model_artifact_not_registered(%s)" % _aid)
+        else:
+            artifact_verified = True
+            # 客户端伪造检测：调用方也提供的身份字段若与注册表不一致 → REJECT
+            for _f in ("model_name", "model_version", "training_cutoff",
+                       "training_dataset_fingerprint", "artifact_purpose"):
+                _cv = model_info.get(_f)
+                _tv = trusted_artifact.get(_f)
+                if _cv not in (None, "") and _tv not in (None, "") and str(_cv) != str(_tv):
+                    reasons_reject.append(
+                        "artifact_identity_mismatch(%s:caller=%s,registry=%s)" % (_f, _cv, _tv))
+            # 用可信记录覆盖身份字段（后续追溯一律以注册表为准）
+            model_info = dict(model_info)
+            for _f in ("model_name", "model_version", "algorithm_version", "training_cutoff",
+                       "training_dataset_fingerprint", "artifact_purpose",
+                       "feature_version", "feature_schema_version"):
+                if trusted_artifact.get(_f) not in (None, ""):
+                    model_info[_f] = trusted_artifact.get(_f)
 
     event = pe.get_prediction_event(prediction_event_id)
     if not event:
@@ -155,5 +185,10 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
         status = schemas.BLOCKED
     else:
         status = schemas.ELIGIBLE
-    return _verdict(status, reasons_reject + reasons_block, event, label, emode,
-                    model_info, fixture_mode)
+    _v = _verdict(status, reasons_reject + reasons_block, event, label, emode,
+                  model_info, fixture_mode)
+    _v["artifact_verified"] = artifact_verified
+    _v["artifact_id"] = ((trusted_artifact or {}).get("artifact_id") if trusted_artifact
+                         else (_aid or None))
+    _v["trusted_artifact"] = trusted_artifact
+    return _v

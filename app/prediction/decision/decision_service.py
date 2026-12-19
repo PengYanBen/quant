@@ -30,8 +30,13 @@ _REQUIRED_Q = ("p10", "p25", "p50", "p75", "p90")
 
 
 def _calib_ok(hpred):
-    cs = hpred.get("calibration_status")
-    return bool(hpred.get("calibration_ok")) or cs in ("split_conformal_oos_validated",)
+    # P0-03（增量13.9）：只有“已验证且未过期”的真实校准才算通过；calibration_version 字符串绝不能冒充 status。
+    if hpred.get("calibration_expired") is True:
+        return False
+    if hpred.get("calibration_ok") is True and not hpred.get("calibration_expired"):
+        return True
+    return hpred.get("calibration_status") in (
+        "split_conformal_oos_validated", "conformal_validated", "validated")
 
 
 def _pit_ok(hpred):
@@ -67,15 +72,18 @@ def _validate_server_bound_spec(pei, pid):
     return None
 
 
-def _load_mae_mfe_provenance_from_oos(symbol, horizon):
-    """P0-02/Task5：正式 MAE/MFE 只来自 OOS Evaluation 聚合（ELIGIBLE 真实样本）。
-
-    无足够的真实 OOS 样本 → 返回 {}（→ risk_analyzer 判 mae_evidence_missing → INSUFFICIENT）。
-    绝不回退到成熟标签冒充 OOS，绝不放宽 risk_analyzer 门禁，绝不硬编码 strict_pit_pass。
+def _load_mae_mfe_provenance_from_oos(symbol, horizon, model_name=None, model_version=None,
+                                      feature_version=None, calibration_version=None):
+    """P0-02（增量13.9）：正式 MAE/MFE 只来自 OOS Evaluation 聚合，且严格按
+    symbol+horizon+model_name+model_version+feature_version+calibration_version 独立聚合，
+    绝不跨模型/跨版本混算平均（LightGBM/XGBoost/ARIMA/GARCH/HMM/MonteCarlo/Ensemble 互不冒充）。
+    无足够的、单一模型版本的真实 OOS 样本 → {}（→ INSUFFICIENT），不放宽门禁。
     """
     try:
         from ..oos_evaluation import aggregation_service as _agg
         res = _agg.aggregate(symbol=str(symbol), horizon=str(horizon),
+                             model_name=model_name, model_version=model_version,
+                             feature_version=feature_version, calibration_version=calibration_version,
                              include_fixtures=False,
                              min_samples=getattr(_agg, "DEFAULT_MIN_SAMPLES", 20))
     except Exception:
@@ -86,12 +94,18 @@ def _load_mae_mfe_provenance_from_oos(symbol, horizon):
     n = int(res.get("sample_count") or 0)
     if n <= 0 or agg.get("path_mae") is None:
         return {}
+    # P0-02：聚合结果必须对应单一模型版本（防止上游误传空维度导致跨版本混合）
+    mvs = res.get("model_versions") or []
+    if model_version is not None and mvs and set(mvs) != {str(model_version)}:
+        return {}
     return {
         "expected_mae": abs(float(agg.get("path_mae"))),
         "expected_mfe": float(agg.get("path_mfe") or 0.0),
         "mae_horizon": str(horizon), "mfe_horizon": str(horizon),
         "mae_source": "out_of_sample", "mfe_source": "out_of_sample",
         "mae_evidence_detail": "oos_evaluation_aggregate",
+        "mae_model_name": model_name, "mae_model_version": model_version,
+        "mae_feature_version": feature_version, "mae_calibration_version": calibration_version,
         "mae_sample_count": n, "sample_count": n,
         "mae_sample_period": res.get("sample_period"),
         "mae_oos_status": "valid", "oos_status": "valid",
@@ -100,9 +114,55 @@ def _load_mae_mfe_provenance_from_oos(symbol, horizon):
         "mae_calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
         "calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
         "oos_evaluation_ids": res.get("evaluation_ids", []),
-        "model_versions": res.get("model_versions", []),
+        "model_versions": mvs,
         "feature_versions": res.get("feature_versions", []),
     }
+
+
+def _resolve_calibration(ev, horizon):
+    """P0-03（增量13.9）：校准语义拆分（版本/状态/样本/覆盖/过期/证据 各自独立）。
+
+    仅当存在“经独立 OOS 验证且未过期”的共形校准证据时，calibration_status 才是
+    split_conformal_oos_validated；仅有版本字符串而无证据 → nominal_uncalibrated，
+    未经验证的概率绝不显示为已校准（fail-closed）。
+    """
+    cal_version = ev.get("calibration_version") if ev else None
+    out = {"calibration_version": cal_version,
+           "calibration_status": "nominal_uncalibrated",
+           "calibration_sample_count": None, "calibration_period": None,
+           "calibration_coverage": None, "calibration_expired": None,
+           "calibration_evidence_id": None}
+    if not cal_version:
+        out["calibration_status"] = "uncalibrated"
+        out["calibration_expired"] = True
+        return out
+    # 可信校准存储尚未实现（calibration/conformal.py 为纯数学工具、无持久化校准库）；
+    # 若无独立 OOS 校准证据，一律视为名义未校准（fail-closed）。
+    lookup = None
+    try:
+        from .. import calibration as _calpkg
+        lookup = getattr(_calpkg, "get_calibration_evidence", None)
+    except Exception:
+        lookup = None
+    rec = None
+    if callable(lookup):
+        try:
+            rec = lookup(model_name=ev.get("model_name"), model_version=ev.get("model_version"),
+                         horizon=horizon, calibration_version=cal_version)
+        except Exception:
+            rec = None
+    if isinstance(rec, dict) and rec.get("validated") and not rec.get("expired"):
+        out.update({
+            "calibration_status": "split_conformal_oos_validated",
+            "calibration_sample_count": rec.get("sample_count"),
+            "calibration_period": rec.get("period"),
+            "calibration_coverage": rec.get("coverage"),
+            "calibration_expired": False,
+            "calibration_evidence_id": rec.get("evidence_id"),
+        })
+    else:
+        out["calibration_expired"] = True
+    return out
 
 
 def _load_mae_mfe_provenance(symbol, horizon):
@@ -325,10 +385,20 @@ def build_server_bound_horizons(symbol, prediction_event_ids, prediction_event_i
         except Exception:
             _td = None
         _hp = {k: cq.get(k) for k in _REQUIRED_Q}
+        _cal = _resolve_calibration(ev, h)  # P0-03：拆分校准版本/状态/样本/覆盖/过期/证据
         _hp.update({"model_version": ev.get("model_version"), "feature_version": ev.get("feature_version"),
-                    "model_name": ev.get("model_name"), "calibration_status": ev.get("calibration_version"),
+                    "model_name": ev.get("model_name"),
+                    "calibration_version": _cal["calibration_version"],
+                    "calibration_status": _cal["calibration_status"],
+                    "calibration_sample_count": _cal["calibration_sample_count"],
+                    "calibration_period": _cal["calibration_period"],
+                    "calibration_coverage": _cal["calibration_coverage"],
+                    "calibration_expired": _cal["calibration_expired"],
+                    "calibration_evidence_id": _cal["calibration_evidence_id"],
                     "pit_status": ev.get("pit_status"), "horizon": h, "horizon_days": _hd, "target_date": _td})
-        _hp.update(_load_mae_mfe_provenance_from_oos(symbol, h))  # Task5: 仅用 OOS Evaluation 聚合
+        _hp.update(_load_mae_mfe_provenance_from_oos(
+            symbol, h, model_name=ev.get("model_name"), model_version=ev.get("model_version"),
+            feature_version=ev.get("feature_version"), calibration_version=ev.get("calibration_version")))
         horizons[h] = _hp
     if not horizons:
         return {"ok": False, "blocked_reason": "no_computable_horizon: 所有周期均缺分布",

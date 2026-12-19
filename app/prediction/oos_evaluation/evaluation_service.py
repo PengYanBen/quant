@@ -79,11 +79,11 @@ def _metrics_from_distribution(dist, label):
 
 
 def evaluate(prediction_event_id, label_id, *, expected_symbol=None, expected_horizon=None,
-             model_info=None, evaluator_version=schemas.EVALUATOR_VERSION,
+             model_info=None, artifact_id=None, evaluator_version=schemas.EVALUATOR_VERSION,
              calculation_version=schemas.CALCULATION_VERSION, fixture_mode=False):
     v = validator.validate(prediction_event_id, label_id, expected_symbol=expected_symbol,
                            expected_horizon=expected_horizon, model_info=model_info,
-                           fixture_mode=fixture_mode)
+                           artifact_id=artifact_id, fixture_mode=fixture_mode)
     event = v.get("event") or {}
     label = v.get("label") or {}
     mi = v.get("model_info") or {}
@@ -97,7 +97,7 @@ def evaluate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
         "horizon": event.get("horizon") or label.get("horizon"),
         "model_name": mi.get("model_name"),
         "model_version": mi.get("model_version"),
-        "model_artifact_id": mi.get("model_artifact_id"),
+        "model_artifact_id": (mi.get("model_artifact_id") or v.get("artifact_id")),
         "model_training_cutoff": mi.get("training_cutoff"),
         "training_dataset_fingerprint": mi.get("training_dataset_fingerprint"),
         "artifact_purpose": mi.get("artifact_purpose"),

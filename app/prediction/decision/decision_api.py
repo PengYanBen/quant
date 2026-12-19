@@ -136,17 +136,17 @@ def _readiness_split(dec, rv):
         hist = "BLOCKED"
     else:
         hist = "INSUFFICIENT_EVIDENCE"
-    # 实时执行资格：需 RAW 可交易价 + 证券状态已知 + 规则确认 + 成本确认 + 报价新鲜
+    # 实时执行资格（P0-04）：必须以 execution_price_status==LIVE_READY 为前提；
+    # 历史收盘价/复权参考价只能作参考，绝不 LIVE_READY。
     if st == schemas.DECISION_BLOCKED:
         live = "BLOCKED"
     else:
-        tradable = (rv or {}).get("trading_price_status") == "RAW_TRADE_PRICE"
-        status_ok = not (rv or {}).get("status_uncertain")
-        rule_ok = (rv or {}).get("trading_rule_status") == "PASS"
-        cost_ok = (rv or {}).get("cost_config_status") == "PASS"
-        fresh_ok = bool((rv or {}).get("freshness_ok", False))
+        ep = (rv or {}).get("execution_price_status")
+        if ep is None:
+            # 兼容未提供该字段的旧调用：绝不因 RAW 价直接判 LIVE_READY（退化为参考，不能实时执行）
+            ep = "HISTORICAL_REFERENCE"
         ready = bool((rv or {}).get("decision_input_ready"))
-        if ready and tradable and status_ok and rule_ok and cost_ok and fresh_ok and st == schemas.DECISION_OK:
+        if ep == "LIVE_READY" and ready and st == schemas.DECISION_OK:
             live = "LIVE_READY"
         elif mode == "LIVE_OBSERVED":
             live = "LIVE_ESTIMATE"
@@ -197,6 +197,8 @@ def _compute_server_bound(b):
             "trading_rule_status": rv.get("trading_rule_status"),
             "cost_config_status": rv.get("cost_config_status"),
             "trading_price_status": rv.get("trading_price_status"),
+            "price_class": rv.get("price_class"),
+            "execution_price_status": rv.get("execution_price_status"),
             "status_uncertain": rv.get("status_uncertain"),
             "decision_input_ready": rv.get("decision_input_ready"),
         }
