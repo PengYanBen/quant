@@ -42,6 +42,26 @@ def _verdict(status, reasons, event, label, emode, model_info=None, fixture_mode
     }
 
 
+def _statistical_identity_reasons(event, model_info):
+    """统计基线可信算法身份校验（无持久制品）。返回缺失项列表（增量15.1 P0-02）。"""
+    event = event or {}
+    model_info = model_info or {}
+    meta = pe.get_event_algo_meta(event) or {}
+    reasons = []
+    alg = model_info.get("algorithm_version") or meta.get("algorithm_version") or event.get("model_version")
+    if not str(alg or "").strip():
+        reasons.append("baseline_algorithm_version_missing")
+    if not str(meta.get("code_hash") or "").strip() and not str(alg or "").strip():
+        reasons.append("baseline_code_identity_missing")
+    if not str(event.get("input_data_snapshot_id") or "").strip():
+        reasons.append("baseline_input_data_snapshot_missing")
+    if not str(event.get("feature_version") or "").strip():
+        reasons.append("baseline_feature_version_missing")
+    if not str(event.get("horizon") or "").strip():
+        reasons.append("baseline_horizon_missing")
+    return reasons
+
+
 def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_horizon=None,
              model_info=None, artifact_id=None, fixture_mode=False) -> dict:
     model_info = model_info or {}
@@ -119,31 +139,50 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
             tail = (": " + ",".join(map(str, issues[:6]))) if issues else ""
             reasons_block.append("pit_not_strict(%s%s)" % (emode, tail))
 
-    # ---- 模型 OOS 追溯 ----
-    purpose = model_info.get("artifact_purpose")
+    # ---- 模型 OOS 追溯（持久化制品 vs 统计基线算法身份，增量15.1 P0-02）----
     from ..models import artifact_registry as _ar_purpose
-    if not purpose:
-        reasons_block.append("model_artifact_purpose_missing")
-    elif not _ar_purpose.is_production_purpose(purpose):
-        reasons_block.append("model_not_production_purpose(%s)" % purpose)
-    if not str(model_info.get("model_version") or "").strip():
-        reasons_block.append("model_version_missing")
-
     pred_cut = _aware(event.get("prediction_cutoff"))
-    if model_info.get("is_statistical_baseline"):
-        if not str(model_info.get("algorithm_version") or "").strip():
-            reasons_block.append("baseline_algorithm_version_missing")
+    _ident_type = (model_info.get("model_identity_type") or pe.get_event_identity_type(event)
+                   or ("STATISTICAL_ALGORITHM" if model_info.get("is_statistical_baseline")
+                       else "PERSISTED_MODEL_ARTIFACT"))
+    _identity = {"identity_type": _ident_type, "identity_ok": True, "identity_reasons": []}
+    if _ident_type == "STATISTICAL_ALGORITHM":
+        _id_reasons = _statistical_identity_reasons(event, model_info)
+        if _id_reasons:
+            reasons_block.extend(_id_reasons)
+            _identity["identity_ok"] = False
+            _identity["identity_reasons"] = _id_reasons
+        _purpose = model_info.get("artifact_purpose") or "production"
+        if not _ar_purpose.is_production_purpose(_purpose):
+            reasons_block.append("model_not_production_purpose(%s)" % _purpose)
+            _identity["identity_ok"] = False
+        model_info = dict(model_info)
+        model_info["is_statistical_baseline"] = True
+        model_info["algorithm_version"] = (model_info.get("algorithm_version")
+                                           or (pe.get_event_algo_meta(event) or {}).get("algorithm_version")
+                                           or event.get("model_version"))
     else:
-        tc = model_info.get("training_cutoff")
-        fp = model_info.get("training_dataset_fingerprint")
-        if not tc:
-            reasons_block.append("model_training_cutoff_missing")
-        if not fp:
-            reasons_block.append("model_training_fingerprint_missing")
-        tca = _aware(tc)
-        if tca is not None and pred_cut is not None and tca >= pred_cut:
-            reasons_reject.append("model_training_cutoff_not_before_prediction(%s>=%s)"
-                                  % (tc, event.get("prediction_cutoff")))
+        purpose = model_info.get("artifact_purpose")
+        if not purpose:
+            reasons_block.append("model_artifact_purpose_missing")
+        elif not _ar_purpose.is_production_purpose(purpose):
+            reasons_block.append("model_not_production_purpose(%s)" % purpose)
+        if not str(model_info.get("model_version") or "").strip():
+            reasons_block.append("model_version_missing")
+        if model_info.get("is_statistical_baseline"):
+            if not str(model_info.get("algorithm_version") or "").strip():
+                reasons_block.append("baseline_algorithm_version_missing")
+        else:
+            tc = model_info.get("training_cutoff")
+            fp = model_info.get("training_dataset_fingerprint")
+            if not tc:
+                reasons_block.append("model_training_cutoff_missing")
+            if not fp:
+                reasons_block.append("model_training_fingerprint_missing")
+            tca = _aware(tc)
+            if tca is not None and pred_cut is not None and tca >= pred_cut:
+                reasons_reject.append("model_training_cutoff_not_before_prediction(%s>=%s)"
+                                      % (tc, event.get("prediction_cutoff")))
 
     # ---- Ensemble：必须可追溯组件与权重，不因组件有记录就自动通过 ----
     if model_info.get("is_ensemble"):
@@ -188,6 +227,7 @@ def validate(prediction_event_id, label_id, *, expected_symbol=None, expected_ho
         status = schemas.ELIGIBLE
     _v = _verdict(status, reasons_reject + reasons_block, event, label, emode,
                   model_info, fixture_mode)
+    _v["identity"] = _identity
     _v["artifact_verified"] = artifact_verified
     _v["artifact_id"] = ((trusted_artifact or {}).get("artifact_id") if trusted_artifact
                          else (_aid or None))

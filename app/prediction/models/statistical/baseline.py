@@ -27,6 +27,15 @@ MC_ALGO_VERSION = "mc_path_v2"
 MC_SEED_BASE = 20261214
 
 
+def code_hash() -> str:
+    """可核验的代码版本哈希（算法身份绑定用，增量15.1 P0-02）。"""
+    import hashlib as _hl, os as _os
+    try:
+        return _hl.sha256(open(_os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
+    except Exception:
+        return "na"
+
+
 def price_limit(code: str) -> float:
     """向后兼容：返回该代码所属板块的涨跌幅上限（不含 ST/IPO 等状态）。"""
     return trading_rules.board_limit(code)[0]
@@ -51,10 +60,16 @@ def _qdict(arr, lo=None, hi=None) -> dict:
     return q
 
 
-def _quantile_targets(sims: dict, current_close: float, rule) -> tuple:
-    """对（已受约束的）模拟分布取分位数 -> price 目标 + 一致性；另返回 raw(约束前无关) 分位。"""
-    lo = current_close * (1.0 - rule.limit_down_pct) if rule.applies_limit else None
-    hi = current_close * (1.0 + rule.limit_up_pct) if rule.applies_limit else None
+def _quantile_targets(sims: dict, current_close: float, rule, clip: bool | None = None) -> tuple:
+    """对（已受约束的）模拟分布取分位数 -> price 目标 + 一致性。
+
+    clip=None: 适用涨跌停时按**起始收盘价单日**边界裁剪（T+1 单步语义，向后兼容）。
+    clip=False: **不裁剪**（多周期已逐日约束，终点/路径不得再按起始日单日边界裁剪 —— 增量15.1 P0-01）。
+    clip=True: 强制裁剪。
+    """
+    _do_clip = rule.applies_limit if clip is None else bool(clip)
+    lo = current_close * (1.0 - rule.limit_down_pct) if _do_clip else None
+    hi = current_close * (1.0 + rule.limit_up_pct) if _do_clip else None
     raw = {}
     for tgt in ("high", "low", "close"):
         arr = np.asarray(sims[tgt], dtype=float)
@@ -122,13 +137,11 @@ def _predict_multi_horizon(d, code, h, mc_sims, flat_th, rule, current_close, at
         term_high[i] = th; term_low[i] = tl; term_close[i] = tc
         path_max[i] = _pmax; path_min[i] = _pmin
 
+    # P0-01（增量15.1）：多周期已逐日按当日前收涨跌停约束；终点与路径极值**不得**再按起始日单日边界裁剪，
+    # 否则会把多日复利累计变化错误压回一日涨跌停区间（历史 bug）。
     endpoint = _quantile_targets({"high": term_high, "low": term_low, "close": term_close},
-                                 current_close, rule)
-    if rule.applies_limit:
-        lo_b = current_close * (1 - rule.limit_down_pct); hi_b = current_close * (1 + rule.limit_up_pct)
-        path = {"path_max_high": _qdict(path_max, lo_b, hi_b), "path_min_low": _qdict(path_min, lo_b, hi_b)}
-    else:
-        path = {"path_max_high": _qdict(path_max), "path_min_low": _qdict(path_min)}
+                                 current_close, rule, clip=False)
+    path = {"path_max_high": _qdict(path_max), "path_min_low": _qdict(path_min)}
 
     # 方向概率：终点收益（阈值随周期按 sqrt(h) 放大，近似持有期横盘带）
     flat_th_h = float(flat_th) * math.sqrt(int(h))

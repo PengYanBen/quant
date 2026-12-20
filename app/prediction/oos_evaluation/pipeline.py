@@ -44,7 +44,12 @@ def _resolve_artifact_id(model_name, model_version, feature_version=None, event=
 # ============================================================
 def _evaluate_one(summary, ev, lb, include_fixtures):
     mi = {"model_name": ev.get("model_name"), "model_version": ev.get("model_version"),
-          "feature_version": ev.get("feature_version")}
+          "feature_version": ev.get("feature_version"),
+          "model_identity_type": pe.get_event_identity_type(ev)}
+    _algo = pe.get_event_algo_meta(ev) or {}
+    if mi["model_identity_type"] == "STATISTICAL_ALGORITHM":
+        mi["algorithm_version"] = _algo.get("algorithm_version") or ev.get("model_version")
+        mi["artifact_purpose"] = "production"
     aid = _resolve_artifact_id(ev.get("model_name"), ev.get("model_version"), ev.get("feature_version"), ev)
     out = {"label_id": lb.get("label_id"), "event_id": ev.get("prediction_event_id"),
            "model_name": ev.get("model_name"), "model_version": ev.get("model_version"),

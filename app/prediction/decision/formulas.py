@@ -484,10 +484,38 @@ def build_exit_plan(buy_price, quantiles, shares, cfg, stop_ref,
     if shares and not _bad_number(buy_price) and int(shares) > 0:
         b = order_buy_cost(int(shares), float(buy_price), cfg)
         if b.get("valid"):
-            frac = (float(cfg.commission_rate) + float(cfg.stamp_tax_rate)
-                    + float(cfg.transfer_fee_rate) + float(_sell_slip(cfg)))
-            denom = int(shares) * max(1e-9, (1.0 - frac))
-            plan["breakeven_sell_price"] = round(b["total_cost"] / denom, 4)
+            # P1-03（增量15.1）：保本价必须用订单级真实成本求解（含卖出端 commission_min），
+            # 不能只用比例近似（小金额/最低佣金下会算低，导致“保本价”实际净收益为负）。
+            _c = cfg or TradingCostConfig()
+            _tick = _c.tick_size if (_c.tick_size and not _bad_number(_c.tick_size)) else 0.01
+            _n = int(shares)
+            _total_buy = b["total_cost"]
+            _frac = (float(_c.commission_rate) + float(_c.stamp_tax_rate)
+                     + float(_c.transfer_fee_rate) + float(_sell_slip(_c)))
+            _guess = _total_buy / (_n * max(1e-9, (1.0 - _frac)))
+            _P = align_tick(_guess, _tick)
+            if _P <= 0:
+                _P = _tick
+
+            def _sat(pp):
+                _sp = order_sell_proceeds(_n, pp, _c)
+                return bool(_sp.get("valid") and _sp.get("net_proceeds", -1e18) >= _total_buy - 1e-9)
+
+            _g = 0
+            while not _sat(_P) and _g < 200000:      # 向上找到满足成本约束的价格
+                _P = round(_P + _tick, 6); _g += 1
+            _g = 0
+            while (_P - _tick) > 1e-9 and _sat(round(_P - _tick, 6)) and _g < 200000:  # 向下取最低合法 tick
+                _P = round(_P - _tick, 6); _g += 1
+            plan["breakeven_sell_price"] = round(_P, 4)
+            _pnl = order_net_pnl(_n, float(buy_price), _P, _c)   # 独立复算
+            plan["breakeven_recheck"] = {
+                "sell_price": round(_P, 4), "net_pnl": _pnl.get("net_pnl"),
+                "satisfies": bool(_pnl.get("valid") and _pnl.get("net_pnl") is not None
+                                  and float(_pnl["net_pnl"]) >= -1e-6),
+                "next_lower_tick_fails": (not _sat(round(_P - _tick, 6))) if (_P - _tick) > 1e-9 else True,
+                "buy_total_cost": _total_buy, "tick": _tick,
+            }
     plan["take_profit_1"] = (round(float(p75), 4) if not _bad_number(p75) else None)
     plan["take_profit_2"] = (round(float(p90), 4) if not _bad_number(p90) else None)
     plan["preferred_sell_price"] = (round(float(p50), 4) if not _bad_number(p50) else None)

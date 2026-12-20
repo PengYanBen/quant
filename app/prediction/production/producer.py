@@ -108,6 +108,8 @@ def _default_statistical_provider(symbol, df, model_name, horizon):
             "model_version": "%s_h%d" % (algo, hdays),
             "artifact_id": None, "feature_version": fv,
             "horizon_days": hdays, "seed": meta.get("seed"),
+            "mc_sims": meta.get("mc_sims"), "code_hash": _bl.code_hash(),
+            "model_identity_type": "STATISTICAL_ALGORITHM",
             "path": out.get("path"), "probabilities": out.get("probabilities")}
 
 
@@ -270,6 +272,17 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
                 cutoff = _max_iso(_now_iso(), fa, fetched)
                 started = cutoff
                 completed = _max_iso(_now_iso(), cutoff)
+                # P1-01：持久化路径分布 + 算法元数据（可从事件恢复终点分布与路径分布/算法版本/种子/模拟次数/数据快照）
+                pred_path = mr.get("path")
+                algo_metadata = {
+                    "algorithm_version": model_version,
+                    "model_identity_type": mr.get("model_identity_type"),
+                    "horizon": h, "horizon_days": mr.get("horizon_days"),
+                    "seed": mr.get("seed"), "mc_sims": mr.get("mc_sims"),
+                    "code_hash": mr.get("code_hash"),
+                    "input_data_snapshot_id": dsid, "data_as_of": data_as_of,
+                    "feature_version": feature_version,
+                }
                 try:
                     ev = pe.create_prediction_event(
                         symbol=symbol, horizon=h,
@@ -284,8 +297,14 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
                         data_as_of=data_as_of,
                         source_record_id=lce_id, local_hash_verified=ev_verified,
                         vendor=data_source,
-                        pred_distribution=targets, model_artifact_id=artifact_id)
+                        pred_distribution=targets, model_artifact_id=artifact_id,
+                        path_distribution=pred_path, algo_metadata=algo_metadata)
                 except Exception as e:  # noqa
+                    # P1-04：事件创建失败 → 释放 claim，允许后续任务重试（避免永久占坑）
+                    try:
+                        _store.release_claim(dedupe_key, run_id)
+                    except Exception:
+                        pass
                     _item(symbol, h, m, "blocked",
                           reason="event_create_rejected: %s: %s" % (type(e).__name__, str(e)[:180]),
                           artifact_id=artifact_id, model_version=model_version,
@@ -307,6 +326,13 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
         status = "complete"
     else:
         status = "partial"
+    # P1-05：明细持久化失败必须先于 save_run 汇总，降级运行总状态，避免"明细缺失但状态 complete"
+    item_persist_failures = [e for e in persist_errors if e.startswith("add_item") or e.startswith("set_event_id")]
+    error_msg = None
+    if item_persist_failures:
+        if status == "complete":
+            status = "partial"
+        error_msg = "detail_persist_failed:count=%d;%s" % (len(item_persist_failures), item_persist_failures[0][:120])
     try:
         duration = (timeutil.to_aware(finished_at) - timeutil.to_aware(started_at)).total_seconds() \
             if _aware_pair(started_at, finished_at) else None
@@ -319,15 +345,15 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
         "produced_count": counts["produced"], "skipped_count": counts["skipped"],
         "blocked_count": counts["blocked"], "failed_count": counts["failed"],
         "status": status, "started_at": started_at, "finished_at": finished_at,
-        "duration": duration, "error": None, "is_fixture": 1 if fixture else 0,
+        "duration": duration, "error": error_msg, "is_fixture": 1 if fixture else 0,
     }
     try:
         _store.save_run(run)
-    except Exception as e:  # noqa  §七：运行记录持久化失败可见
+    except Exception as e:  # noqa  §七/P1-05：运行记录持久化失败可见
         persist_errors.append("save_run: %s: %s" % (type(e).__name__, str(e)[:120]))
         run["error"] = "run_persist_failed"
         if run["status"] in ("complete", "partial"):
-            run["status"] = "partial"
+            run["status"] = "failed"
     run["counts"] = counts
     run["total_items"] = total
     run["items"] = items

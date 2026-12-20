@@ -2,9 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - increment13.9b-calibration-oos-closedloop
+      - increment13.9-decision-trading-intelligence
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - increment13.9-decision-trading-intelligence
+      - increment13.9b-calibration-oos-closedloop
 
 jobs:
   # ============================================================

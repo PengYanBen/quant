@@ -75,8 +75,9 @@
     h += kv("当前参考价 / 时间", fm(q.current_price) + "　<span class='muted tiny'>" + esc(q.quote_time || "UNKNOWN（非实时，无行情源报价时间）") + "</span>");
     h += kv("估算周期排序(estimated)", '<b>' + recTxt + '</b>');
     h += kv("估算最佳(仅排序，非验证)", o.estimated_best_horizon ? esc(o.estimated_best_horizon) : "-", "muted");
-    h += kv("合理买入区间", fm(o.buy_range_low) + " ~ " + fm(o.buy_range_high));
+    h += kv("合理买入下限", (o.buy_range_low != null ? fm(o.buy_range_low) : "暂无模型依据（缺入场价值模型）"), "muted");
     h += kv("最高可接受买入价", fm(o.max_acceptable_buy_price), "b-blue");
+    h += kv("法定涨跌停区间", fm(o.legal_price_limit_low) + " ~ " + fm(o.legal_price_limit_high) + "　<span class='muted tiny'>（仅交易合法边界，非合理买入依据）</span>", "muted");
     h += kv("优先买入价", o.preferred_entry_price != null ? fm(o.preferred_entry_price) : "—（缺入场价值模型）", "muted");
     h += kv("预计卖出价(首选)", fm(o.expected_sell_price));
     h += kv("止盈参考", (fm(o.take_profit) + " / " + fm(o.take_profit_2)));
@@ -99,7 +100,8 @@
       h += '<div class="dc-hz-title">' + esc(k) + ' <span class="muted tiny">目标日 ' + esc(v.target_date || "-") + '</span> ' + badge(v.status || "?", statusCls(v.status)) + '</div>';
       h += '<table class="pc-table">';
       h += row2("预测终点(close)", "P10 " + fm(cq.p10) + " · P25 " + fm(cq.p25) + " · P50 " + fm(cq.p50) + " · P75 " + fm(cq.p75) + " · P90 " + fm(cq.p90));
-      h += row2("买入区间/最高可接受", fm(b.legal_price_limit_low) + " ~ " + fm(b.max_acceptable_buy_price) + "（建议 " + (b.order_shares != null ? b.order_shares : "-") + " 股）");
+      h += row2("合理买入下限 / 最高可接受", (b.reasonable_buy_low != null ? fm(b.reasonable_buy_low) : "暂无模型依据") + " / " + fm(b.max_acceptable_buy_price) + "（建议 " + (b.order_shares != null ? b.order_shares : "-") + " 股）");
+      h += row2("法定涨跌停区间", fm(b.legal_price_limit_low) + " ~ " + fm(b.legal_price_limit_high) + "　<span class='muted tiny'>（非买入价值判断）</span>");
       if (s && s.preferred_sell_price != null) {
         h += row2("卖出计划", "首选 " + fm(s.preferred_sell_price) + " · 止盈 " + fm(s.take_profit_1) + "/" + fm(s.take_profit_2) + " · 止损 " + fm(s.stop_loss_price) + " · 时间退出 " + esc(s.time_exit_date || "-"));
       }

@@ -43,6 +43,19 @@ def _usage_of(pit_status):
         return USAGE_FORWARD
     return USAGE_HISTORICAL
 
+
+# 增量15.1 §P0-02：模型身份类型（统计算法 vs 持久化制品）
+IDENTITY_STATISTICAL = "STATISTICAL_ALGORITHM"
+IDENTITY_ARTIFACT = "PERSISTED_MODEL_ARTIFACT"
+
+
+def _identity_type(model_name, explicit=None):
+    if explicit:
+        return str(explicit)
+    if str(model_name) in ("statistical_mc", "atr_baseline", "naive"):
+        return IDENTITY_STATISTICAL
+    return IDENTITY_ARTIFACT
+
 _EVENT_COLS = [
     "prediction_event_id", "prediction_snapshot_id", "symbol", "horizon",
     "input_data_snapshot_id", "feature_snapshot_id", "feature_available_at",
@@ -51,12 +64,14 @@ _EVENT_COLS = [
     "pit_status", "claimed_pit_status", "pit_evidence_ref", "pit_evidence_json",
     "vendor", "source_record_id", "pred_distribution_json", "data_fetched_at",
     "vendor_published_at", "first_observed_at", "data_as_of", "created_at",
-    "model_artifact_id", "usage_purpose",
+    "model_artifact_id", "usage_purpose", "path_distribution_json", "algo_metadata_json", "model_identity_type",
 ]
 
 _ADDED_COLS = {"claimed_pit_status": "TEXT", "pit_evidence_json": "TEXT",
                "vendor": "TEXT", "source_record_id": "TEXT", "pred_distribution_json": "TEXT",
-               "model_artifact_id": "TEXT", "usage_purpose": "TEXT"}
+               "model_artifact_id": "TEXT", "usage_purpose": "TEXT",
+               "path_distribution_json": "TEXT", "algo_metadata_json": "TEXT",
+               "model_identity_type": "TEXT"}
 
 
 class PredictionEventError(ValueError):
@@ -159,7 +174,8 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
                             claimed_pit_status=None, data_fetched_at=None, first_observed_at=None,
                             prediction_snapshot_id=None, data_as_of=None, vendor_published_at=None,
                             source_record_id=None, trusted_publish_time=None, local_hash_verified=None,
-                            vendor=None, pred_distribution=None, model_artifact_id=None) -> dict:
+                            vendor=None, pred_distribution=None, model_artifact_id=None,
+                            path_distribution=None, algo_metadata=None, model_identity_type=None) -> dict:
     """校验并落库一条预测事件。pit_status 由 compute_pit_status 计算；pred_distribution 由真实推理产出。"""
     st = _aware(prediction_started_at); ct = _aware(prediction_completed_at); fa = _aware(feature_available_at)
     if st is None:
@@ -228,6 +244,11 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
         "prediction_cutoff": (prediction_cutoff or None), "prediction_status": prediction_status,
         "pit_status": pit_status, "claimed_pit_status": claimed_pit_status,
         "usage_purpose": usage_purpose,
+        "model_identity_type": _identity_type(model_name, model_identity_type),
+        "path_distribution_json": (json.dumps(path_distribution, ensure_ascii=False, default=str)
+                                   if path_distribution is not None else None),
+        "algo_metadata_json": (json.dumps(algo_metadata, ensure_ascii=False, default=str)
+                               if algo_metadata is not None else None),
         "pit_evidence_ref": ev.get("source_record_id"),
         "pit_evidence_json": json.dumps(ev, ensure_ascii=False, default=str),
         "vendor": ev.get("vendor"), "source_record_id": ev.get("source_record_id"),
@@ -710,3 +731,39 @@ def build_production_status(obs, prediction_events=None, has_distribution=None, 
     status["blocked_reasons"] = blocked
     status["_schema"] = "production_status_v1"
     return status
+
+
+# ---------------- 增量15.1 P1-01/P0-02：路径/算法元数据/身份 恢复 ----------------
+def get_event_path(event):
+    """返回事件持久化的持有期路径极值分布（path_max_high/path_min_low），无则 None。"""
+    raw = (event or {}).get("path_distribution_json")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def get_event_algo_meta(event):
+    """返回事件持久化的算法元数据（algorithm_version/seed/mc_sims/horizon_days/数据快照），无则 None。"""
+    raw = (event or {}).get("algo_metadata_json")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def get_event_identity_type(event):
+    """返回可信身份类型 STATISTICAL_ALGORITHM / PERSISTED_MODEL_ARTIFACT（兼容旧事件从字段推断）。"""
+    e = event or {}
+    t = e.get("model_identity_type")
+    if t:
+        return t
+    if str(e.get("model_name")) in ("statistical_mc", "atr_baseline", "naive"):
+        return IDENTITY_STATISTICAL
+    if e.get("model_artifact_id"):
+        return IDENTITY_ARTIFACT
+    return None
