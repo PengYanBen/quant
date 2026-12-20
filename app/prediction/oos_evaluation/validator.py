@@ -42,76 +42,83 @@ def _verdict(status, reasons, event, label, emode, model_info=None, fixture_mode
     }
 
 
-def _statistical_identity_reasons(event, model_info):
-    """统计基线可信算法身份校验（无持久制品）。返回缺失/不一致项列表（增量15.2 P1-01 严格化）。
+def _is_pos_int(x):
+    """严格正整数：仅接受 int（排除 bool）、且 >0；不做 int() 强制转换（1.5/True/"3" 一律 False）。"""
+    return isinstance(x, int) and not isinstance(x, bool) and x > 0
 
-    要求（任一不满足即 BLOCKED）：algorithm_version 独立存在；code_hash 独立存在且格式有效；
-    input_data_snapshot_id/feature_version/horizon 存在；algo_metadata.horizon 与事件 horizon 一致；
-    algo_metadata.horizon_days 与周期交易日数匹配；seed、mc_sims 存在且合法；event.model_version 与
-    算法核心版本约定一致（full.mc_path_v2_h3 的前缀 = 核心 mc_path_v2）。不伪造 artifact_id。
+
+def _statistical_identity_reasons(event, model_info):
+    """统计基线可信算法身份校验（无持久制品）。返回缺失/不一致项列表（增量15.2.1 边界严格化）。
+
+    要求（任一不满足即 BLOCKED，不伪造 artifact_id）：
+      1) algorithm_version 独立存在（以 algo_metadata 为准）；
+      2) code_hash 独立存在且格式有效（baseline.py 文件 SHA-256 截断，见 baseline.code_hash）；
+      3) input_data_snapshot_id / feature_version / horizon 存在；
+      4) algo_metadata.horizon 必须独立存在，且等于 event.horizon；
+      5) event.horizon 必须为已注册周期；不得因预期交易日数无法解析而跳过验证；
+      6) algo_metadata.horizon_days 必须为严格正整数，且等于该周期 trading_days；
+      7) seed / mc_sims 必须为严格整数（拒绝 bool、非整数浮点、0/负数、非法字符串）；
+      8) event.model_version 前缀必须 == 算法核心版本（完整版 mc_path_v2_h3 vs 核心 mc_path_v2）。
     """
     import re as _re
     event = event or {}
     model_info = model_info or {}
     meta = pe.get_event_algo_meta(event) or {}
     reasons = []
-    # 1) algorithm_version 必须独立存在（以 algo_metadata 为准，不回退 model_version 冒充核心版本）
+    # 1) algorithm_version 独立存在（以 algo_metadata 为准，不回退 model_version 冒充核心版本）
     alg = str(meta.get("algorithm_version") or "").strip()
     if not alg:
         reasons.append("baseline_algorithm_version_missing")
-    # 2) code_hash 必须独立存在且格式有效
+    # 2) code_hash 独立存在且格式有效
     ch = str(meta.get("code_hash") or "").strip()
     if not ch:
         reasons.append("baseline_code_identity_missing")
     elif not _re.fullmatch(r"[0-9a-fA-F]{8,64}", ch):
         reasons.append("baseline_code_identity_invalid_format")
-    # 3) 输入数据快照
+    # 3) 输入数据快照 / 特征版本 / 事件周期
     if not str(event.get("input_data_snapshot_id") or "").strip():
         reasons.append("baseline_input_data_snapshot_missing")
-    # 4) feature_version
     if not str(event.get("feature_version") or "").strip():
         reasons.append("baseline_feature_version_missing")
-    # 5) horizon
     ev_h = str(event.get("horizon") or "").strip()
     if not ev_h:
         reasons.append("baseline_horizon_missing")
-    # 6) algo_metadata.horizon == event.horizon
+    # 4) algo_metadata.horizon 必须独立存在，且与事件周期一致（缺失即 BLOCKED）
     mh = str(meta.get("horizon") or "").strip()
-    if mh and ev_h and mh != ev_h:
+    if not mh:
+        reasons.append("baseline_algorithm_horizon_missing")
+    elif ev_h and mh != ev_h:
         reasons.append("baseline_horizon_mismatch(meta=%s,event=%s)" % (mh, ev_h))
-    # 7) algo_metadata.horizon_days 与事件周期交易日数匹配
+    # 5) event.horizon 必须为已注册周期；解析交易日数，不得因解析失败而跳过验证
     exp_days = None
     if ev_h:
         try:
             from .. import horizons as _hz
             _c = _hz.get_horizon(ev_h)
-            if _c:
+            if _c is None:
+                reasons.append("baseline_horizon_unregistered(%s)" % ev_h)
+            else:
                 exp_days = int(_c.get("trading_days"))
         except Exception:
-            exp_days = None
+            reasons.append("baseline_horizon_unregistered_or_unresolvable(%s)" % ev_h)
+    # 6) horizon_days 严格正整数，且与周期 trading_days 完全一致
     mdays = meta.get("horizon_days")
     if mdays is None:
         reasons.append("baseline_horizon_days_missing")
-    else:
-        try:
-            if exp_days is not None and int(mdays) != exp_days:
-                reasons.append("baseline_horizon_days_mismatch(meta=%s,expected=%s)" % (mdays, exp_days))
-        except Exception:
-            reasons.append("baseline_horizon_days_invalid")
-    # 8) seed, mc_sims 存在且合法
+    elif not _is_pos_int(mdays):
+        reasons.append("baseline_horizon_days_invalid(type=%s)" % type(mdays).__name__)
+    elif exp_days is not None and int(mdays) != exp_days:
+        reasons.append("baseline_horizon_days_mismatch(meta=%s,expected=%s)" % (mdays, exp_days))
+    # 7) seed / mc_sims 严格整数（seed 允许任意 int 但拒绝 bool/浮点/字符串；mc_sims 必须正整数）
     seed = meta.get("seed")
-    if seed is None or isinstance(seed, bool) or not isinstance(seed, int):
-        reasons.append("baseline_seed_missing_or_invalid")
+    if not (isinstance(seed, int) and not isinstance(seed, bool)):
+        reasons.append("baseline_seed_missing_or_invalid(type=%s)" % type(seed).__name__)
     mc = meta.get("mc_sims")
     if mc is None:
         reasons.append("baseline_mc_sims_missing")
-    else:
-        try:
-            if int(mc) <= 0:
-                reasons.append("baseline_mc_sims_invalid")
-        except Exception:
-            reasons.append("baseline_mc_sims_invalid")
-    # 9) event.model_version 必须与算法核心版本约定一致（完整版本前缀 = 核心版本）
+    elif not _is_pos_int(mc):
+        reasons.append("baseline_mc_sims_invalid(type=%s)" % type(mc).__name__)
+    # 8) event.model_version 前缀必须 == 算法核心版本
     mv = str(event.get("model_version") or "").strip()
     if not mv:
         reasons.append("baseline_model_version_missing")

@@ -29,12 +29,17 @@ MC_SEED_BASE = 20261214
 
 
 def code_hash() -> str:
-    """可核验的代码版本哈希（算法身份绑定用，增量15.1 P0-02）。"""
+    """仅计算 **baseline.py 文件自身** 的 SHA-256 并截断为 16 位十六进制，代表该统计算法源文件的代码版本
+    （用于算法身份绑定，增量15.2.1）。
+
+    注意：这只是 baseline.py 单文件哈希，**不代表**整个 Python 运行时或全部依赖代码的完整哈希。
+    读取失败返回空字符串 ""（fail-closed：下游将判定 code_hash 缺失并 BLOCKED，绝不返回伪造/默认有效哈希）。
+    """
     import hashlib as _hl, os as _os
     try:
         return _hl.sha256(open(_os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
     except Exception:
-        return "na"
+        return ""
 
 
 def price_limit(code: str) -> float:

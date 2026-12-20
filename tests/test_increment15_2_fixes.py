@@ -147,7 +147,8 @@ def test_identity_snapshot_missing_blocks(env):
 
 def test_identity_seed_missing_blocks(env):
     from app.prediction.oos_evaluation import validator as vd
-    assert "baseline_seed_missing_or_invalid" in vd._statistical_identity_reasons(_ev(seed=None), {})
+    r = vd._statistical_identity_reasons(_ev(seed=None), {})
+    assert any(x.startswith("baseline_seed_missing_or_invalid") for x in r), r
 
 
 def test_identity_mc_sims_missing_blocks(env):
@@ -201,3 +202,50 @@ def test_identity_ok_but_non_strict_pit_not_eligible(env):
     rr = v["eligibility_reasons"]
     assert any("pit" in str(x) for x in rr), rr
     assert not any(str(x).startswith("baseline_") for x in rr), rr
+
+
+# ============ P1-04 (增量15.2.1) 统计身份校验边界收尾 ============
+def test_identity_algo_horizon_missing_blocks(env):
+    from app.prediction.oos_evaluation import validator as vd
+    assert "baseline_algorithm_horizon_missing" in vd._statistical_identity_reasons(_ev(mh=None), {})
+
+
+def test_identity_horizon_unregistered_blocks(env):
+    from app.prediction.oos_evaluation import validator as vd
+    r = vd._statistical_identity_reasons(_ev(horizon="T+99", mh="T+99"), {})
+    assert any("unregistered" in x for x in r), r
+
+
+def test_identity_horizon_days_missing_blocks(env):
+    from app.prediction.oos_evaluation import validator as vd
+    assert "baseline_horizon_days_missing" in vd._statistical_identity_reasons(_ev(mdays=None), {})
+
+
+def test_identity_horizon_days_float_blocks(env):
+    from app.prediction.oos_evaluation import validator as vd
+    r = vd._statistical_identity_reasons(_ev(mdays=1.5), {})
+    assert any(x.startswith("baseline_horizon_days_invalid") for x in r), r
+
+
+def test_identity_horizon_days_bool_blocks(env):
+    from app.prediction.oos_evaluation import validator as vd
+    r = vd._statistical_identity_reasons(_ev(mdays=True), {})
+    assert any(x.startswith("baseline_horizon_days_invalid") for x in r), r
+
+
+def test_identity_mc_sims_bool_blocks(env):
+    from app.prediction.oos_evaluation import validator as vd
+    r = vd._statistical_identity_reasons(_ev(mc=True), {})
+    assert any(x.startswith("baseline_mc_sims_invalid") for x in r), r
+
+
+def test_identity_mc_sims_float_blocks(env):
+    from app.prediction.oos_evaluation import validator as vd
+    r = vd._statistical_identity_reasons(_ev(mc=1.5), {})
+    assert any(x.startswith("baseline_mc_sims_invalid") for x in r), r
+
+
+def test_identity_mc_sims_zero_blocks(env):
+    from app.prediction.oos_evaluation import validator as vd
+    r = vd._statistical_identity_reasons(_ev(mc=0), {})
+    assert any(x.startswith("baseline_mc_sims_invalid") for x in r), r
