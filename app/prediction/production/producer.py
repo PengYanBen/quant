@@ -1,15 +1,19 @@
-"""Increment 14 · 真实预测事件生产（P0）。
+"""Increment 14·15 · 真实预测事件生产（P0）。
 
 给定股票列表 / 预测日期 / 持有周期 / 模型，用**真实行情 + 真实 production 制品**逐模型、逐周期
 独立生成 prediction_event（不把不同模型平均后冒充独立模型）。任何模型缺失生产制品、PIT 不合格、
 行情不可用 → 该条明确 BLOCKED（不生成伪造成功事件）。事件级幂等去重避免重复写入。
 
-依赖可注入：data_provider / model_provider 便于确定性单元测试（fixture 走隔离库，不入生产统计）；
-默认走真实实现（data_adapter.load_history / ModelArtifactRegistry load + predict）。
+增量15：
+- §三 多周期修复：统计基准按 horizon 的交易日数做对应周期真实计算（T+1 单步 / T+N 多步路径模拟），
+  绝不把 T+1 分布复用到 T+3/T+5；model_version 编码 algorithm_version+horizon。
+- §四 PIT 用途隔离：usage_purpose 由 create_prediction_event 依据真实 PIT 计算（STRICT_PRODUCTION /
+  FORWARD_OBSERVED / HISTORICAL_REPLAY），历史非严格事件不进入正式生产决策。
+- §七：去重改为「预查 + DB 原子 claim」避免并发重复；运行记录/逐条写入失败**可见**（persist_errors），不静默。
 """
 from __future__ import annotations
 
-import hashlib
+import math
 import time
 import uuid
 
@@ -19,7 +23,7 @@ from .. import timeutil
 
 from . import store as _store
 
-# 生产可接受的 PIT 类别（严格 PIT 或实时观测；其余一律阻断，防止未来数据泄漏）
+# 生产可接受的 PIT 类别（严格/前向/历史回看均可**生成事件**，但用途分级不同，见 usage_purpose）
 _ACCEPT_PIT = {"strict_pit_pass", "forward_observed", "historical_non_pit"}
 
 
@@ -61,38 +65,56 @@ def _default_data_provider(symbol, days=None):
     return df, {"ok": True, "source": getattr(q, "source", None), "adjust": getattr(q, "adjust", None)}
 
 
-def _default_statistical_provider(symbol, df, model_name):
-    """统计基准（statistical_mc / atr_baseline / naive）：仅需真实行情，无持久制品。"""
+def _deg(v):
+    v = round(float(v), 3)
+    return {"p10": v, "p25": v, "p50": v, "p75": v, "p90": v,
+            "interval_80": [v, v], "interval_50": [v, v]}
+
+
+def _default_statistical_provider(symbol, df, model_name, horizon):
+    """统计基准：按 horizon 交易日数做**对应周期真实计算**（T+1 单步 / T+N 多步路径模拟）。"""
     from ..models.statistical import baseline as _bl
     from ..models import persistence as _pers
+    from .. import horizons as _hz
+    cfg = _hz.get_horizon(horizon)
+    if cfg is None:
+        return {"available": False, "error": "unknown_horizon(%s)" % horizon}
+    hdays = int(cfg.get("trading_days") or 1)
+    fv = _pers.feature_version()
+    if model_name in ("atr_baseline", "naive"):
+        d = df.reset_index(drop=True)
+        c = round(float(d["close"].iloc[-1]), 3)
+        if model_name == "naive":
+            tgt = {"high": _deg(c), "low": _deg(c), "close": _deg(c)}
+            note = "naive: E[close_h]=close_0（随机游走退化分布），周期=h 交易日"
+        else:
+            atr = _bl._atr14(d); k = math.sqrt(max(1, hdays))
+            hi = round(c + atr * k, 3); lo = round(c - atr * k, 3)
+            tgt = {"high": _deg(hi), "low": _deg(lo), "close": _deg(c)}
+            note = "atr_baseline: high/low=close±ATR14*sqrt(h)，周期=h 交易日"
+        return {"available": True, "targets": tgt,
+                "model_version": "%s_h%d" % (model_name, hdays),
+                "artifact_id": None, "feature_version": fv, "horizon_days": hdays, "note": note}
     try:
-        out = _bl.predict_statistical(df, symbol, rule=None)
+        out = _bl.predict_statistical(df, symbol, rule=None, horizon_days=hdays)
     except Exception as e:  # noqa
         return {"available": False, "error": "statistical_error: %s: %s" % (type(e).__name__, e)}
-    fv = _pers.feature_version()
-    if model_name == "statistical_mc":
-        targets = out.get("targets")
-        if not targets:
-            return {"available": False, "error": "statistical_no_targets"}
-        return {"available": True, "targets": targets, "model_version": "mc_v1",
-                "artifact_id": None, "feature_version": fv}
-    b = (out.get("baselines") or {}).get(model_name)
-    if not b:
-        return {"available": False, "error": "baseline_missing(%s)" % model_name}
-
-    def _deg(v):
-        v = round(float(v), 3)
-        return {"p10": v, "p25": v, "p50": v, "p75": v, "p90": v,
-                "interval_80": [v, v], "interval_50": [v, v]}
-    targets = {"high": _deg(b["high"]), "low": _deg(b["low"]), "close": _deg(b["close"])}
-    return {"available": True, "targets": targets, "model_version": model_name + "_v1",
-            "artifact_id": None, "feature_version": fv}
+    targets = out.get("targets")
+    if not targets:
+        return {"available": False, "error": "statistical_no_targets"}
+    meta = out.get("meta") or {}
+    algo = meta.get("algorithm_version", "mc_path_v2")
+    return {"available": True, "targets": targets,
+            "model_version": "%s_h%d" % (algo, hdays),
+            "artifact_id": None, "feature_version": fv,
+            "horizon_days": hdays, "seed": meta.get("seed"),
+            "path": out.get("path"), "probabilities": out.get("probabilities")}
 
 
 def _default_model_provider(symbol, df, trade_date, horizon, model_name):
-    """真实链路：统计基准直接用真实行情；ML 模型加载 production 制品 → 校验 horizon → 预测。"""
+    """真实链路：统计基准按 horizon 真实计算；ML 模型加载 production 制品 → 校验 horizon → 预测。"""
     if model_name in ("statistical_mc", "atr_baseline", "naive"):
-        return _default_statistical_provider(symbol, df, model_name)
+        return _default_statistical_provider(symbol, df, model_name, horizon)
     from ..models import multitarget as mt
     try:
         reg = mt.ModelArtifactRegistry(purpose="production")
@@ -115,7 +137,8 @@ def _default_model_provider(symbol, df, trade_date, horizon, model_name):
     return {"available": True, "targets": targets,
             "model_version": manifest.get("model_version"),
             "artifact_id": manifest.get("artifact_id"),
-            "feature_version": manifest.get("feature_schema_version") or manifest.get("feature_version")}
+            "feature_version": manifest.get("feature_schema_version") or manifest.get("feature_version"),
+            "horizon_days": int((trade_date and 0) or 0) or None}
 
 
 def _validate_horizons(horizons):
@@ -124,9 +147,8 @@ def _validate_horizons(horizons):
     for h in horizons:
         cfg = _h.get_horizon(h)
         if cfg is None:
-            raise ValueError("未知预测周期: %s" % h)
+            raise ValueError("未知预测周期: %s（不支持，明确拒绝）" % h)
         out.append(cfg["horizon_id"])
-    # 去重保序
     seen, ded = set(), []
     for h in out:
         if h not in seen:
@@ -137,7 +159,7 @@ def _validate_horizons(horizons):
 def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
                    data_provider=None, model_provider=None, fixture=False,
                    run_id=None, days=None) -> dict:
-    """生产真实预测事件。返回运行报告 dict（含逐条 items、计数、状态）。"""
+    """生产真实预测事件。返回运行报告 dict（含逐条 items、计数、状态、persist_errors）。"""
     from ..collector import snapshot_service, collector_service
 
     symbols = [str(s).strip() for s in (symbols or []) if str(s).strip()]
@@ -151,6 +173,7 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
 
     counts = {"produced": 0, "skipped": 0, "blocked": 0, "failed": 0}
     items = []
+    persist_errors = []
 
     def _item(symbol, horizon, model, status, reason=None, event_id=None,
               artifact_id=None, model_version=None, feature_version=None):
@@ -162,11 +185,10 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
         counts[status] = counts.get(status, 0) + 1
         try:
             _store.add_item(rec)
-        except Exception:
-            pass
+        except Exception as e:  # noqa  §七：持久化失败必须可见，不静默
+            persist_errors.append("add_item(%s/%s/%s): %s" % (symbol, horizon, model, type(e).__name__))
 
     for symbol in symbols:
-        # 1) 真实行情
         try:
             df, meta = data_provider(symbol, days) if _accepts_days(data_provider) else data_provider(symbol)
         except Exception as e:  # noqa
@@ -181,7 +203,6 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
                     _item(symbol, h, m, "blocked", reason=reason)
             continue
 
-        # 2) 真实不可变数据/特征快照 + 本地采集证据（PIT）
         try:
             obs = snapshot_service.observe_and_snapshot(symbol, df, trade_date, prediction_cutoff=_now_iso())
         except Exception as e:  # noqa
@@ -212,7 +233,6 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
         data_source = obs["data"].get("source")
         pred_date = data_as_of or trade_date
 
-        # 3) 逐周期 × 逐模型独立生成事件
         for h in horizons:
             for m in models:
                 try:
@@ -230,7 +250,7 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
                 if not targets or not model_version:
                     _item(symbol, h, m, "blocked", reason="model_output_incomplete")
                     continue
-                # 幂等去重
+                # 幂等：预查已有事件（含历史上其它入口创建的事件）
                 dup = _store.prediction_event_exists(symbol, h, m, model_version,
                                                      feature_version, artifact_id, pred_date)
                 if dup:
@@ -238,7 +258,14 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
                           artifact_id=artifact_id, model_version=model_version,
                           feature_version=feature_version)
                     continue
-                # 4) 创建事件（真实快照 + 真实分布 + 制品身份）
+                # §七 并发安全：DB 原子 claim（同一去重键仅一个生产者可继续）
+                dedupe_key = _store.make_dedupe_key(symbol, h, m, model_version,
+                                                    feature_version, artifact_id, pred_date)
+                if not _store.claim_event(dedupe_key, run_id):
+                    _item(symbol, h, m, "skipped", reason="duplicate_event_concurrent",
+                          artifact_id=artifact_id, model_version=model_version,
+                          feature_version=feature_version)
+                    continue
                 fetched = obs["data"].get("fetched_at")
                 cutoff = _max_iso(_now_iso(), fa, fetched)
                 started = cutoff
@@ -264,6 +291,10 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
                           artifact_id=artifact_id, model_version=model_version,
                           feature_version=feature_version)
                     continue
+                try:
+                    _store.set_event_id(dedupe_key, ev.get("prediction_event_id"))
+                except Exception as e:  # noqa
+                    persist_errors.append("set_event_id(%s): %s" % (dedupe_key[:12], type(e).__name__))
                 _item(symbol, h, m, "produced", event_id=ev.get("prediction_event_id"),
                       artifact_id=artifact_id, model_version=model_version,
                       feature_version=feature_version)
@@ -292,11 +323,15 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
     }
     try:
         _store.save_run(run)
-    except Exception:
-        pass
+    except Exception as e:  # noqa  §七：运行记录持久化失败可见
+        persist_errors.append("save_run: %s: %s" % (type(e).__name__, str(e)[:120]))
+        run["error"] = "run_persist_failed"
+        if run["status"] in ("complete", "partial"):
+            run["status"] = "partial"
     run["counts"] = counts
     run["total_items"] = total
     run["items"] = items
+    run["persist_errors"] = persist_errors
     return run
 
 

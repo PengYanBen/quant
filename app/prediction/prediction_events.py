@@ -30,6 +30,19 @@ PIT_HISTORICAL = _ss.HISTORICAL_NON_PIT
 PIT_UNKNOWN = _ss.UNKNOWN
 PIT_BLOCKED = _ss.BLOCKED
 
+# 增量15 §四：事件用途分级（禁止把历史回看伪装成生产预测）
+USAGE_STRICT = "STRICT_PRODUCTION"
+USAGE_FORWARD = "FORWARD_OBSERVED"
+USAGE_HISTORICAL = "HISTORICAL_REPLAY"
+
+
+def _usage_of(pit_status):
+    if pit_status == PIT_STRICT:
+        return USAGE_STRICT
+    if pit_status == PIT_FORWARD:
+        return USAGE_FORWARD
+    return USAGE_HISTORICAL
+
 _EVENT_COLS = [
     "prediction_event_id", "prediction_snapshot_id", "symbol", "horizon",
     "input_data_snapshot_id", "feature_snapshot_id", "feature_available_at",
@@ -38,12 +51,12 @@ _EVENT_COLS = [
     "pit_status", "claimed_pit_status", "pit_evidence_ref", "pit_evidence_json",
     "vendor", "source_record_id", "pred_distribution_json", "data_fetched_at",
     "vendor_published_at", "first_observed_at", "data_as_of", "created_at",
-    "model_artifact_id",
+    "model_artifact_id", "usage_purpose",
 ]
 
 _ADDED_COLS = {"claimed_pit_status": "TEXT", "pit_evidence_json": "TEXT",
                "vendor": "TEXT", "source_record_id": "TEXT", "pred_distribution_json": "TEXT",
-               "model_artifact_id": "TEXT"}
+               "model_artifact_id": "TEXT", "usage_purpose": "TEXT"}
 
 
 class PredictionEventError(ValueError):
@@ -87,6 +100,13 @@ def init_prediction_event_tables():
                 vendor TEXT, source_record_id TEXT, pred_distribution_json TEXT, data_fetched_at TEXT,
                 vendor_published_at TEXT, first_observed_at TEXT, data_as_of TEXT, created_at REAL)""")
             _migrate(c)
+            try:
+                c.execute("UPDATE prediction_events SET usage_purpose = CASE "
+                          "WHEN pit_status='strict_pit_pass' THEN 'STRICT_PRODUCTION' "
+                          "WHEN pit_status='forward_observed' THEN 'FORWARD_OBSERVED' "
+                          "ELSE 'HISTORICAL_REPLAY' END WHERE IFNULL(usage_purpose,'')=''")
+            except Exception:
+                pass
             c.execute("CREATE INDEX IF NOT EXISTS idx_pe_sym ON prediction_events(symbol, horizon)")
             c.commit()
         finally:
@@ -193,6 +213,7 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
         if v is not None:
             ev[k] = v
     pit_status = compute_pit_status(ev)
+    usage_purpose = _usage_of(pit_status)
 
     rec = {
         "prediction_event_id": "pe-" + uuid.uuid4().hex[:16],
@@ -206,6 +227,7 @@ def create_prediction_event(*, symbol, horizon, prediction_started_at, predictio
         "feature_version": feature_version, "calibration_version": calibration_version,
         "prediction_cutoff": (prediction_cutoff or None), "prediction_status": prediction_status,
         "pit_status": pit_status, "claimed_pit_status": claimed_pit_status,
+        "usage_purpose": usage_purpose,
         "pit_evidence_ref": ev.get("source_record_id"),
         "pit_evidence_json": json.dumps(ev, ensure_ascii=False, default=str),
         "vendor": ev.get("vendor"), "source_record_id": ev.get("source_record_id"),

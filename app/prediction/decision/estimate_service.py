@@ -27,6 +27,17 @@ CAPITALS = [10000, 30000, 50000]
 _QKEYS = ("p10", "p25", "p50", "p75", "p90")
 REQUIRED_MODELS = ["lightgbm", "xgboost", "arima", "garch", "hmm", "ensemble"]
 _VALID_PRED_STATUS = {"ok", "done", "valid", "success", "completed", "ready"}
+_HISTORICAL_USAGE = "HISTORICAL_REPLAY"
+
+
+def _is_historical_replay(ev):
+    """§四：历史非严格 PIT 事件(HISTORICAL_REPLAY)不得进入正式生产决策。"""
+    up = str((ev or {}).get("usage_purpose") or "").upper()
+    if up == _HISTORICAL_USAGE:
+        return True
+    if not up and str((ev or {}).get("pit_status") or "") == "historical_non_pit":
+        return True
+    return False
 
 
 def _board_of(code):
@@ -321,6 +332,8 @@ def _select_valid_event(events, analysis_date, aid=None, model_name=None, model_
     best = None
     best_das = None
     for ev in (events or []):
+        if _is_historical_replay(ev):
+            continue
         if str(ev.get("prediction_status") or "").lower() not in _VALID_PRED_STATUS:
             continue
         dist = pe.get_event_distribution(ev) or {}
@@ -366,6 +379,8 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
     """P1-02/03/04：真实事件→逐周期决策（有效事件校验/状态按 feasible/校准证据消费/制品一致）。"""
     from .. import prediction_events as pe
     from ..calibration import store as cal_store
+    events_by_h = {l: [ev for ev in evs if not _is_historical_replay(ev)]
+                   for l, evs in (events_by_h or {}).items()}
     any_ev = None
     for l, _ in HORIZONS:
         evs = events_by_h.get(l) or []

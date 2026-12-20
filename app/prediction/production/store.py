@@ -1,11 +1,14 @@
-"""Increment 14 · 预测生产运行记录 + 事件级幂等去重（独立表，同 PREDICTION_DB_PATH）。
+"""Increment 14·15 · 预测生产运行记录 + 事件级幂等去重（独立表，同 PREDICTION_DB_PATH）。
 
 - prediction_runs：每次生产任务一条运行报告（counts / status / 时间 / fixture 标记）。
 - prediction_run_items：每个 (symbol, horizon, model) 的处理结果（produced / skipped / blocked / failed + event_id + reason）。
-- prediction_event_exists：按生产唯一键查重，避免重复创建相同预测事件（create_prediction_event 本身无唯一约束）。
+- production_event_keys：§七 并发安全的**原子去重 claim**（同一去重键仅一个生产者可继续，避免 check-then-write 竞争）。
+- prediction_event_exists：按生产唯一键预查已存在事件（兼容历史其它入口创建的事件）。
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 import threading
 import time
@@ -53,6 +56,8 @@ def init_tables():
                 event_id TEXT, artifact_id TEXT, model_version TEXT, feature_version TEXT,
                 reason TEXT, created_at REAL)""")
             c.execute("CREATE INDEX IF NOT EXISTS idx_runitems_run ON prediction_run_items(prediction_run_id)")
+            c.execute("""CREATE TABLE IF NOT EXISTS production_event_keys(
+                dedupe_key TEXT PRIMARY KEY, prediction_run_id TEXT, event_id TEXT, created_at REAL)""")
             c.commit()
         finally:
             c.close()
@@ -139,13 +144,43 @@ def latest_run():
 
 
 # ---------------- 事件级幂等去重（生产唯一键）----------------
+def make_dedupe_key(symbol, horizon, model_name, model_version, feature_version,
+                    artifact_id, prediction_date) -> str:
+    parts = [str(symbol), str(horizon), str(model_name), str(model_version or ""),
+             str(feature_version or ""), str(artifact_id or ""), str(prediction_date or "")[:10]]
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def claim_event(dedupe_key, prediction_run_id) -> bool:
+    """原子占位：同一去重键仅第一个 INSERT 成功（并发安全）。返回是否由本调用者获得占位。"""
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            cur = c.execute(
+                "INSERT OR IGNORE INTO production_event_keys(dedupe_key,prediction_run_id,event_id,created_at) "
+                "VALUES(?,?,?,?)", (str(dedupe_key), str(prediction_run_id), None, time.time()))
+            c.commit()
+            return cur.rowcount == 1
+        finally:
+            c.close()
+
+
+def set_event_id(dedupe_key, event_id) -> None:
+    _ensure()
+    with _lock:
+        c = _conn()
+        try:
+            c.execute("UPDATE production_event_keys SET event_id=? WHERE dedupe_key=?",
+                      (event_id, str(dedupe_key)))
+            c.commit()
+        finally:
+            c.close()
+
+
 def prediction_event_exists(symbol, horizon, model_name, model_version, feature_version,
                             artifact_id, prediction_date) -> str | None:
-    """按生产唯一键查重：同 (symbol, horizon, model, model_version, feature_version,
-    artifact_id, 预测日期=data_as_of 日期) 已存在则返回其 event_id，否则 None。
-
-    预测日期取事件 data_as_of 的日期部分（即预测基准交易日），与调用方 prediction_date 比较。
-    """
+    """按生产唯一键预查已有事件；存在则返回 event_id，否则 None（仅用于兼容历史事件，不负责并发）。"""
     try:
         with _lock:
             c = _conn()
@@ -162,5 +197,4 @@ def prediction_event_exists(symbol, horizon, model_name, model_version, feature_
                 c.close()
         return row[0] if row else None
     except sqlite3.OperationalError:
-        # prediction_events 表尚未创建 → 视为不存在
         return None

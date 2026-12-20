@@ -5,8 +5,16 @@
 - atr_baseline / naive：简单基准，同样受涨跌停约束。
 - P1-03：涨跌停规则来自 trading_rules.get_rule(code)（按板块/状态），不再仅硬编码代码前缀。
 保留 raw（约束前）分位与受约束分位，便于审计。
+
+增量15 P0（多周期修复）：
+- ``predict_statistical(..., horizon_days=1)``：horizon_days=1 为原有「下一交易日」单步预测（向后兼容）；
+  horizon_days>1 采用**多步路径模拟**（逐日按当日前收涨跌停约束、保留日内 high/low/close 联合关系与路径依赖），
+  分别给出 **终点 high/low/close 的 P10..P90 分布** 与 **持有期路径最高价/最低价的统计分布**（path_max_high/path_min_low）。
+  不同 horizon 使用各自 horizon_days、独立随机种子与算法版本，避免「把 T+1 分布复制成 T+3/T+5」。
 """
 from __future__ import annotations
+
+import math
 
 import numpy as np
 import pandas as pd
@@ -15,6 +23,8 @@ from ... import config, trading_rules
 
 _QLEVELS = (0.10, 0.25, 0.50, 0.75, 0.90)
 _QKEYS = ("p10", "p25", "p50", "p75", "p90")
+MC_ALGO_VERSION = "mc_path_v2"
+MC_SEED_BASE = 20261214
 
 
 def price_limit(code: str) -> float:
@@ -28,6 +38,17 @@ def _atr14(df: pd.DataFrame) -> float:
                     (df["low"] - pc).abs()], axis=1).max(axis=1)
     v = tr.rolling(14).mean().iloc[-1]
     return float(v) if pd.notna(v) else float((df["high"] - df["low"]).tail(14).mean())
+
+
+def _qdict(arr, lo=None, hi=None) -> dict:
+    """数组 -> {p10..p90, interval_80, interval_50}（可选涨跌停裁剪）。"""
+    a = np.asarray(arr, dtype=float)
+    if lo is not None and hi is not None:
+        a = np.clip(a, lo, hi)
+    q = {k: round(float(np.quantile(a, p)), 3) for p, k in zip(_QLEVELS, _QKEYS)}
+    q["interval_80"] = [q["p10"], q["p90"]]
+    q["interval_50"] = [q["p25"], q["p75"]]
+    return q
 
 
 def _quantile_targets(sims: dict, current_close: float, rule) -> tuple:
@@ -59,22 +80,8 @@ def _quantile_targets(sims: dict, current_close: float, rule) -> tuple:
     return out
 
 
-def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
-                        flat_th: float | None = None, rule=None) -> dict:
-    """基于最近一根 K 线预测下一交易日的 high/low/close 分布与方向概率。"""
-    mc_sims = int(mc_sims or config.PREDICTION_MC_SIMS)
-    flat_th = config.PREDICTION_FLAT_THRESHOLD if flat_th is None else flat_th
-    d = df.reset_index(drop=True)
-    if len(d) < 60:
-        raise ValueError("样本不足(<60)无法预测")
-
-    current_close = float(d["close"].iloc[-1])
-    atr = _atr14(d)
-    if rule is None:
-        rule = trading_rules.get_rule(code, reference_price=current_close)
-    limit = rule.limit_up_pct if rule.applies_limit else 0.0
-
-    # 历史经验 OHLC 相对前收的比值（联合分布，保留日内高低关系）
+def _empirical_ratios(d):
+    """历史每日 OHLC 相对前收的经验比值（联合分布，保留日内高低关系）。"""
     c_prev = d["close"].shift(1)
     r_high = (d["high"] / c_prev - 1).dropna().to_numpy()
     r_low = (d["low"] / c_prev - 1).dropna().to_numpy()
@@ -85,21 +92,129 @@ def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
         r_low = r_low[-config.PREDICTION_MC_WINDOW:]
         r_close = r_close[-config.PREDICTION_MC_WINDOW:]
         n = len(r_close)
+    return r_high, r_low, r_close, n
+
+
+def _predict_multi_horizon(d, code, h, mc_sims, flat_th, rule, current_close, atr, r_high, r_low, r_close, n):
+    """多步路径模拟：逐日按当日前收涨跌停约束，返回终点 OHLC 分位 + 持有期路径极值分布。"""
+    seed = MC_SEED_BASE + int(h) * 1000003
+    rng = np.random.default_rng(seed)
+    ldn = rule.limit_down_pct if rule.applies_limit else 0.10
+    lup = rule.limit_up_pct if rule.applies_limit else 0.10
+    term_high = np.empty(mc_sims); term_low = np.empty(mc_sims); term_close = np.empty(mc_sims)
+    path_max = np.empty(mc_sims); path_min = np.empty(mc_sims)
+    for i in range(mc_sims):
+        px = current_close
+        _pmax = px; _pmin = px
+        th = tl = tc = px
+        for _day in range(int(h)):
+            j = int(rng.integers(0, n))
+            dhi = px * (1 + r_high[j]); dlo = px * (1 + r_low[j]); dcl = px * (1 + r_close[j])
+            if rule.applies_limit:
+                up = px * (1 + lup); dn = px * (1 - ldn)
+                dhi = min(max(dhi, dn), up); dcl = min(max(dcl, dn), up); dlo = min(max(dlo, dn), up)
+            # 交易日 OHLC 关系一致性
+            dcl = min(max(dcl, dlo), dhi); dhi = max(dhi, dcl); dlo = min(dlo, dcl)
+            if dhi > _pmax: _pmax = dhi
+            if dlo < _pmin: _pmin = dlo
+            th, tl, tc = dhi, dlo, dcl   # 终点 = 最后一日
+            px = dcl
+        term_high[i] = th; term_low[i] = tl; term_close[i] = tc
+        path_max[i] = _pmax; path_min[i] = _pmin
+
+    endpoint = _quantile_targets({"high": term_high, "low": term_low, "close": term_close},
+                                 current_close, rule)
+    if rule.applies_limit:
+        lo_b = current_close * (1 - rule.limit_down_pct); hi_b = current_close * (1 + rule.limit_up_pct)
+        path = {"path_max_high": _qdict(path_max, lo_b, hi_b), "path_min_low": _qdict(path_min, lo_b, hi_b)}
+    else:
+        path = {"path_max_high": _qdict(path_max), "path_min_low": _qdict(path_min)}
+
+    # 方向概率：终点收益（阈值随周期按 sqrt(h) 放大，近似持有期横盘带）
+    flat_th_h = float(flat_th) * math.sqrt(int(h))
+    ret = term_close / current_close - 1.0
+    up = float(np.mean(ret > flat_th_h)); down = float(np.mean(ret < -flat_th_h))
+    flat = max(0.0, 1.0 - up - down)
+
+    # ATR/naive 基准按 sqrt(h) 缩放（多日波动）
+    k = math.sqrt(int(h))
+    a_hi = min(current_close + atr * k, current_close * (1 + (rule.limit_up_pct if rule.applies_limit else 0.10)))
+    a_lo = max(current_close - atr * k, current_close * (1 - (rule.limit_down_pct if rule.applies_limit else 0.10)))
+    baselines = {
+        "atr_baseline": {"high": round(a_hi, 3), "low": round(a_lo, 3),
+                         "close": round(current_close, 3), "atr14": round(atr, 4), "scale_sqrt_h": round(k, 4)},
+        "naive": {"high": round(current_close, 3), "low": round(current_close, 3),
+                  "close": round(current_close, 3)},
+    }
+    meta = {
+        "algorithm_version": MC_ALGO_VERSION,
+        "horizon_days": int(h),
+        "seed": int(seed),
+        "mc_sims": int(mc_sims),
+        "mc_pool": int(n),
+        "current_close": round(current_close, 3),
+        "rule_id": rule.rule_id,
+        "flat_threshold_used": round(flat_th_h, 5),
+        "method": "multi_step_daily_path_bootstrap",
+    }
+    consistency = {
+        "price_limit": rule.limit_up_pct if rule.applies_limit else None,
+        "rule_id": rule.rule_id, "applies_limit": rule.applies_limit,
+        "horizon_days": int(h), "algorithm_version": MC_ALGO_VERSION, "seed": int(seed),
+        "note": "多步路径模拟：终点 high/low/close 分位来自最后一日OHLC；path_max_high/path_min_low 为持有期路径极值分布（不混用）。",
+    }
+    return {
+        "current_close": round(current_close, 3),
+        "horizon_days": int(h),
+        "targets": endpoint,
+        "path": path,
+        "probabilities": {"up": round(up, 4), "down": round(down, 4), "flat": round(flat, 4)},
+        "baselines": baselines,
+        "consistency": consistency,
+        "meta": meta,
+    }
+
+
+def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
+                        flat_th: float | None = None, rule=None, horizon_days: int = 1) -> dict:
+    """基于最近一根 K 线预测持有 horizon_days 个交易日的 high/low/close 分布与方向概率。
+
+    horizon_days=1 → 原「下一交易日」单步预测（向后兼容，返回 targets/probabilities/baselines/consistency/meta/samples）。
+    horizon_days>1 → 多步路径模拟（返回 targets=终点分位, path=路径极值分布, 附 algorithm_version/seed/horizon_days）。
+    """
+    mc_sims = int(mc_sims or config.PREDICTION_MC_SIMS)
+    flat_th = config.PREDICTION_FLAT_THRESHOLD if flat_th is None else flat_th
+    horizon_days = max(1, int(horizon_days or 1))
+    d = df.reset_index(drop=True)
+    if len(d) < 60:
+        raise ValueError("样本不足(<60)无法预测")
+
+    current_close = float(d["close"].iloc[-1])
+    atr = _atr14(d)
+    if rule is None:
+        rule = trading_rules.get_rule(code, reference_price=current_close)
+    limit = rule.limit_up_pct if rule.applies_limit else 0.0
+
+    r_high, r_low, r_close, n = _empirical_ratios(d)
     if n < 30:
         raise ValueError("可用于 MonteCarlo 的历史样本不足(<30)")
 
-    rng = np.random.default_rng(20261214)
+    # ===== 多周期（T+N, N>1）：多步路径模拟 =====
+    if horizon_days > 1:
+        return _predict_multi_horizon(d, code, horizon_days, mc_sims, flat_th, rule,
+                                      current_close, atr, r_high, r_low, r_close, n)
+
+    # ===== 单步（T+1）：原有逻辑（向后兼容）=====
+    rng = np.random.default_rng(MC_SEED_BASE)
     idx = rng.integers(0, n, size=mc_sims)
     raw_sims = {
         "high": current_close * (1 + r_high[idx]),
         "low": current_close * (1 + r_low[idx]),
         "close": current_close * (1 + r_close[idx]),
     }
-    # 数值保护：极端经验比值截断
     for tgt in raw_sims:
         raw_sims[tgt] = np.clip(raw_sims[tgt], current_close * 0.5, current_close * 1.5)
 
-    # P1-04：对每条路径施加当日涨跌停约束 -> 受约束样本；分位与概率均来自它
     sims = {k: v.copy() for k, v in raw_sims.items()}
     if rule.applies_limit:
         lo_b = current_close * (1 - rule.limit_down_pct)
@@ -109,13 +224,10 @@ def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
 
     targets = _quantile_targets(sims, current_close, rule)
 
-    # 方向概率：从受约束的收盘模拟样本计算（与价格区间同源）
     ret = sims["close"] / current_close - 1
-    up = float(np.mean(ret > flat_th))
-    down = float(np.mean(ret < -flat_th))
+    up = float(np.mean(ret > flat_th)); down = float(np.mean(ret < -flat_th))
     flat = max(0.0, 1.0 - up - down)
 
-    # 简单基线（受约束）
     if rule.applies_limit:
         a_hi = min(current_close + atr, current_close * (1 + limit))
         a_lo = max(current_close - atr, current_close * (1 - limit))
@@ -128,7 +240,6 @@ def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
                   "close": round(current_close, 3)},
     }
 
-    # 审计：约束前 raw 分位
     raw_targets = {}
     for tgt in raw_sims:
         arr = np.asarray(raw_sims[tgt], dtype=float)
@@ -148,13 +259,15 @@ def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
         "raw_quantiles": raw_targets,
     }
     meta = {
+        "algorithm_version": MC_ALGO_VERSION,
+        "horizon_days": 1,
+        "seed": MC_SEED_BASE,
         "mc_sims": mc_sims,
         "sample_days": int(len(d)),
         "mc_pool": int(n),
         "current_close": round(current_close, 3),
         "rule_id": rule.rule_id,
     }
-    # P2-02：暴露受约束 Monte Carlo 样本（≤2000 条），供融合做样本级分布混合
     _samp_cap = 2000
     _rng = np.random.default_rng(7101)
     samples = {}
@@ -165,6 +278,7 @@ def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
         samples[_t] = [round(float(x), 3) for x in _arr]
     return {
         "current_close": round(current_close, 3),
+        "horizon_days": 1,
         "targets": targets,
         "probabilities": {"up": round(up, 4), "down": round(down, 4), "flat": round(flat, 4)},
         "baselines": baselines,
