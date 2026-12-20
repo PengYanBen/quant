@@ -24,6 +24,7 @@ from ... import config, trading_rules
 _QLEVELS = (0.10, 0.25, 0.50, 0.75, 0.90)
 _QKEYS = ("p10", "p25", "p50", "p75", "p90")
 MC_ALGO_VERSION = "mc_path_v2"
+MC_ALGO_VERSION_SINGLE = "mc_single_v1"
 MC_SEED_BASE = 20261214
 
 
@@ -176,15 +177,21 @@ def _predict_multi_horizon(d, code, h, mc_sims, flat_th, rule, current_close, at
         "horizon_days": int(h), "algorithm_version": MC_ALGO_VERSION, "seed": int(seed),
         "note": "多步路径模拟：终点 high/low/close 分位来自最后一日OHLC；path_max_high/path_min_low 为持有期路径极值分布（不混用）。",
     }
+    _mh_mae = abs(float(np.mean(path_min / current_close - 1.0)))
+    _mh_mfe = max(0.0, float(np.mean(path_max / current_close - 1.0)))
     return {
         "current_close": round(current_close, 3),
         "horizon_days": int(h),
+        "method": "multi_step_daily_path_bootstrap",
+        "algorithm_version": MC_ALGO_VERSION,
         "targets": endpoint,
         "path": path,
         "probabilities": {"up": round(up, 4), "down": round(down, 4), "flat": round(flat, 4)},
         "baselines": baselines,
         "consistency": consistency,
         "meta": meta,
+        "mae": round(_mh_mae, 6),
+        "mfe": round(_mh_mfe, 6),
     }
 
 
@@ -272,7 +279,8 @@ def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
         "raw_quantiles": raw_targets,
     }
     meta = {
-        "algorithm_version": MC_ALGO_VERSION,
+        "algorithm_version": MC_ALGO_VERSION_SINGLE,
+        "method": "single_day_mc",
         "horizon_days": 1,
         "seed": MC_SEED_BASE,
         "mc_sims": mc_sims,
@@ -289,13 +297,21 @@ def predict_statistical(df: pd.DataFrame, code: str, mc_sims: int | None = None,
         if _arr.size > _samp_cap:
             _arr = _arr[_rng.integers(0, _arr.size, _samp_cap)]
         samples[_t] = [round(float(x), 3) for x in _arr]
+    _t1_path = {"path_max_high": _qdict(sims["high"]), "path_min_low": _qdict(sims["low"])}
+    _t1_mae = abs(float(np.mean(sims["low"] / current_close - 1.0)))
+    _t1_mfe = max(0.0, float(np.mean(sims["high"] / current_close - 1.0)))
     return {
         "current_close": round(current_close, 3),
         "horizon_days": 1,
+        "method": "single_day_mc",
+        "algorithm_version": MC_ALGO_VERSION_SINGLE,
         "targets": targets,
+        "path": _t1_path,
         "probabilities": {"up": round(up, 4), "down": round(down, 4), "flat": round(flat, 4)},
         "baselines": baselines,
         "consistency": consistency,
         "meta": meta,
         "samples": samples,
+        "mae": round(_t1_mae, 6),
+        "mfe": round(_t1_mfe, 6),
     }

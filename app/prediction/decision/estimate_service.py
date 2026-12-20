@@ -284,20 +284,30 @@ def _apply_qhat(targets, qhat, cur_close, rule):
 
 def _statistical_block(df, symbol, cur_price, prev_close, board, is_st, cfg, risk_params, capital,
                        trade_date, base_time, rule, status_uncertain):
+    """P0-01（增量15.2）：统计基线统一走 baseline.predict_statistical(horizon_days)（与生产同一入口、同一算法）。
+    逐周期返回终点 OHLC 分布 + 持有期路径极值分布 + 算法元数据；不再调用独立的 _simulate_path_dist。"""
     horizons = {}
     for label, h in HORIZONS:
-        if h == 1:
-            mc = predict_statistical(df, symbol, rule=rule)
-            tgt = mc["targets"]; probs = mc.get("probabilities") or {}
-            _, mae, mfe, _, path_meta = _simulate_path_dist(df, cur_price, 1, rule, status_uncertain=status_uncertain)
-        else:
-            tgt, mae, mfe, probs, path_meta = _simulate_path_dist(df, cur_price, h, rule, status_uncertain=status_uncertain)
-        horizons[label] = _horizon_decision(label, h, tgt, cur_price, prev_close, board, is_st, cfg,
-                                            risk_params, capital, trade_date, mae, mfe,
-                                            "statistical_mc", "real_path_simulation", probs, base_time,
-                                            mae_source=(path_meta or {}).get("mae_mfe_label", "historical_path_computed"),
-                                            path_meta=path_meta)
-    return {"model_name": "statistical_mc", "model_version": "real_path_simulation_v2",
+        mc = predict_statistical(df, symbol, rule=rule, horizon_days=h)
+        tgt = mc["targets"]; probs = mc.get("probabilities") or {}
+        path = mc.get("path") or {}
+        meta = mc.get("meta") or {}
+        mae = mc.get("mae"); mfe = mc.get("mfe")
+        algo = meta.get("algorithm_version") or "mc_path_v2"
+        method = mc.get("method") or meta.get("method")
+        path_meta = {"method": method, "algorithm_version": algo, "horizon_days": meta.get("horizon_days"),
+                     "seed": meta.get("seed"), "mc_sims": meta.get("mc_sims"),
+                     "source": "unified_predict_statistical", "intraday_available": True, "path": path}
+        hd = _horizon_decision(label, h, tgt, cur_price, prev_close, board, is_st, cfg, risk_params,
+                               capital, trade_date, mae, mfe, "statistical_mc", "%s_h%d" % (algo, h),
+                               probs, base_time, mae_source=(method or "path_simulation"), path_meta=path_meta)
+        hd["path"] = path
+        hd["algorithm_version"] = algo
+        hd["method"] = method
+        hd["seed"] = meta.get("seed")
+        hd["mc_sims"] = meta.get("mc_sims")
+        horizons[label] = hd
+    return {"model_name": "statistical_mc", "model_version": "unified_mc_v15_2",
             "artifact_id": None, "source": "computed_estimate_on_real_kline", "status": "ESTIMATE",
             "horizons": horizons, "oos": {"status": "BLOCKED", "sample_count": 0},
             "calibration": {"status": "nominal_uncalibrated"}, "decision_basis": "statistical_baseline"}

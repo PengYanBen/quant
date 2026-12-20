@@ -271,10 +271,12 @@ def test_statistical_identity_reasons(env):
     from app.prediction.oos_evaluation import validator as vd
     import app.prediction.prediction_events as pe
     # 完整身份：算法版本 + 数据快照 + 特征版本 + 周期 → 无缺失
+    import json as _json
     ev_ok = {"model_identity_type": "STATISTICAL_ALGORITHM", "model_version": "mc_path_v2_h1",
              "input_data_snapshot_id": "ds-1", "feature_version": "fv1", "horizon": "T+1",
-             "algo_metadata_json": '{"algorithm_version":"mc_path_v2_h1","code_hash":"abc123"}'}
-    mi_ok = {"model_identity_type": "STATISTICAL_ALGORITHM", "algorithm_version": "mc_path_v2_h1"}
+             "algo_metadata_json": _json.dumps({"algorithm_version": "mc_path_v2", "code_hash": "0123456789abcdef",
+                 "horizon": "T+1", "horizon_days": 1, "seed": 20261214, "mc_sims": 10000})}
+    mi_ok = {"model_identity_type": "STATISTICAL_ALGORITHM", "algorithm_version": "mc_path_v2"}
     assert vd._statistical_identity_reasons(ev_ok, mi_ok) == []
     # 缺算法版本/代码身份/数据指纹 → BLOCK
     ev_bad = {"model_identity_type": "STATISTICAL_ALGORITHM", "feature_version": "fv1", "horizon": "T+1"}

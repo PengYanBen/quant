@@ -94,6 +94,8 @@ def _default_statistical_provider(symbol, df, model_name, horizon):
             note = "atr_baseline: high/low=close±ATR14*sqrt(h)，周期=h 交易日"
         return {"available": True, "targets": tgt,
                 "model_version": "%s_h%d" % (model_name, hdays),
+                "algorithm_version": "%s_v1" % model_name, "method": "point_estimate_expand",
+                "model_identity_type": "STATISTICAL_ALGORITHM",
                 "artifact_id": None, "feature_version": fv, "horizon_days": hdays, "note": note}
     try:
         out = _bl.predict_statistical(df, symbol, rule=None, horizon_days=hdays)
@@ -106,6 +108,7 @@ def _default_statistical_provider(symbol, df, model_name, horizon):
     algo = meta.get("algorithm_version", "mc_path_v2")
     return {"available": True, "targets": targets,
             "model_version": "%s_h%d" % (algo, hdays),
+            "algorithm_version": algo, "method": meta.get("method"),
             "artifact_id": None, "feature_version": fv,
             "horizon_days": hdays, "seed": meta.get("seed"),
             "mc_sims": meta.get("mc_sims"), "code_hash": _bl.code_hash(),
@@ -275,7 +278,9 @@ def produce_events(symbols, trade_date=None, horizons=None, models=None, *,
                 # P1-01：持久化路径分布 + 算法元数据（可从事件恢复终点分布与路径分布/算法版本/种子/模拟次数/数据快照）
                 pred_path = mr.get("path")
                 algo_metadata = {
-                    "algorithm_version": model_version,
+                    "algorithm_version": (mr.get("algorithm_version") or model_version),
+                    "model_version_full": model_version,
+                    "method": mr.get("method"),
                     "model_identity_type": mr.get("model_identity_type"),
                     "horizon": h, "horizon_days": mr.get("horizon_days"),
                     "seed": mr.get("seed"), "mc_sims": mr.get("mc_sims"),

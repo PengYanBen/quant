@@ -130,7 +130,7 @@ def test_producer_multihorizon_events_not_reused(env):
     assert res["produced_count"] == 2, res.get("items")
     evs = list_events(env["db"])
     mv = {e["horizon"]: e["model_version"] for e in evs}
-    assert mv["T+1"] == "mc_path_v2_h1"
+    assert mv["T+1"] == "mc_single_v1_h1"
     assert mv["T+3"] == "mc_path_v2_h3"
     dist = {e["horizon"]: e["pred_distribution_json"] for e in evs}
     assert dist["T+1"] != dist["T+3"], "T+1/T+3 分布复用！"
