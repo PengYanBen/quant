@@ -217,7 +217,7 @@ def test_equal_weight_metrics():
 def test_version_isolation():
     assert runner_v2.STRATEGY_VERSION != execution.STRATEGY_VERSION
     assert runner_v2.SCHEMA != core.RESEARCH_SCHEMA_VERSION
-    assert "v2" in runner_v2.STRATEGY_VERSION
+    assert "strat" in runner_v2.STRATEGY_VERSION and runner_v2.STRATEGY_VERSION.startswith("inc16")
 
 
 # 12. 研究数据不污染正式库
@@ -238,7 +238,7 @@ def test_no_production_pollution(monkeypatch, tmp_path):
         ok = True; source = "eastmoney"; adjust = "qfq"
     monkeypatch.setattr(core, "load_history", lambda code, days=None: (d, Q()))
     monkeypatch.setattr(raw_data, "load_raw", lambda code, days=1500: (raw["X"], {"ok": True, "source": "sina", "adjust": "none", "n": 300}))
-    monkeypatch.setattr(raw_data, "load_corporate_actions", lambda code: ([], {"ok": True, "n": 0}))
+    monkeypatch.setattr(raw_data, "load_corporate_actions", lambda code, coverage_start=None, coverage_end=None: ([], {"ok": True, "status": "VERIFIED", "n": 0}))
     rdb = str(tmp_path / "research_v2_test.db")
     rep = runner_v2.run_research_v2(["X"], horizons=(1,), mc_sims=200, pred_n_dates=40,
                                     cash_scenarios=(30000,), write_db=True, db_path=rdb)

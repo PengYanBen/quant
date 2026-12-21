@@ -6,6 +6,12 @@
     旧「终点 P10/P75」策略保留为 statistical_mc_heuristic_unvalidated；
   - 真实**组合权益曲线**（portfolio.py）：共享现金、整手、T+1、停牌、涨跌停、公司行为、每日 MTM；
   - 跨股票修正准确性（metrics_v2）；内容哈希数据快照（P1-5）。
+
+Increment 16.1.1（本轮修正）
+  - P0-01：raw 行情严格身份验证（raw_data.load_raw 返回 status）。**非 VERIFIED_RAW 不构建订单/不成交**。
+  - P0-02：公司行为 fail-closed——CORPORATE_ACTIONS_UNVERIFIED 的股票**阻断成交模拟**（保留 qfq 准确性评价）。
+  - P1-04：新增 MATCHED_ENTRY_HOLD 基准（复用 statistical_mc_path 入场候选，无止损止盈、持有到同 deadline），
+          用于分别回答 A「入场过滤价值」(matched vs buy_and_hold) 与 B「止盈止损价值」(path vs matched)。
 """
 from __future__ import annotations
 
@@ -18,8 +24,28 @@ import pandas as pd
 from . import core, raw_data, portfolio, metrics_v2, store
 from .execution import default_cfg, _rate_factors, R_MIN
 
-STRATEGY_VERSION = "inc16_1_strat_v2"
-SCHEMA = "inc16_1_research_v2"
+STRATEGY_VERSION = "inc16_1_1_strat_v3"
+SCHEMA = "inc16_1_1_research_v3"
+
+# 本轮参与组合模拟/报告的全部策略（顺序即报告顺序）
+ALL_STRATEGIES = ("statistical_mc_path", "MATCHED_ENTRY_HOLD",
+                  "statistical_mc_heuristic_unvalidated", "buy_and_hold")
+
+
+def _raw_verified(raw_q: dict) -> bool:
+    """raw 行情是否已证明为未复权。优先用 status；无 status（旧调用/测试桩）回退 ok。"""
+    st = raw_q.get("status")
+    if st is not None:
+        return st == raw_data.VERIFIED_RAW
+    return bool(raw_q.get("ok"))
+
+
+def _corp_verified(act_status: dict) -> bool:
+    """公司行为是否已确认（成功且覆盖完整）。无 status 回退 ok。"""
+    st = act_status.get("status")
+    if st is not None:
+        return st == raw_data.CORP_VERIFIED
+    return bool(act_status.get("ok"))
 
 
 def _content_hash(df, cols=("date", "open", "high", "low", "close", "volume")):
@@ -41,7 +67,7 @@ def _mk_order(strat, s, entry_date, deadline_date, entry_open, tp, stop, entry_o
 
 
 def _build_orders(s, d, n, rawbydate):
-    """由单个 statistical_mc 样本构建 3 类策略订单：path / heuristic / buy_and_hold。"""
+    """由单个 statistical_mc 样本构建 4 类策略订单：path / heuristic / buy_and_hold / matched_entry。"""
     t = s["t_index"]; h = s["horizon"]
     entry_idx = t + 1
     deadline_idx = max(t + h, t + 2)
@@ -80,6 +106,11 @@ def _build_orders(s, d, n, rawbydate):
                              entry_open, tp_h, stop_h, entry_ok))
     # 3) buy_and_hold：总是入场、纯时间退出（被动基准；naive 退化为它）
     orders.append(_mk_order("buy_and_hold", s, entry_date, deadline_date, entry_open, None, None, True))
+    # 4) MATCHED_ENTRY_HOLD（P1-04 匹配入场基准）：与 statistical_mc_path 完全相同的入场候选与过滤
+    #    (entry_ok)、相同入场日/入场 open/资金/持仓上限/整手/成本/停牌涨跌停T+1/公司行为规则，
+    #    但**无止损止盈**，持有到与 path 相同的 deadline。用于分离「入场过滤」与「止盈止损」价值。
+    orders.append(_mk_order("MATCHED_ENTRY_HOLD", s, entry_date, deadline_date, entry_open,
+                             None, None, entry_ok))
     return orders
 
 
@@ -107,24 +138,45 @@ def run_research_v2(codes, horizons=core.HORIZONS, mc_sims: int = 800, pred_n_da
                                         min_train=min_train, pred_start=pred_start)
         all_samples.extend(samples)
 
+        # ---- P0-01 raw 身份验证（非 VERIFIED_RAW 不入成交）----
         raw_df, raw_q = raw_data.load_raw(code)
-        acts, act_status = raw_data.load_corporate_actions(code)
-        raw_ok = raw_df is not None and raw_q.get("ok")
+        raw_verified = _raw_verified(raw_q)
+        raw_status = raw_q.get("status")
+        # ---- P0-02 公司行为 fail-closed（覆盖区间=raw 区间）----
+        if raw_verified:
+            acts, act_status = raw_data.load_corporate_actions(
+                code, coverage_start=raw_q.get("date_min"), coverage_end=raw_q.get("date_max"))
+        else:
+            acts, act_status = [], {"status": raw_data.CORP_UNVERIFIED, "ok": False,
+                                    "reason": "raw_not_verified", "n": 0}
+        corp_verified = _corp_verified(act_status)
+
         qhash = _content_hash(dfq)
-        rhash = _content_hash(raw_df) if raw_ok else "NA"
-        dq[code] = {"qfq_ok": True, "qfq_rows": n, "qfq_src": getattr(q, "source", None),
-                    "qfq_adj": getattr(q, "adjust", None),
-                    "raw_ok": bool(raw_ok), "raw_src": raw_q.get("source"),
-                    "raw_adj": raw_q.get("adjust"), "raw_rows": raw_q.get("n"),
-                    "corp_actions": len(acts), "corp_status": act_status.get("ok"),
-                    "qfq_hash": qhash, "raw_hash": rhash}
+        rhash = _content_hash(raw_df) if raw_verified else "NA"
+        dq[code] = {
+            "qfq_ok": True, "qfq_rows": n, "qfq_src": getattr(q, "source", None),
+            "qfq_adj": getattr(q, "adjust", None),
+            "raw_ok": bool(raw_verified), "raw_status": raw_status,
+            "raw_src": raw_q.get("source"), "raw_adj": raw_q.get("returned_adjust"),
+            "raw_rows": raw_q.get("n"), "raw_verification_basis": raw_q.get("verification_basis"),
+            "raw_reason": raw_q.get("reason"),
+            "corp_ok": bool(corp_verified), "corp_status": act_status.get("status"),
+            "corp_reason": act_status.get("reason"), "corp_actions": len(acts),
+            "corp_source": act_status.get("source"), "corp_fetched_at": act_status.get("fetched_at"),
+            "corp_content_hash": act_status.get("content_hash"),
+            "corp_coverage_ok": act_status.get("coverage_ok"),
+            "qfq_hash": qhash, "raw_hash": rhash}
         snap_meta[code] = dq[code]
-        snap_parts.append(f"{code}:q={qhash}:r={rhash}:rs={raw_q.get('source')}:ra={raw_q.get('adjust')}"
-                          f":n={n}:cn={len(acts)}")
-        if not raw_ok:
-            skipped.append({"code": code, "reason": f"raw_unavailable:{raw_q.get('reason')}", "stage": "execution"})
-            # 预测样本仍保留用于准确性(qfq)；但无原始价 → 不构建订单
-            continue
+        snap_parts.append(
+            f"{code}:q={qhash}:r={rhash}:rs={raw_q.get('source')}:ra={raw_q.get('returned_adjust')}"
+            f":n={n}:cn={len(acts)}:cs={act_status.get('status')}")
+        if not raw_verified:
+            skipped.append({"code": code, "reason": f"raw_{raw_status}:{raw_q.get('reason')}",
+                            "stage": "execution"}); continue
+        if not corp_verified:
+            skipped.append({"code": code,
+                            "reason": f"corporate_actions_unverified:{act_status.get('reason')}",
+                            "stage": "execution"}); continue
         raw_panel[code] = raw_df
         corp_actions[code] = acts
         rbd = _rawbydate(raw_df)
@@ -172,7 +224,7 @@ def run_research_v2(codes, horizons=core.HORIZONS, mc_sims: int = 800, pred_n_da
         "algorithm_versions": sorted(algo_versions), "data_snapshot_id": snapshot_id,
         "universe": list(codes), "horizons": list(horizons),
         "mc_sims": mc_sims, "pred_n_dates": pred_n_dates, "cash_scenarios": list(cash_scenarios),
-        "max_positions": max_positions,
+        "max_positions": max_positions, "strategies": list(ALL_STRATEGIES),
         "data_quality": dq, "snapshot_meta": snap_meta, "skipped": skipped,
         "n_samples": len(all_samples), "accuracy_v2": accuracy,
         "portfolio": portfolio_results, "trigger_stats": trigger_stats,
@@ -187,7 +239,7 @@ def run_research_v2(codes, horizons=core.HORIZONS, mc_sims: int = 800, pred_n_da
         meta = {"run_id": run_id, "schema_version": SCHEMA, "strategy_version": STRATEGY_VERSION,
                 "algorithm_versions": sorted(algo_versions), "data_snapshot_id": snapshot_id,
                 "cost_version": cfg.version, "universe": list(codes), "horizons": list(horizons),
-                "models": ["statistical_mc_path", "statistical_mc_heuristic_unvalidated", "buy_and_hold"],
+                "models": list(ALL_STRATEGIES),
                 "mc_sims": mc_sims, "summary": report["summary"], "status": "done"}
         store.save_run(con, meta, trade_rows_for_db)
         con.close()
@@ -197,6 +249,7 @@ def run_research_v2(codes, horizons=core.HORIZONS, mc_sims: int = 800, pred_n_da
 def _trigger_stats(orders, idx, corp_actions, cfg):
     """按订单路径统计：TP/SL/时间退出频率、实际触发率 vs 预测触发概率、平均成交、时间退出收益。"""
     n = 0; tp = 0; sl = 0; time = 0; nofill = 0
+    blocked_limitdown = 0; blocked_suspension = 0; delayed_fills = 0
     pred_tp = []; gross_rets = []
     for o in orders:
         if not o.get("entry_ok"):
@@ -209,6 +262,12 @@ def _trigger_stats(orders, idx, corp_actions, cfg):
         if er == "TP": tp += 1
         elif er == "SL": sl += 1
         else: time += 1
+        if r.get("blocked_reason") == "LIMITDOWN":
+            blocked_limitdown += 1
+        if r.get("blocked_reason") == "SUSPENSION":
+            blocked_suspension += 1
+        if r.get("delay_days", 0) > 0:
+            delayed_fills += 1
         if o.get("pred_tp_prob") is not None:
             pred_tp.append(o["pred_tp_prob"])
         gross_rets.append(r.get("gross_return", 0.0))
@@ -217,16 +276,21 @@ def _trigger_stats(orders, idx, corp_actions, cfg):
     return {"n_filled": n, "n_unfilled": nofill,
             "actual_tp_rate": round(tp / denom, 4), "actual_sl_rate": round(sl / denom, 4),
             "actual_time_rate": round(time / denom, 4),
+            "blocked_limitdown": blocked_limitdown, "blocked_suspension": blocked_suspension,
+            "delayed_stop_fills": delayed_fills,
             "pred_tp_prob_mean": round(float(np.mean(pred_tp)), 4) if pred_tp else None,
             "avg_gross_return": round(float(np.mean(gross_rets)), 6) if gross_rets else None}
 
 
 def build_summary_v2(report: dict) -> dict:
     port = report["portfolio"]; acc = report["accuracy_v2"]; H = report["horizons"]
+    strats = ("statistical_mc_path", "MATCHED_ENTRY_HOLD",
+              "statistical_mc_heuristic_unvalidated", "buy_and_hold")
     out = {"q1_positive_after_path_fix": {}, "q2_raw_vs_qfq": {}, "q3_max_drawdown": {},
-           "q4_cash_constraint": {}, "q5_mc_vs_naive": {}, "q6_ml_ready": {}}
+           "q4_cash_constraint": {}, "q5_mc_vs_naive": {}, "q6_ml_ready": {},
+           "qA_entry_filter_value": {}, "qB_stoploss_value": {}}
     for h in H:
-        for strat in ("statistical_mc_path", "statistical_mc_heuristic_unvalidated", "buy_and_hold"):
+        for strat in strats:
             m = port.get(f"{strat}|T+{h}|cash=30000", {}).get("metrics", {})
             out["q1_positive_after_path_fix"][f"{strat}|T+{h}"] = {
                 "cumulative_return": m.get("cumulative_return"), "n_trades": m.get("n_trades"),
@@ -252,6 +316,25 @@ def build_summary_v2(report: dict) -> dict:
             "mc_ew_mape": mc.get("stock_equal_weight_mape"), "naive_ew_mape": nv.get("stock_equal_weight_mape"),
             "mc_lower_mae": (mc.get("stock_equal_weight_mae") is not None and nv.get("stock_equal_weight_mae") is not None
                              and mc.get("stock_equal_weight_mae") < nv.get("stock_equal_weight_mae"))}
+        # ---- Q-A 入场过滤价值 = MATCHED_ENTRY_HOLD vs buy_and_hold（都持有到 deadline）----
+        mh = port.get(f"MATCHED_ENTRY_HOLD|T+{h}|cash=30000", {}).get("metrics", {})
+        bh = port.get(f"buy_and_hold|T+{h}|cash=30000", {}).get("metrics", {})
+        out["qA_entry_filter_value"][f"T+{h}"] = {
+            "matched_entry_return": mh.get("cumulative_return"),
+            "buy_and_hold_return": bh.get("cumulative_return"),
+            "matched_minus_bh": (None if (mh.get("cumulative_return") is None or bh.get("cumulative_return") is None)
+                                 else round(mh.get("cumulative_return") - bh.get("cumulative_return"), 6)),
+            "n_matched": mh.get("n_trades"), "n_bh": bh.get("n_trades"),
+            "note": "两者都持有到 deadline，差异=入场过滤(预测区间)价值（同资金/成本/约束）"}
+        # ---- Q-B 止盈止损价值 = statistical_mc_path vs MATCHED_ENTRY_HOLD（同入场）----
+        mp = port.get(f"statistical_mc_path|T+{h}|cash=30000", {}).get("metrics", {})
+        out["qB_stoploss_value"][f"T+{h}"] = {
+            "path_return": mp.get("cumulative_return"),
+            "matched_entry_return": mh.get("cumulative_return"),
+            "path_minus_matched": (None if (mp.get("cumulative_return") is None or mh.get("cumulative_return") is None)
+                                   else round(mp.get("cumulative_return") - mh.get("cumulative_return"), 6)),
+            "n_path": mp.get("n_trades"), "n_matched": mh.get("n_trades"),
+            "note": "相同入场，差异=止盈止损 vs 简单持有价值"}
     # Q6 ML 就绪度
     n_ok = sum(1 for v in report["data_quality"].values() if v.get("raw_ok"))
     n_tot = len(report["universe"])
