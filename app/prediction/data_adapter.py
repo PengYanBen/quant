@@ -23,7 +23,7 @@ def _to_date_str(x) -> str:
         return str(x)
 
 
-def load_history(code: str, days: int | None = None, strict: bool = True, check_fresh: bool = True):
+def load_history(code: str, days: int | None = None, strict: bool = True, check_fresh: bool = True, source: str = "auto", start: str | None = None, end: str | None = None):
     """读取并校验单只股票历史日线。
 
     返回 (df, DataQuality)。df 为按日期升序、去重、数值化的 DataFrame；
@@ -35,7 +35,15 @@ def load_history(code: str, days: int | None = None, strict: bool = True, check_
     q = DataQuality(code=code, ok=False, source="unknown", adjust="unknown")
 
     try:
-        df = services.get_kline(code, days=days, period="daily", adjust="qfq")
+        if source == "baostock":
+            # Increment 18：可选 Baostock 数据源（qfq）。缺库/不可用抛错->本函数 fail-closed，不影响默认 AkShare 路径。
+            from .research import baostock_source as _bs
+            import datetime as _dt
+            _start = start or "2015-01-01"
+            _end = end or _dt.date.today().strftime("%Y-%m-%d")
+            df = _bs.fetch_kline(code, _start, _end, "qfq")
+        else:
+            df = services.get_kline(code, days=days, period="daily", adjust="qfq")
     except Exception as e:  # noqa
         q.issues.append("获取K线异常: %s" % type(e).__name__)
         q.reason = "获取K线失败: %s" % e
@@ -116,7 +124,7 @@ def load_history(code: str, days: int | None = None, strict: bool = True, check_
     if config.PREDICTION_REQUIRE_QFQ:
         # 白名单为「能提供前复权(qfq)」的可信源：东财为主，腾讯 qfq 为可信兜底（东财不可达时）。
         # 未复权(none)/未知(unknown)源一律拒绝；仅「非白名单来源」的回退才拒绝。
-        _allowed_sources = {"eastmoney", "tencent"}
+        _allowed_sources = {"eastmoney", "tencent", "baostock"}
         adj = str(q.adjust).lower()
         if q.source in (None, "", "unknown"):
             q.issues.append("行情来源未知(source=unknown)，严格模式拒绝预测")

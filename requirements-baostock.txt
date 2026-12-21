@@ -1,0 +1,7 @@
+# Increment 18 · Baostock 可选数据源（历史研究候选）——默认不安装，不并入主 requirements.txt
+# 仅在需要 Baostock 历史数据源时安装：
+#   .venv/bin/pip install -r requirements-baostock.txt
+# 实测版本（2026-12-21，Python 3.11 / arm64）：baostock 0.9.4（库内部 __version__ 显示 "00.9.40"）
+# 特性：纯 Python 包，依赖仅 pandas/numpy（主依赖已含）；安装不会升级/破坏核心依赖。
+#       未安装时，Baostock 相关功能抛 BaostockUnavailable，不影响现有 AkShare(Sina/Tencent) 数据源。
+baostock==0.9.4

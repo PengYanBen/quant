@@ -1,0 +1,1190 @@
+{
+  "increment": 18,
+  "generated_at": 1797846792.3736172,
+  "elapsed_sec": 244.3,
+  "baostock_version": "00.9.40",
+  "date_range": [
+    "2019-01-01",
+    "2026-12-21"
+  ],
+  "universe": [
+    [
+      "600000",
+      "沪市主板"
+    ],
+    [
+      "000001",
+      "深市主板"
+    ],
+    [
+      "000002",
+      "深市主板"
+    ],
+    [
+      "600036",
+      "沪市主板"
+    ],
+    [
+      "600519",
+      "沪市主板(高分红)"
+    ],
+    [
+      "300750",
+      "创业板"
+    ],
+    [
+      "688981",
+      "科创板"
+    ],
+    [
+      "002415",
+      "深市主板"
+    ]
+  ],
+  "isolation": {
+    "tags": [
+      "RESEARCH",
+      "HISTORICAL_REPLAY"
+    ],
+    "writes_production": false
+  },
+  "per_stock": {
+    "600000": {
+      "code": "600000",
+      "board": "沪市主板",
+      "elapsed_sec": 33.9,
+      "adjust_status": "VERIFIED",
+      "adjust_err_hfq": 0.0,
+      "adjust_err_qfq": 0.0,
+      "adjust_n": 1933,
+      "corp_status": "VERIFIED",
+      "corp_af_win": 8,
+      "corp_div_win": 8,
+      "corp_matched": 8,
+      "corp_only_af": [],
+      "raw_status": "VERIFIED_RAW",
+      "raw_cov": 1.0,
+      "raw_rows": 1933,
+      "raw_issues": [],
+      "events": {
+        "n_rows": 9,
+        "cash_events": 9,
+        "split_events": 0,
+        "both_events": 0,
+        "ex_dates": [
+          "2018-07-13",
+          "2019-06-11",
+          "2020-07-23",
+          "2021-07-21",
+          "2022-07-21",
+          "2023-07-21",
+          "2024-07-18",
+          "2025-07-16",
+          "2026-07-16"
+        ],
+        "n_events": 9
+      },
+      "data_asof": "2026-12-21",
+      "date_min": "2019-01-02",
+      "cross_check": {
+        "qfq": {
+          "status": "OK",
+          "n_overlap": 641,
+          "ak_source": "tencent",
+          "ak_adjust": "qfq",
+          "max_rel_diff": 0.046467,
+          "mean_rel_diff": 0.010419,
+          "convention": "qfq vs qfq（前复权对比前复权）"
+        },
+        "raw": {
+          "status": "OK",
+          "n_overlap": 1200,
+          "ak_source": "sina",
+          "ak_adjust": "none",
+          "max_rel_diff": 0.0,
+          "mean_rel_diff": 0.0,
+          "convention": "raw vs raw（不复权对比不复权）"
+        }
+      },
+      "usable": true,
+      "error": null,
+      "corp_matched_tol": 0,
+      "corp_only_in_div": []
+    },
+    "000001": {
+      "code": "000001",
+      "board": "深市主板",
+      "elapsed_sec": 35.4,
+      "adjust_status": "VERIFIED",
+      "adjust_err_hfq": 0.0,
+      "adjust_err_qfq": 0.0,
+      "adjust_n": 1933,
+      "corp_status": "UNVERIFIED",
+      "corp_af_win": 14,
+      "corp_div_win": 11,
+      "corp_matched": 11,
+      "corp_only_af": [
+        "2019-04-15",
+        "2019-07-19",
+        "2020-12-31"
+      ],
+      "raw_status": "UNVERIFIED_RAW",
+      "raw_cov": 1.0,
+      "raw_rows": 1933,
+      "raw_issues": [
+        "公司行为覆盖未通过门禁"
+      ],
+      "events": {
+        "n_rows": 12,
+        "cash_events": 12,
+        "split_events": 0,
+        "both_events": 0,
+        "ex_dates": [
+          "2018-07-12",
+          "2019-06-26",
+          "2020-05-28",
+          "2021-05-14",
+          "2022-07-22",
+          "2023-06-14",
+          "2024-06-14",
+          "2024-10-10",
+          "2025-06-12",
+          "2025-10-15",
+          "2026-06-12",
+          "2026-09-24"
+        ],
+        "n_events": 12
+      },
+      "data_asof": "2026-12-21",
+      "date_min": "2019-01-02",
+      "cross_check": {
+        "qfq": {
+          "status": "OK",
+          "n_overlap": 641,
+          "ak_source": "tencent",
+          "ak_adjust": "qfq",
+          "max_rel_diff": 0.034951,
+          "mean_rel_diff": 0.006301,
+          "convention": "qfq vs qfq（前复权对比前复权）"
+        },
+        "raw": {
+          "status": "OK",
+          "n_overlap": 1200,
+          "ak_source": "sina",
+          "ak_adjust": "none",
+          "max_rel_diff": 0.0,
+          "mean_rel_diff": 0.0,
+          "convention": "raw vs raw（不复权对比不复权）"
+        }
+      },
+      "usable": false,
+      "error": null,
+      "corp_matched_tol": 0,
+      "corp_only_in_div": []
+    },
+    "000002": {
+      "code": "000002",
+      "board": "深市主板",
+      "elapsed_sec": 25.1,
+      "adjust_status": "VERIFIED",
+      "adjust_err_hfq": 0.0,
+      "adjust_err_qfq": 0.0,
+      "adjust_n": 1933,
+      "corp_status": "UNVERIFIED",
+      "corp_af_win": 10,
+      "corp_div_win": 5,
+      "corp_matched": 5,
+      "corp_only_af": [
+        "2019-07-19",
+        "2020-11-16",
+        "2020-11-19",
+        "2020-11-20",
+        "2025-01-09"
+      ],
+      "raw_status": "UNVERIFIED_RAW",
+      "raw_cov": 1.0,
+      "raw_rows": 1933,
+      "raw_issues": [
+        "公司行为覆盖未通过门禁"
+      ],
+      "events": {
+        "n_rows": 6,
+        "cash_events": 6,
+        "split_events": 0,
+        "both_events": 0,
+        "ex_dates": [
+          "2018-08-23",
+          "2019-08-15",
+          "2020-08-14",
+          "2021-08-25",
+          "2022-08-25",
+          "2023-08-25"
+        ],
+        "n_events": 6
+      },
+      "data_asof": "2026-12-21",
+      "date_min": "2019-01-02",
+      "cross_check": {
+        "qfq": {
+          "status": "OK",
+          "n_overlap": 641,
+          "ak_source": "tencent",
+          "ak_adjust": "qfq",
+          "max_rel_diff": 0.0,
+          "mean_rel_diff": 0.0,
+          "convention": "qfq vs qfq（前复权对比前复权）"
+        },
+        "raw": {
+          "status": "OK",
+          "n_overlap": 1200,
+          "ak_source": "sina",
+          "ak_adjust": "none",
+          "max_rel_diff": 0.0,
+          "mean_rel_diff": 0.0,
+          "convention": "raw vs raw（不复权对比不复权）"
+        }
+      },
+      "usable": false,
+      "error": null,
+      "corp_matched_tol": 0,
+      "corp_only_in_div": []
+    },
+    "600036": {
+      "code": "600036",
+      "board": "沪市主板",
+      "elapsed_sec": 31.9,
+      "adjust_status": "VERIFIED",
+      "adjust_err_hfq": 0.0,
+      "adjust_err_qfq": 0.0,
+      "adjust_n": 1933,
+      "corp_status": "VERIFIED",
+      "corp_af_win": 9,
+      "corp_div_win": 9,
+      "corp_matched": 9,
+      "corp_only_af": [],
+      "raw_status": "VERIFIED_RAW",
+      "raw_cov": 1.0,
+      "raw_rows": 1933,
+      "raw_issues": [],
+      "events": {
+        "n_rows": 10,
+        "cash_events": 10,
+        "split_events": 0,
+        "both_events": 0,
+        "ex_dates": [
+          "2018-07-12",
+          "2019-07-12",
+          "2020-07-10",
+          "2021-07-13",
+          "2022-07-15",
+          "2023-07-13",
+          "2024-07-11",
+          "2025-07-11",
+          "2026-01-16",
+          "2026-07-10"
+        ],
+        "n_events": 10
+      },
+      "data_asof": "2026-12-21",
+      "date_min": "2019-01-02",
+      "cross_check": {
+        "qfq": {
+          "status": "OK",
+          "n_overlap": 641,
+          "ak_source": "tencent",
+          "ak_adjust": "qfq",
+          "max_rel_diff": 0.047311,
+          "mean_rel_diff": 0.009333,
+          "convention": "qfq vs qfq（前复权对比前复权）"
+        },
+        "raw": {
+          "status": "OK",
+          "n_overlap": 1200,
+          "ak_source": "sina",
+          "ak_adjust": "none",
+          "max_rel_diff": 0.0,
+          "mean_rel_diff": 0.0,
+          "convention": "raw vs raw（不复权对比不复权）"
+        }
+      },
+      "usable": true,
+      "error": null,
+      "corp_matched_tol": 0,
+      "corp_only_in_div": []
+    },
+    "600519": {
+      "code": "600519",
+      "board": "沪市主板(高分红)",
+      "elapsed_sec": 28.2,
+      "adjust_status": "VERIFIED",
+      "adjust_err_hfq": 0.0,
+      "adjust_err_qfq": 0.0,
+      "adjust_n": 1933,
+      "corp_status": "UNVERIFIED",
+      "corp_af_win": 14,
+      "corp_div_win": 11,
+      "corp_matched": 12,
+      "corp_only_af": [
+        "2022-12-27",
+        "2023-12-20"
+      ],
+      "raw_status": "UNVERIFIED_RAW",
+      "raw_cov": 1.0,
+      "raw_rows": 1933,
+      "raw_issues": [
+        "公司行为覆盖未通过门禁"
+      ],
+      "events": {
+        "n_rows": 12,
+        "cash_events": 12,
+        "split_events": 0,
+        "both_events": 0,
+        "ex_dates": [
+          "2018-06-15",
+          "2019-06-28",
+          "2020-06-24",
+          "2021-06-25",
+          "2022-06-30",
+          "2023-06-30",
+          "2024-06-19",
+          "2024-12-20",
+          "2025-06-26",
+          "2025-12-19",
+          "2026-06-26",
+          "2026-12-18"
+        ],
+        "n_events": 12
+      },
+      "data_asof": "2026-12-21",
+      "date_min": "2019-01-02",
+      "cross_check": {
+        "qfq": {
+          "status": "OK",
+          "n_overlap": 641,
+          "ak_source": "tencent",
+          "ak_adjust": "qfq",
+          "max_rel_diff": 0.018236,
+          "mean_rel_diff": 0.003624,
+          "convention": "qfq vs qfq（前复权对比前复权）"
+        },
+        "raw": {
+          "status": "OK",
+          "n_overlap": 1200,
+          "ak_source": "sina",
+          "ak_adjust": "none",
+          "max_rel_diff": 0.0,
+          "mean_rel_diff": 0.0,
+          "convention": "raw vs raw（不复权对比不复权）"
+        }
+      },
+      "usable": false,
+      "error": null,
+      "corp_matched_tol": 1,
+      "corp_only_in_div": []
+    },
+    "300750": {
+      "code": "300750",
+      "board": "创业板",
+      "elapsed_sec": 33.8,
+      "adjust_status": "VERIFIED",
+      "adjust_err_hfq": 0.0,
+      "adjust_err_qfq": 0.0,
+      "adjust_n": 1933,
+      "corp_status": "UNVERIFIED",
+      "corp_af_win": 11,
+      "corp_div_win": 10,
+      "corp_matched": 10,
+      "corp_only_af": [
+        "2025-01-24"
+      ],
+      "raw_status": "UNVERIFIED_RAW",
+      "raw_cov": 1.0,
+      "raw_rows": 1933,
+      "raw_issues": [
+        "公司行为覆盖未通过门禁"
+      ],
+      "events": {
+        "n_rows": 10,
+        "cash_events": 9,
+        "split_events": 0,
+        "both_events": 1,
+        "ex_dates": [
+          "2019-07-22",
+          "2020-06-04",
+          "2021-07-05",
+          "2022-09-28",
+          "2023-04-26",
+          "2024-04-30",
+          "2025-04-22",
+          "2025-08-20",
+          "2026-04-22",
+          "2026-08-10"
+        ],
+        "n_events": 10
+      },
+      "data_asof": "2026-12-21",
+      "date_min": "2019-01-02",
+      "cross_check": {
+        "qfq": {
+          "status": "OK",
+          "n_overlap": 641,
+          "ak_source": "tencent",
+          "ak_adjust": "qfq",
+          "max_rel_diff": 0.044985,
+          "mean_rel_diff": 0.011155,
+          "convention": "qfq vs qfq（前复权对比前复权）"
+        },
+        "raw": {
+          "status": "OK",
+          "n_overlap": 1200,
+          "ak_source": "sina",
+          "ak_adjust": "none",
+          "max_rel_diff": 0.0,
+          "mean_rel_diff": 0.0,
+          "convention": "raw vs raw（不复权对比不复权）"
+        }
+      },
+      "usable": false,
+      "error": null,
+      "corp_matched_tol": 0,
+      "corp_only_in_div": []
+    },
+    "688981": {
+      "code": "688981",
+      "board": "科创板",
+      "elapsed_sec": 26.1,
+      "adjust_status": "VERIFIED",
+      "adjust_err_hfq": 0.0,
+      "adjust_err_qfq": 0.0,
+      "adjust_n": 1561,
+      "corp_status": "UNVERIFIED",
+      "corp_af_win": 1,
+      "corp_div_win": 0,
+      "corp_matched": 0,
+      "corp_only_af": [
+        "2020-07-16"
+      ],
+      "raw_status": "UNVERIFIED_RAW",
+      "raw_cov": 1.0,
+      "raw_rows": 1561,
+      "raw_issues": [
+        "公司行为覆盖未通过门禁"
+      ],
+      "events": {
+        "n_rows": 0,
+        "cash_events": 0,
+        "split_events": 0,
+        "both_events": 0,
+        "ex_dates": []
+      },
+      "data_asof": "2026-12-21",
+      "date_min": "2020-07-16",
+      "cross_check": {
+        "qfq": {
+          "status": "OK",
+          "n_overlap": 1200,
+          "ak_source": "sina",
+          "ak_adjust": "none",
+          "max_rel_diff": 0.0,
+          "mean_rel_diff": 0.0,
+          "convention": "qfq vs qfq（前复权对比前复权）"
+        },
+        "raw": {
+          "status": "OK",
+          "n_overlap": 1200,
+          "ak_source": "sina",
+          "ak_adjust": "none",
+          "max_rel_diff": 0.0,
+          "mean_rel_diff": 0.0,
+          "convention": "raw vs raw（不复权对比不复权）"
+        }
+      },
+      "usable": false,
+      "error": null,
+      "corp_matched_tol": 0,
+      "corp_only_in_div": []
+    },
+    "002415": {
+      "code": "002415",
+      "board": "深市主板",
+      "elapsed_sec": 26.4,
+      "adjust_status": "VERIFIED",
+      "adjust_err_hfq": 0.0,
+      "adjust_err_qfq": 0.0,
+      "adjust_n": 1933,
+      "corp_status": "UNVERIFIED",
+      "corp_af_win": 11,
+      "corp_div_win": 10,
+      "corp_matched": 10,
+      "corp_only_af": [
+        "2019-07-19"
+      ],
+      "raw_status": "UNVERIFIED_RAW",
+      "raw_cov": 1.0,
+      "raw_rows": 1933,
+      "raw_issues": [
+        "公司行为覆盖未通过门禁"
+      ],
+      "events": {
+        "n_rows": 11,
+        "cash_events": 11,
+        "split_events": 0,
+        "both_events": 0,
+        "ex_dates": [
+          "2018-05-22",
+          "2019-05-24",
+          "2020-05-29",
+          "2021-05-28",
+          "2022-05-26",
+          "2023-05-19",
+          "2024-05-21",
+          "2025-05-20",
+          "2025-10-10",
+          "2026-05-20",
+          "2026-08-19"
+        ],
+        "n_events": 11
+      },
+      "data_asof": "2026-12-21",
+      "date_min": "2019-01-02",
+      "cross_check": {
+        "qfq": {
+          "status": "OK",
+          "n_overlap": 641,
+          "ak_source": "tencent",
+          "ak_adjust": "qfq",
+          "max_rel_diff": 0.025198,
+          "mean_rel_diff": 0.005915,
+          "convention": "qfq vs qfq（前复权对比前复权）"
+        },
+        "raw": {
+          "status": "OK",
+          "n_overlap": 1200,
+          "ak_source": "sina",
+          "ak_adjust": "none",
+          "max_rel_diff": 0.0,
+          "mean_rel_diff": 0.0,
+          "convention": "raw vs raw（不复权对比不复权）"
+        }
+      },
+      "usable": false,
+      "error": null,
+      "corp_matched_tol": 0,
+      "corp_only_in_div": []
+    }
+  },
+  "summary_counts": {
+    "stocks": 8,
+    "adjust_verified": 8,
+    "corp_verified": 2,
+    "raw_verified_raw": 2,
+    "usable": 2
+  },
+  "questions": {
+    "q1_baostock_independent_of_eastmoney": {
+      "status": "PASS",
+      "evidence": "is_available=True(ok); 全部 8 只股票数据均由 baostock 自身服务器提供，未使用东财 push2"
+    },
+    "q2_boards_years_coverage": {
+      "status": "PASS",
+      "loaded": 8,
+      "attempted": 8,
+      "per_stock": {
+        "600000": {
+          "board": "沪市主板",
+          "date_min": "2019-01-02",
+          "data_asof": "2026-12-21",
+          "raw_rows": 1933
+        },
+        "000001": {
+          "board": "深市主板",
+          "date_min": "2019-01-02",
+          "data_asof": "2026-12-21",
+          "raw_rows": 1933
+        },
+        "000002": {
+          "board": "深市主板",
+          "date_min": "2019-01-02",
+          "data_asof": "2026-12-21",
+          "raw_rows": 1933
+        },
+        "600036": {
+          "board": "沪市主板",
+          "date_min": "2019-01-02",
+          "data_asof": "2026-12-21",
+          "raw_rows": 1933
+        },
+        "600519": {
+          "board": "沪市主板(高分红)",
+          "date_min": "2019-01-02",
+          "data_asof": "2026-12-21",
+          "raw_rows": 1933
+        },
+        "300750": {
+          "board": "创业板",
+          "date_min": "2019-01-02",
+          "data_asof": "2026-12-21",
+          "raw_rows": 1933
+        },
+        "688981": {
+          "board": "科创板",
+          "date_min": "2020-07-16",
+          "data_asof": "2026-12-21",
+          "raw_rows": 1561
+        },
+        "002415": {
+          "board": "深市主板",
+          "date_min": "2019-01-02",
+          "data_asof": "2026-12-21",
+          "raw_rows": 1933
+        }
+      },
+      "note": "覆盖 2019-01-01~最新交易日；科创板 688981 自 2019-07 上市，起始日相应靠后（属正常）。"
+    },
+    "q3_raw_verified_raw": {
+      "status": "FAIL",
+      "verified_raw": 2,
+      "total": 8,
+      "detail": {
+        "600000": {
+          "raw_status": "VERIFIED_RAW",
+          "coverage": 1.0,
+          "issues": []
+        },
+        "000001": {
+          "raw_status": "UNVERIFIED_RAW",
+          "coverage": 1.0,
+          "issues": [
+            "公司行为覆盖未通过门禁"
+          ]
+        },
+        "000002": {
+          "raw_status": "UNVERIFIED_RAW",
+          "coverage": 1.0,
+          "issues": [
+            "公司行为覆盖未通过门禁"
+          ]
+        },
+        "600036": {
+          "raw_status": "VERIFIED_RAW",
+          "coverage": 1.0,
+          "issues": []
+        },
+        "600519": {
+          "raw_status": "UNVERIFIED_RAW",
+          "coverage": 1.0,
+          "issues": [
+            "公司行为覆盖未通过门禁"
+          ]
+        },
+        "300750": {
+          "raw_status": "UNVERIFIED_RAW",
+          "coverage": 1.0,
+          "issues": [
+            "公司行为覆盖未通过门禁"
+          ]
+        },
+        "688981": {
+          "raw_status": "UNVERIFIED_RAW",
+          "coverage": 1.0,
+          "issues": [
+            "公司行为覆盖未通过门禁"
+          ]
+        },
+        "002415": {
+          "raw_status": "UNVERIFIED_RAW",
+          "coverage": 1.0,
+          "issues": [
+            "公司行为覆盖未通过门禁"
+          ]
+        }
+      },
+      "note": "不复权数据经 OHLC 合法性/正价/成交量/重复/交易日历覆盖/来源追溯/公司行为 全量校验；非仅凭 adjustflag=3。"
+    },
+    "q4_adjust_relation_verified": {
+      "status": "PASS",
+      "verified": 8,
+      "total": 8,
+      "detail": {
+        "600000": {
+          "status": "VERIFIED",
+          "max_err_hfq": 0.0,
+          "max_err_qfq": 0.0,
+          "n_checked": 1933
+        },
+        "000001": {
+          "status": "VERIFIED",
+          "max_err_hfq": 0.0,
+          "max_err_qfq": 0.0,
+          "n_checked": 1933
+        },
+        "000002": {
+          "status": "VERIFIED",
+          "max_err_hfq": 0.0,
+          "max_err_qfq": 0.0,
+          "n_checked": 1933
+        },
+        "600036": {
+          "status": "VERIFIED",
+          "max_err_hfq": 0.0,
+          "max_err_qfq": 0.0,
+          "n_checked": 1933
+        },
+        "600519": {
+          "status": "VERIFIED",
+          "max_err_hfq": 0.0,
+          "max_err_qfq": 0.0,
+          "n_checked": 1933
+        },
+        "300750": {
+          "status": "VERIFIED",
+          "max_err_hfq": 0.0,
+          "max_err_qfq": 0.0,
+          "n_checked": 1933
+        },
+        "688981": {
+          "status": "VERIFIED",
+          "max_err_hfq": 0.0,
+          "max_err_qfq": 0.0,
+          "n_checked": 1561
+        },
+        "002415": {
+          "status": "VERIFIED",
+          "max_err_hfq": 0.0,
+          "max_err_qfq": 0.0,
+          "n_checked": 1933
+        }
+      },
+      "formula": "hfq = raw × backAdjustFactor；qfq = raw × foreAdjustFactor（治理因子行=dividOperateDate≤交易日的最新一行），实测残差≈0"
+    },
+    "q5_corp_actions_sufficient": {
+      "status": "FAIL",
+      "verified": 2,
+      "total": 8,
+      "stocks_with_split_or_both": [
+        "300750"
+      ],
+      "stocks_with_cash_and_split_same_year": [
+        "300750"
+      ],
+      "detail": {
+        "600000": {
+          "status": "VERIFIED",
+          "af_win": 8,
+          "div_win": 8,
+          "matched": 8,
+          "only_in_af": [],
+          "events": {
+            "n_rows": 9,
+            "cash_events": 9,
+            "split_events": 0,
+            "both_events": 0,
+            "ex_dates": [
+              "2018-07-13",
+              "2019-06-11",
+              "2020-07-23",
+              "2021-07-21",
+              "2022-07-21",
+              "2023-07-21",
+              "2024-07-18",
+              "2025-07-16",
+              "2026-07-16"
+            ],
+            "n_events": 9
+          }
+        },
+        "000001": {
+          "status": "UNVERIFIED",
+          "af_win": 14,
+          "div_win": 11,
+          "matched": 11,
+          "only_in_af": [
+            "2019-04-15",
+            "2019-07-19",
+            "2020-12-31"
+          ],
+          "events": {
+            "n_rows": 12,
+            "cash_events": 12,
+            "split_events": 0,
+            "both_events": 0,
+            "ex_dates": [
+              "2018-07-12",
+              "2019-06-26",
+              "2020-05-28",
+              "2021-05-14",
+              "2022-07-22",
+              "2023-06-14",
+              "2024-06-14",
+              "2024-10-10",
+              "2025-06-12",
+              "2025-10-15",
+              "2026-06-12",
+              "2026-09-24"
+            ],
+            "n_events": 12
+          }
+        },
+        "000002": {
+          "status": "UNVERIFIED",
+          "af_win": 10,
+          "div_win": 5,
+          "matched": 5,
+          "only_in_af": [
+            "2019-07-19",
+            "2020-11-16",
+            "2020-11-19",
+            "2020-11-20",
+            "2025-01-09"
+          ],
+          "events": {
+            "n_rows": 6,
+            "cash_events": 6,
+            "split_events": 0,
+            "both_events": 0,
+            "ex_dates": [
+              "2018-08-23",
+              "2019-08-15",
+              "2020-08-14",
+              "2021-08-25",
+              "2022-08-25",
+              "2023-08-25"
+            ],
+            "n_events": 6
+          }
+        },
+        "600036": {
+          "status": "VERIFIED",
+          "af_win": 9,
+          "div_win": 9,
+          "matched": 9,
+          "only_in_af": [],
+          "events": {
+            "n_rows": 10,
+            "cash_events": 10,
+            "split_events": 0,
+            "both_events": 0,
+            "ex_dates": [
+              "2018-07-12",
+              "2019-07-12",
+              "2020-07-10",
+              "2021-07-13",
+              "2022-07-15",
+              "2023-07-13",
+              "2024-07-11",
+              "2025-07-11",
+              "2026-01-16",
+              "2026-07-10"
+            ],
+            "n_events": 10
+          }
+        },
+        "600519": {
+          "status": "UNVERIFIED",
+          "af_win": 14,
+          "div_win": 11,
+          "matched": 12,
+          "only_in_af": [
+            "2022-12-27",
+            "2023-12-20"
+          ],
+          "events": {
+            "n_rows": 12,
+            "cash_events": 12,
+            "split_events": 0,
+            "both_events": 0,
+            "ex_dates": [
+              "2018-06-15",
+              "2019-06-28",
+              "2020-06-24",
+              "2021-06-25",
+              "2022-06-30",
+              "2023-06-30",
+              "2024-06-19",
+              "2024-12-20",
+              "2025-06-26",
+              "2025-12-19",
+              "2026-06-26",
+              "2026-12-18"
+            ],
+            "n_events": 12
+          }
+        },
+        "300750": {
+          "status": "UNVERIFIED",
+          "af_win": 11,
+          "div_win": 10,
+          "matched": 10,
+          "only_in_af": [
+            "2025-01-24"
+          ],
+          "events": {
+            "n_rows": 10,
+            "cash_events": 9,
+            "split_events": 0,
+            "both_events": 1,
+            "ex_dates": [
+              "2019-07-22",
+              "2020-06-04",
+              "2021-07-05",
+              "2022-09-28",
+              "2023-04-26",
+              "2024-04-30",
+              "2025-04-22",
+              "2025-08-20",
+              "2026-04-22",
+              "2026-08-10"
+            ],
+            "n_events": 10
+          }
+        },
+        "688981": {
+          "status": "UNVERIFIED",
+          "af_win": 1,
+          "div_win": 0,
+          "matched": 0,
+          "only_in_af": [
+            "2020-07-16"
+          ],
+          "events": {
+            "n_rows": 0,
+            "cash_events": 0,
+            "split_events": 0,
+            "both_events": 0,
+            "ex_dates": []
+          }
+        },
+        "002415": {
+          "status": "UNVERIFIED",
+          "af_win": 11,
+          "div_win": 10,
+          "matched": 10,
+          "only_in_af": [
+            "2019-07-19"
+          ],
+          "events": {
+            "n_rows": 11,
+            "cash_events": 11,
+            "split_events": 0,
+            "both_events": 0,
+            "ex_dates": [
+              "2018-05-22",
+              "2019-05-24",
+              "2020-05-29",
+              "2021-05-28",
+              "2022-05-26",
+              "2023-05-19",
+              "2024-05-21",
+              "2025-05-20",
+              "2025-10-10",
+              "2026-05-20",
+              "2026-08-19"
+            ],
+            "n_events": 11
+          }
+        }
+      },
+      "note": "adjust_factor 的除权除息日与分红送转 dividOperateDate 交叉核对；报告年度≠生效日，按 operate date 使用。"
+    },
+    "q6_akshare_diff": {
+      "status": "PASS",
+      "qfq_vs_tencent": {
+        "n": 8,
+        "max": 0.047311,
+        "median": 0.030075
+      },
+      "raw_vs_sina": {
+        "n": 8,
+        "max": 0.0,
+        "median": 0.0
+      },
+      "detail": {
+        "600000": {
+          "qfq": {
+            "status": "OK",
+            "n_overlap": 641,
+            "ak_source": "tencent",
+            "ak_adjust": "qfq",
+            "max_rel_diff": 0.046467,
+            "mean_rel_diff": 0.010419,
+            "convention": "qfq vs qfq（前复权对比前复权）"
+          },
+          "raw": {
+            "status": "OK",
+            "n_overlap": 1200,
+            "ak_source": "sina",
+            "ak_adjust": "none",
+            "max_rel_diff": 0.0,
+            "mean_rel_diff": 0.0,
+            "convention": "raw vs raw（不复权对比不复权）"
+          }
+        },
+        "000001": {
+          "qfq": {
+            "status": "OK",
+            "n_overlap": 641,
+            "ak_source": "tencent",
+            "ak_adjust": "qfq",
+            "max_rel_diff": 0.034951,
+            "mean_rel_diff": 0.006301,
+            "convention": "qfq vs qfq（前复权对比前复权）"
+          },
+          "raw": {
+            "status": "OK",
+            "n_overlap": 1200,
+            "ak_source": "sina",
+            "ak_adjust": "none",
+            "max_rel_diff": 0.0,
+            "mean_rel_diff": 0.0,
+            "convention": "raw vs raw（不复权对比不复权）"
+          }
+        },
+        "000002": {
+          "qfq": {
+            "status": "OK",
+            "n_overlap": 641,
+            "ak_source": "tencent",
+            "ak_adjust": "qfq",
+            "max_rel_diff": 0.0,
+            "mean_rel_diff": 0.0,
+            "convention": "qfq vs qfq（前复权对比前复权）"
+          },
+          "raw": {
+            "status": "OK",
+            "n_overlap": 1200,
+            "ak_source": "sina",
+            "ak_adjust": "none",
+            "max_rel_diff": 0.0,
+            "mean_rel_diff": 0.0,
+            "convention": "raw vs raw（不复权对比不复权）"
+          }
+        },
+        "600036": {
+          "qfq": {
+            "status": "OK",
+            "n_overlap": 641,
+            "ak_source": "tencent",
+            "ak_adjust": "qfq",
+            "max_rel_diff": 0.047311,
+            "mean_rel_diff": 0.009333,
+            "convention": "qfq vs qfq（前复权对比前复权）"
+          },
+          "raw": {
+            "status": "OK",
+            "n_overlap": 1200,
+            "ak_source": "sina",
+            "ak_adjust": "none",
+            "max_rel_diff": 0.0,
+            "mean_rel_diff": 0.0,
+            "convention": "raw vs raw（不复权对比不复权）"
+          }
+        },
+        "600519": {
+          "qfq": {
+            "status": "OK",
+            "n_overlap": 641,
+            "ak_source": "tencent",
+            "ak_adjust": "qfq",
+            "max_rel_diff": 0.018236,
+            "mean_rel_diff": 0.003624,
+            "convention": "qfq vs qfq（前复权对比前复权）"
+          },
+          "raw": {
+            "status": "OK",
+            "n_overlap": 1200,
+            "ak_source": "sina",
+            "ak_adjust": "none",
+            "max_rel_diff": 0.0,
+            "mean_rel_diff": 0.0,
+            "convention": "raw vs raw（不复权对比不复权）"
+          }
+        },
+        "300750": {
+          "qfq": {
+            "status": "OK",
+            "n_overlap": 641,
+            "ak_source": "tencent",
+            "ak_adjust": "qfq",
+            "max_rel_diff": 0.044985,
+            "mean_rel_diff": 0.011155,
+            "convention": "qfq vs qfq（前复权对比前复权）"
+          },
+          "raw": {
+            "status": "OK",
+            "n_overlap": 1200,
+            "ak_source": "sina",
+            "ak_adjust": "none",
+            "max_rel_diff": 0.0,
+            "mean_rel_diff": 0.0,
+            "convention": "raw vs raw（不复权对比不复权）"
+          }
+        },
+        "688981": {
+          "qfq": {
+            "status": "OK",
+            "n_overlap": 1200,
+            "ak_source": "sina",
+            "ak_adjust": "none",
+            "max_rel_diff": 0.0,
+            "mean_rel_diff": 0.0,
+            "convention": "qfq vs qfq（前复权对比前复权）"
+          },
+          "raw": {
+            "status": "OK",
+            "n_overlap": 1200,
+            "ak_source": "sina",
+            "ak_adjust": "none",
+            "max_rel_diff": 0.0,
+            "mean_rel_diff": 0.0,
+            "convention": "raw vs raw（不复权对比不复权）"
+          }
+        },
+        "002415": {
+          "qfq": {
+            "status": "OK",
+            "n_overlap": 641,
+            "ak_source": "tencent",
+            "ak_adjust": "qfq",
+            "max_rel_diff": 0.025198,
+            "mean_rel_diff": 0.005915,
+            "convention": "qfq vs qfq（前复权对比前复权）"
+          },
+          "raw": {
+            "status": "OK",
+            "n_overlap": 1200,
+            "ak_source": "sina",
+            "ak_adjust": "none",
+            "max_rel_diff": 0.0,
+            "mean_rel_diff": 0.0,
+            "convention": "raw vs raw（不复权对比不复权）"
+          }
+        }
+      },
+      "note": "已统一复权口径比较（qfq↔qfq、raw↔raw）；差异明细如上，不自动择优。"
+    },
+    "q7_baostock_as_primary_history_source": {
+      "status": "FAIL",
+      "usable": 2,
+      "total": 8,
+      "note": "当 adjust/corp/raw 三项全通过即可作为历史研究主源。"
+    },
+    "q8_keep_akshare_as_backup": {
+      "status": "PASS",
+      "recommendation": "保留 AkShare(Sina/Tencent) 作为备用源（Baostock 不可用时回退；默认路径未改动，已由单测覆盖）。"
+    },
+    "q9_lightgbm_walkforward_conditions": {
+      "status": "FAIL",
+      "conditions_met": false,
+      "lightgbm_run": "NOT RUN",
+      "lightgbm_note": "数据源条件若全部满足即可执行正式 LightGBM Walk-forward；**本轮聚焦数据源验收，LightGBM 正式研究未在本轮运行**（不在数据未全面验收前跑，避免用未验收数据生成研究报告）。"
+    },
+    "q10_p0_p1_issues": {
+      "P0": [],
+      "P1": [
+        "baostock query_adjust_factor 的 adjustFactor 字段语义不稳定（部分行=backAdjustFactor，部分行=foreAdjustFactor）；本适配器改用明确的 fore/backAdjustFactor 字段，不依赖 adjustFactor。",
+        "东财 push2 仍被限流（baostock 已独立于此），AkShare qfq 依赖腾讯回退、raw 依赖新浪回退，作为备用源存在数据源差异（见 q6）。",
+        "样本为当前上市股票（幸存者偏差）；本轮仅 8 只降规模验证，不代表全市场。"
+      ]
+    }
+  }
+}
