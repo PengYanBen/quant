@@ -212,7 +212,7 @@ def test_p104_matched_entry_same_entries():
     s = _sample_for_orders(d, t, h)
     orders = {o["strategy"]: o for o in runner_v2._build_orders(s, d, n, rbd)}
     assert "MATCHED_ENTRY_HOLD" in orders and "statistical_mc_path" in orders
-    p = orders["statistical_mc_path"]; m = orders["MATCHED_ENTRY_HOLD"]; b = orders["buy_and_hold"]
+    p = orders["statistical_mc_path"]; m = orders["MATCHED_ENTRY_HOLD"]; b = orders["rolling_unconditional_hold"]
     for k in ("code", "prediction_date", "entry_date", "entry_open_raw", "entry_ok"):
         assert p[k] == m[k], k
     assert p["entry_ok"] is True and m["entry_ok"] is True
@@ -276,7 +276,7 @@ def test_version_isolation_16_1_1():
     assert runner_v2.SCHEMA != core.RESEARCH_SCHEMA_VERSION
     assert runner_v2.STRATEGY_VERSION.startswith("inc16")
     assert set(runner_v2.ALL_STRATEGIES) >= {"statistical_mc_path", "MATCHED_ENTRY_HOLD",
-                                             "statistical_mc_heuristic_unvalidated", "buy_and_hold"}
+                                             "statistical_mc_heuristic_unvalidated", "rolling_unconditional_hold"}
 
 
 # ---------------- 10. 研究不污染正式 OOS / prediction.db ----------------
@@ -309,7 +309,7 @@ def test_no_production_oos_pollution(monkeypatch, tmp_path):
                                     cash_scenarios=(30000,), write_db=True, db_path=rdb)
     assert rep["isolation"]["writes_production"] is False
     assert rep["isolation"]["oos_eligible"] is False
-    assert set(rep["strategies"]) == set(runner_v2.ALL_STRATEGIES)
+    assert set(rep["strategies"]) == set(runner_v2.ALL_STRATEGIES) | {runner_v2.PASSIVE_STRATEGY}
     assert os.path.exists(rdb)
     con = sqlite3.connect(rdb)
     assert con.execute("select count(*) from research_runs").fetchone()[0] >= 1

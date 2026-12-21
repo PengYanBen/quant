@@ -72,7 +72,7 @@ def test_path_tp_sl_not_endpoint():
     # path 止损来自 path_min_low.p50(=9.4) 而非终点 close.p10(=9.5)
     assert abs(path["stop"] - 9.4) < 0.05
     # 路径策略给预测触发概率；终点启发式不给（无法表达路径概率）
-    assert path["pred_tp_prob"] == 0.5
+    assert path["pred_tp_prob"] is None and str(path.get("prob_status", "")).startswith("UNVALIDATED")
     assert heur["pred_tp_prob"] is None
 
 
