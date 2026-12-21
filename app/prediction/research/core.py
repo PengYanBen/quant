@@ -8,6 +8,11 @@
   - 每个样本记录 run_id / sample_id / 预测日 / 数据截止日 / 持有周期 / 模型版本 / 算法版本 /
     标签日 / 标签成熟标志，并打 RESEARCH + HISTORICAL_REPLAY 标签。
 
+Increment 16.1 增量（向后兼容）：
+  - 样本新增 t_index（预测索引，供 16.1 raw 执行按日期对齐）；
+  - statistical_mc 样本新增 pred_path_full = {path_max_high, path_min_low} 的完整 P10..P90 分位，
+    用于「路径极值」止盈/止损，**不再拿终点 P10/P75 冒充路径触发**。
+
 本模块**不写入** prediction.db 的 predictions/actuals/oos/events，隔离在研究库（见 store.py）。
 不得用于 STRICT_PRODUCTION / 正式 OOS / ELIGIBLE。
 """
@@ -50,11 +55,7 @@ def load_history(code: str, days: int | None = None):
 
 
 def available_prediction_indices(n: int, horizon: int, min_train: int) -> tuple[int, int]:
-    """返回 (start_t, max_t) 预测索引区间（含端点）。
-
-    - start_t = min_train（保证 sub=d[:t+1] 至少有 min_train+1 根，作为时点训练窗口）；
-    - 需要标签 t+h 存在 且 退出窗口 t+2（T+1 最早卖出）存在 → max_t = n-1-max(h,2)。
-    """
+    """返回 (start_t, max_t) 预测索引区间（含端点）。"""
     start_t = int(min_train)
     max_t = n - 1 - max(int(horizon), 2)
     return start_t, max_t
@@ -90,11 +91,7 @@ def generate_samples(df: pd.DataFrame, code: str, run_id: str, horizons=HORIZONS
                      pred_start: int | None = None, pred_end: int | None = None,
                      flat_th: float | None = None, data_snapshot_id: str = "",
                      model_version: str = "") -> list[dict]:
-    """对单只股票生成严格 walk-forward 研究样本。
-
-    pred_start/pred_end：可选的预测索引下界/上界（用于只跑最近 N 个交易日，控制算力）。
-    返回样本 dict 列表（每 model×horizon×预测日 一条）。
-    """
+    """对单只股票生成严格 walk-forward 研究样本（每 model×horizon×预测日 一条）。"""
     min_train = int(min_train if min_train is not None else config.PREDICTION_MIN_HISTORY)
     flat_th = config.PREDICTION_FLAT_THRESHOLD if flat_th is None else flat_th
     model_version = model_version or config.PREDICTION_MODEL_VERSION
@@ -114,7 +111,6 @@ def generate_samples(df: pd.DataFrame, code: str, run_id: str, horizons=HORIZONS
             cur = float(d["close"].iloc[t])
             pred_date = str(d["date"].iloc[t])[:10]
             rule = trading_rules.get_rule(code, trade_date=pred_date, reference_price=cur)
-            # 实际标签（评价窗口，t 之后，仅用于评价，不回流预测）
             ai = t + h
             actual = {"high": float(d["high"].iloc[ai]), "low": float(d["low"].iloc[ai]),
                       "close": float(d["close"].iloc[ai])}
@@ -135,17 +131,18 @@ def generate_samples(df: pd.DataFrame, code: str, run_id: str, horizons=HORIZONS
                 mc_pred_dir = _dir_of_pred(mc_probs)
                 mc_path = {"path_max_high_p50": r["path"]["path_max_high"]["p50"],
                            "path_min_low_p50": r["path"]["path_min_low"]["p50"]}
+                # 16.1：完整路径极值分位（止盈/止损依据）
+                mc_path_full = {"path_max_high": dict(r["path"]["path_max_high"]),
+                                "path_min_low": dict(r["path"]["path_min_low"])}
                 mc_err = None
             except Exception as e:  # noqa
                 mcp = None; mc_probs = None; mc_algo = ""; mc_pred_dir = None
-                mc_path = None; mc_err = f"{type(e).__name__}:{e}"
+                mc_path = None; mc_path_full = None; mc_err = f"{type(e).__name__}:{e}"
 
-            # ---- naive ----
             nt = _naive_targets(cur)
-            naive_probs = {"up": 0.0, "down": 0.0, "flat": 1.0}
 
             base = dict(run_id=run_id, code=code, prediction_date=pred_date, data_cutoff=pred_date,
-                        prediction_input_max_date=pred_date, horizon= int(h),
+                        prediction_input_max_date=pred_date, horizon=int(h), t_index=int(t),
                         execution_date=str(d["date"].iloc[t + 1])[:10], label_date=label_date,
                         label_mature=True, current_close=round(cur, 3),
                         actual=actual, actual_path_max=round(actual_path_max, 3),
@@ -161,15 +158,18 @@ def generate_samples(df: pd.DataFrame, code: str, run_id: str, horizons=HORIZONS
                     if mcp is None:
                         out.append({**base, "model": model, "sample_id": sample_id(run_id, code, model, h, pred_date),
                                     "pred_targets": None, "pred_probs": None, "pred_path": None,
-                                    "algorithm_version": "", "pred_direction": None, "pred_error": mc_err})
+                                    "pred_path_full": None, "algorithm_version": "", "pred_direction": None,
+                                    "pred_error": mc_err})
                         continue
                     out.append({**base, "model": model, "sample_id": sample_id(run_id, code, model, h, pred_date),
                                 "pred_targets": mcp, "pred_probs": mc_probs, "pred_path": mc_path,
-                                "algorithm_version": mc_algo, "pred_direction": mc_pred_dir, "pred_error": None})
+                                "pred_path_full": mc_path_full, "algorithm_version": mc_algo,
+                                "pred_direction": mc_pred_dir, "pred_error": None})
                 elif model == "naive":
                     out.append({**base, "model": model, "sample_id": sample_id(run_id, code, model, h, pred_date),
-                                "pred_targets": nt, "pred_probs": naive_probs,
+                                "pred_targets": nt, "pred_probs": {"up": 0.0, "down": 0.0, "flat": 1.0},
                                 "pred_path": {"path_max_high_p50": cur, "path_min_low_p50": cur},
+                                "pred_path_full": None,
                                 "algorithm_version": "naive_v1", "pred_direction": "flat", "pred_error": None})
     return out
 
@@ -194,7 +194,7 @@ def _pinball(actual, q, p):
 
 
 def evaluate_accuracy(samples: list[dict]) -> dict:
-    """按 (model, horizon) 聚合准确性：价格误差/方向/区间覆盖/路径风险。"""
+    """按 (model, horizon) 聚合准确性：价格误差/方向/区间覆盖/路径风险（v1 口径，跨股票池化）。"""
     from collections import defaultdict
     buckets = defaultdict(list)
     for s in samples:
@@ -209,14 +209,11 @@ def evaluate_accuracy(samples: list[dict]) -> dict:
             entry["status"] = "INSUFFICIENT_DATA"
             res[f"{model}|T+{h}"] = entry
             continue
-        # 点误差（用 P50 作为点预测，与实际比）
         for tgt in ("close", "high", "low"):
             pairs = [(r["pred_targets"][tgt]["p50"], r["actual"][tgt]) for r in rows]
             entry[tgt] = _point_metrics(pairs)
-        # 方向准确率
         correct = sum(1 for r in rows if r.get("pred_direction") == r["actual_direction"])
         entry["direction_accuracy"] = round(correct / n, 4)
-        # 区间覆盖（终点收盘 P10-P90 / P25-P75）
         cov80 = []; cov50 = []; widths = []; pin = []
         for r in rows:
             a = r["actual"]["close"]; qd = r["pred_targets"]["close"]
@@ -229,10 +226,9 @@ def evaluate_accuracy(samples: list[dict]) -> dict:
         entry["coverage50"] = round(float(np.mean(cov50)), 4)
         entry["avg_width80"] = round(float(np.mean(widths)), 4)
         entry["pinball_mean"] = round(float(np.mean(pin)), 5)
-        # 路径风险 MAE/MFE（预测 vs 真实）
         pmfe = []; pmae = []; amfe = []; amae = []; dmfe = []; dmae = []
         for r in rows:
-            cur = r["current_close"]; pp = r["pred_path"]
+            cur = r["current_close"]; pp = r.get("pred_path") or {}
             if not pp:
                 continue
             pred_mfe = pp["path_max_high_p50"] / cur - 1.0
