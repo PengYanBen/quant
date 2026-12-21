@@ -106,7 +106,7 @@ def _eval_exit_day(bar, prev_close, tp, stop, cfg, tick, limit_down, deadline_hi
     return {"action": "NONE", "reason": None, "fill": None, "stop_triggered": False}
 
 
-def resolve_order_exit(order, idx: RawIndex, corp_actions: dict, cfg, div_tax=0.20):
+def resolve_order_exit(order, idx: RawIndex, corp_actions: dict, cfg, div_tax=0.20, shares: int | None = None):
     """对单个订单（无资金约束，按标的最小单位）解析持有期退出，用于触发率/配对评价。
 
     与组合模拟采用**同一套**可成交性/顺延逻辑。无法在 `days` 窗口内成交时返回 `OPEN_AT_END`
@@ -145,6 +145,7 @@ def resolve_order_exit(order, idx: RawIndex, corp_actions: dict, cfg, div_tax=0.
             return {"status": "FILLED", "exit_reason": "SL", "exit_date": d, "exit_price": round(fill, 4),
                     "hold_days": hold_days, "gross_return": round(gross, 6),
                     "dividend_per_share": round(div_ps, 6), "corp_mult": round(shares_mult, 6),
+                    "exit_shares": (int(round(shares * shares_mult)) if shares is not None else None),
                     "stop_status": "STOP_FILLED_DELAYED", "blocked_reason": stop_blocked_reason,
                     "stop_trigger_date": stop_trigger_date, "delay_days": int(delay)}
         ev = _eval_exit_day(bar, pc, tp, stop, cfg, tick, rule.limit_down_pct, deadline_hit)
@@ -153,7 +154,8 @@ def resolve_order_exit(order, idx: RawIndex, corp_actions: dict, cfg, div_tax=0.
             gross = fill / entry - 1.0 + div_ps
             r = {"status": "FILLED", "exit_reason": ev["action"], "exit_date": d,
                  "exit_price": round(fill, 4), "hold_days": hold_days, "gross_return": round(gross, 6),
-                 "dividend_per_share": round(div_ps, 6), "corp_mult": round(shares_mult, 6)}
+                 "dividend_per_share": round(div_ps, 6), "corp_mult": round(shares_mult, 6),
+                 "exit_shares": (int(round(shares * shares_mult)) if shares is not None else None)}
             if ev["action"] == "SL":
                 r["stop_status"] = "STOP_FILLED"
                 r["blocked_reason"] = stop_blocked_reason if stop_pending else None
@@ -177,6 +179,7 @@ def resolve_order_exit(order, idx: RawIndex, corp_actions: dict, cfg, div_tax=0.
             "valuation_date": last_bars[-1] if last_bars else None,
             "valuation_price": round(val_price, 4), "gross_return_valuation": round(gross_val, 6),
             "dividend_per_share": round(div_ps, 6), "corp_mult": round(shares_mult, 6),
+            "exit_shares": (int(round(shares * shares_mult)) if shares is not None else None),
             "stop_status": ("STOP_BLOCKED_" + str(stop_blocked_reason)) if stop_pending else "NONE",
             "blocked_reason": stop_blocked_reason,
             "delay_days": int(sum(1 for x in idx.all_dates
@@ -201,7 +204,8 @@ def _close_record(pos, d, fill, reason, proceeds, hold_days, stop_status="NONE",
 
 def simulate_portfolio(orders, raw_panel, corp_actions, cfg, initial_cash=30000.0,
                        max_positions=5, div_tax=0.20, max_grace_days: int = 10,
-                       liquidate_at_end: bool = False):
+                       liquidate_at_end: bool = False,
+                       allocation_mode: str = "cash_capped", equal_weight_targets: int | None = None):
     """共享现金池的组合模拟。返回 {status, equity_curve, trades(closed), open_positions, unfilled, metrics}。
 
     P0-02：默认**不做**期末强制卖出；剩余持仓记 OPEN_AT_END 并以最后可得价 MTM。
@@ -226,6 +230,22 @@ def simulate_portfolio(orders, raw_panel, corp_actions, cfg, initial_cash=30000.
     _grace = _future[:max(0, int(max_grace_days))]
     max_d = _grace[-1] if _grace else max_deadline
     timeline = [d for d in idx.all_dates if min_d <= d <= max_d]
+
+    # ---- P0-01：被动等权模式专属资金分配（仅 allocation_mode='equal_weight_strict'）----
+    # 目标资金 = initial_cash / 目标股数，固定、不随剩余现金或建仓顺序漂移；买不起整手则跳过。
+    per_target_budget = None
+    ew_built = []
+    _alloc_skips = []
+    _ew_target_codes = []
+    if allocation_mode == "equal_weight_strict":
+        _n_target = int(equal_weight_targets) if equal_weight_targets else len({o["code"] for o in orders})
+        _n_target = max(1, _n_target)
+        per_target_budget = float(initial_cash) / _n_target
+        _ew_target_codes = sorted({o["code"] for o in orders})
+
+    def _allocation_skip(_code, _d, _reason):
+        if allocation_mode == "equal_weight_strict":
+            _alloc_skips.append({"code": _code, "entry_date": _d, "reason": _reason})
 
     cash = float(initial_cash)
     positions = []
@@ -298,38 +318,62 @@ def simulate_portfolio(orders, raw_panel, corp_actions, cfg, initial_cash=30000.
         for o in by_entry.get(d, []):
             code = o["code"]
             if len(positions) >= max_positions:
-                unfilled["position_limit"] = unfilled.get("position_limit", 0) + 1; continue
+                unfilled["position_limit"] = unfilled.get("position_limit", 0) + 1
+                _allocation_skip(code, d, "position_limit"); continue
             bar = idx.bar(code, d)
             if bar is None or bar["volume"] <= 0:
-                unfilled["suspended_entry"] = unfilled.get("suspended_entry", 0) + 1; continue
+                unfilled["suspended_entry"] = unfilled.get("suspended_entry", 0) + 1
+                _allocation_skip(code, d, "suspended_entry"); continue
             pc = idx.prev_close(code, d)
             rule = trading_rules.get_rule(code, trade_date=d, reference_price=bar["close"])
             if _limit_locked(bar["high"], bar["low"], pc, rule.limit_up_pct, tick, up=True):
-                unfilled["limit_up_locked"] = unfilled.get("limit_up_locked", 0) + 1; continue
-            per_pos = initial_cash / max(1, max_positions)
-            budget = min(cash, per_pos)
-            shares = size_by_cash(budget, bar["open"], cfg)
-            if shares <= 0 and cash >= bar["open"] * cfg.lot_size:
-                shares = size_by_cash(cash, bar["open"], cfg)
-            if shares <= 0:
-                unfilled["insufficient_cash"] = unfilled.get("insufficient_cash", 0) + 1; continue
-            cost = float(F.order_buy_cost(shares, bar["open"], cfg)["total_cost"])
+                unfilled["limit_up_locked"] = unfilled.get("limit_up_locked", 0) + 1
+                _allocation_skip(code, d, "limit_up_locked"); continue
+            if allocation_mode == "equal_weight_strict":
+                # P0-01：严格等权——目标资金固定；买不起一手则不建仓，绝不回退占用全部剩余现金
+                if per_target_budget is None:
+                    unfilled["insufficient_cash"] = unfilled.get("insufficient_cash", 0) + 1
+                    _allocation_skip(code, d, "no_equal_weight_target"); continue
+                shares = size_by_cash(per_target_budget, bar["open"], cfg)
+                if shares <= 0:
+                    unfilled["below_equal_weight_lot"] = unfilled.get("below_equal_weight_lot", 0) + 1
+                    _allocation_skip(code, d, "target_below_one_lot"); continue
+                cost = float(F.order_buy_cost(shares, bar["open"], cfg)["total_cost"])
+                if cost > cash + 1e-9:
+                    unfilled["insufficient_cash"] = unfilled.get("insufficient_cash", 0) + 1
+                    _allocation_skip(code, d, "insufficient_cash"); continue
+            else:
+                per_pos = initial_cash / max(1, max_positions)
+                budget = min(cash, per_pos)
+                shares = size_by_cash(budget, bar["open"], cfg)
+                if shares <= 0 and cash >= bar["open"] * cfg.lot_size:
+                    shares = size_by_cash(cash, bar["open"], cfg)
+                if shares <= 0:
+                    unfilled["insufficient_cash"] = unfilled.get("insufficient_cash", 0) + 1
+                    _allocation_skip(code, d, "insufficient_cash"); continue
+                cost = float(F.order_buy_cost(shares, bar["open"], cfg)["total_cost"])
             cash -= cost
             positions.append({"code": code, "strategy": o["strategy"], "horizon": o["horizon"],
                               "entry_date": d, "entry_price": bar["open"], "shares": int(shares),
+                              "invested_basis": float(shares) * bar["open"],
                               "entry_cost": cost, "tp": o.get("tp"), "stop": o.get("stop"),
                               "deadline_date": o["deadline_date"], "div_cash": 0.0,
                               "sample_id": o.get("sample_id"), "prediction_date": o.get("prediction_date"),
                               "algorithm_version": o.get("algorithm_version"),
                               "hold_days_calc": 0, "stop_pending": False,
                               "stop_trigger_date": None, "stop_blocked_reason": None})
+            if allocation_mode == "equal_weight_strict":
+                ew_built.append({"code": code, "shares": int(shares), "entry_price": bar["open"],
+                                 "invested": round(float(shares) * bar["open"], 2),
+                                 "entry_cost": round(cost, 2),
+                                 "weight_of_initial_cash": round(cost / initial_cash, 6)})
         # 4) mark-to-market
         holdings_value = 0.0; invested = 0.0
         for pos in positions:
             lc = _last_close(pos["code"], d)
             if lc is not None:
                 holdings_value += pos["shares"] * lc
-            invested += pos["shares"] * pos["entry_price"]
+            invested += pos.get("invested_basis", pos["shares"] * pos["entry_price"])
         equity_curve.append({"date": d, "cash": round(cash, 2), "holdings_value": round(holdings_value, 2),
                              "equity": round(cash + holdings_value, 2), "n_positions": len(positions),
                              "invested": round(invested, 2), "phase": "trading"})
@@ -358,7 +402,7 @@ def simulate_portfolio(orders, raw_panel, corp_actions, cfg, initial_cash=30000.
             lc = _last_close(pos["code"], d)
             if lc is not None:
                 hv += pos["shares"] * lc
-            inv += pos["shares"] * pos["entry_price"]
+            inv += pos.get("invested_basis", pos["shares"] * pos["entry_price"])
         equity_curve.append({"date": d, "cash": round(cash, 2), "holdings_value": round(hv, 2),
                              "equity": round(cash + hv, 2), "n_positions": len(positions),
                              "invested": round(inv, 2), "phase": "post_liquidation"})
@@ -382,9 +426,41 @@ def simulate_portfolio(orders, raw_panel, corp_actions, cfg, initial_cash=30000.
         })
 
     metrics = _portfolio_metrics(equity_curve, closed, open_positions, initial_cash, unfilled, n_orders)
-    return {"status": "OK" if (closed or open_positions) else "NO_TRADES",
-            "equity_curve": equity_curve, "trades": closed, "open_positions": open_positions,
-            "unfilled": unfilled, "metrics": metrics}
+    result = {"status": "OK" if (closed or open_positions) else "NO_TRADES",
+              "equity_curve": equity_curve, "trades": closed, "open_positions": open_positions,
+              "unfilled": unfilled, "metrics": metrics}
+    if allocation_mode == "equal_weight_strict":
+        result["allocation"] = _ew_allocation_summary(
+            ew_built, _ew_target_codes, _alloc_skips, initial_cash, per_target_budget)
+    return result
+
+
+def _ew_allocation_summary(ew_built, target_codes, skips, initial_cash, per_target_budget):
+    """P0-01：被动等权建仓资金分配汇总（建仓数/未建仓原因/未投资现金/每股权重/是否 PARTIAL）。"""
+    built_codes = {b["code"] for b in ew_built}
+    skip_reason = {}
+    for sk in skips:
+        skip_reason.setdefault(sk["code"], sk["reason"])
+    unbuilt = [{"code": c, "reason": skip_reason.get(c, "not_built")}
+               for c in target_codes if c not in built_codes]
+    invested = round(sum(b["entry_cost"] for b in ew_built), 2)
+    uninvested = round(float(initial_cash) - invested, 2)
+    weights = {b["code"]: round(b["invested"] / float(initial_cash), 6) for b in ew_built}
+    n_target = len(target_codes)
+    full = (n_target > 0 and len(built_codes) == n_target)
+    return {
+        "mode": "equal_weight_strict",
+        "n_target": n_target, "n_built": len(built_codes),
+        "target_cash_per_stock": (round(float(per_target_budget), 2) if per_target_budget is not None else None),
+        "built_codes": sorted(built_codes),
+        "unbuilt": unbuilt,
+        "invested_total": invested,
+        "uninvested_cash": uninvested,
+        "per_stock_weight_of_initial_cash": weights,
+        "allocation_status": "FULL_EQUAL_WEIGHT" if full else "PARTIAL_ALLOCATION",
+        "note": ("全部目标股票已等权建仓" if full else
+                 "部分股票因目标等权资金买不起整手而未建仓；未回退占用剩余现金，剩余现金保留为现金"),
+    }
 
 
 def _portfolio_metrics(equity_curve, closed, open_positions, initial_cash, unfilled, n_orders):

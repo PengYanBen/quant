@@ -138,8 +138,11 @@ def _passive_buy_and_hold(raw_panel, corp_actions, cfg, initial_cash, buy_date, 
                        "entry_date": buy_date, "deadline_date": end_date,
                        "entry_open_raw": float(rb["open"]), "tp": None, "stop": None,
                        "entry_ok": True, "algorithm_version": "passive_v1"})
+    # P0-01：被动基准使用严格等权资金分配（专属模式，不改变其他策略行为）
     res = portfolio.simulate_portfolio(orders, raw_panel, corp_actions, cfg,
-                                       initial_cash=float(initial_cash), max_positions=max(1, len(raw_panel)))
+                                       initial_cash=float(initial_cash), max_positions=max(1, len(raw_panel)),
+                                       allocation_mode="equal_weight_strict",
+                                       equal_weight_targets=len({o["code"] for o in orders}))
     return res
 
 
@@ -161,17 +164,27 @@ def _paired_trade_eval(path_orders, matched_orders, idx, corp_actions, cfg, noti
         if shares <= 0:
             continue
         buy = float(F_buy(shares, entry, cfg))
-        rp = portfolio.resolve_order_exit(po, idx, corp_actions, cfg)
-        rm = portfolio.resolve_order_exit(mo, idx, corp_actions, cfg)
+        # P0-02：由成交模拟按公司行为返回调整后实际卖出股数（送股/转股后取整），配对不再用原始 shares
+        rp = portfolio.resolve_order_exit(po, idx, corp_actions, cfg, shares=shares)
+        rm = portfolio.resolve_order_exit(mo, idx, corp_actions, cfg, shares=shares)
         if rp.get("status") != "FILLED" or rm.get("status") != "FILLED":
             continue    # 配对数量一致：仅计双方都 FILLED
-        sp = float(F_sell(shares, rp["exit_price"], cfg))
-        sm = float(F_sell(shares, rm["exit_price"], cfg))
+        ex_p = rp.get("exit_shares")
+        ex_m = rm.get("exit_shares")
+        if ex_p is None:
+            ex_p = int(round(shares * float(rp.get("corp_mult", 1.0))))
+        if ex_m is None:
+            ex_m = int(round(shares * float(rm.get("corp_mult", 1.0))))
+        sp = float(F_sell(ex_p, rp["exit_price"], cfg))
+        sm = float(F_sell(ex_m, rm["exit_price"], cfg))
+        # 现金分红按原始持股数（dividend_per_share 已含各除权日按当时股数累计的每股税后分红）
         divp = rp.get("dividend_per_share", 0.0) * shares
         divm = rm.get("dividend_per_share", 0.0) * shares
         nr_p = (sp - buy + divp) / buy
         nr_m = (sm - buy + divm) / buy
         pairs.append({"sample_id": po["sample_id"], "entry": entry, "shares": shares,
+                      "exit_shares_path": int(ex_p), "exit_shares_hold": int(ex_m),
+                      "corp_mult_path": rp.get("corp_mult"), "corp_mult_hold": rm.get("corp_mult"),
                       "path_net_return": nr_p, "hold_net_return": nr_m, "diff": nr_p - nr_m,
                       "path_exit_reason": rp["exit_reason"], "path_hold_days": rp["hold_days"],
                       "hold_hold_days": rm["hold_days"]})
@@ -321,7 +334,8 @@ def run_research_v2(codes, horizons=core.HORIZONS, mc_sims: int = 800, pred_n_da
         for cash in cash_scenarios:
             pres = _passive_buy_and_hold(raw_panel, corp_actions, cfg, float(cash), buy_date, end_date)
             passive_benchmark[f"cash={int(cash)}"] = {
-                "metrics": pres["metrics"], "buy_date": buy_date, "end_date": end_date,
+                "metrics": pres["metrics"], "allocation": pres.get("allocation"),
+                "buy_date": buy_date, "end_date": end_date,
                 "n_universe": len(raw_panel), "cash_scenario": cash,
                 "note": "真正被动：研究起点等权建仓全部可执行股票，持有至期末；真实成本+公司行为+MTM"}
 
@@ -464,9 +478,13 @@ def build_summary_v2(report: dict) -> dict:
         out["qPaired_stoploss_single_trade"][f"T+{h}"] = report.get("paired_eval", {}).get(f"T+{h}", {})
         # Q-Passive 真正被动买入持有
         pb = report.get("passive_benchmark", {}).get("cash=30000", {})
+        _pa = pb.get("allocation", {}) or {}
         out["qPassive_buy_hold"][f"T+{h}"] = {
             "passive_buy_hold_return": (pb.get("metrics", {}) or {}).get("cumulative_return"),
             "passive_max_drawdown_pct": (pb.get("metrics", {}) or {}).get("max_drawdown_pct"),
+            "allocation_status": _pa.get("allocation_status"),
+            "n_built": _pa.get("n_built"), "n_target": _pa.get("n_target"),
+            "uninvested_cash": _pa.get("uninvested_cash"),
             "note": "真正被动：研究起点等权建仓全部可执行股票、持有至期末"}
 
     n_ok = sum(1 for v in report["data_quality"].values() if v.get("raw_ok"))
