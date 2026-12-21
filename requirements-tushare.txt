@@ -1,0 +1,7 @@
+# Increment 19 · Tushare 可选补充数据源（默认不安装，不并入主 requirements.txt）
+# 仅当需要 Tushare 作「公司行为(dividend) / 复权因子(adj_factor) 第二来源交叉核验」时安装：
+#   .venv/bin/pip install -r requirements-tushare.txt
+# 需 Tushare 账号 token（.env 的 TUSHARE_TOKEN）与相应积分。
+# ⚠️ 免费/低积分 token 频次严格（实测 adj_factor ≈ 1 次/分钟）；仅供小样本补充核验，不宜作批量主数据源。
+# 实测版本（2026-12-21，Python 3.11 / arm64）：见安装时 pip 解析；tushare 1.x
+tushare>=1.4.6
