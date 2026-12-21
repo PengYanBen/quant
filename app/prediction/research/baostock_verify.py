@@ -93,13 +93,21 @@ def verify_adjust_relation(df_raw: pd.DataFrame, df_qfq: pd.DataFrame, df_hfq: p
 
 
 def verify_corp_actions(af_df, div_df, window=None, tol_days=5) -> dict:
-    """公司行为验证：adjust_factor 除权除息日 vs dividend dividOperateDate 交叉核对（限研究窗口）。
-    - 精确匹配 + 容差匹配(±tol_days，同一事件日期漂移) 均算命中；
-    - only_in_af 仅保留「超出容差、无对应分红事件」的孤立事件（如特别分红/配股未在 dividend 返回）；
-    - 明确「报告年度 != 实际除权除息日」。"""
+    """公司行为验证（严格一对一；Increment 19.2 P0 修复）。
+
+    - 每个 adjust_factor 事件最多匹配一个 dividend 事件；每个 dividend 事件最多匹配一个。
+    - 精确日期优先；精确候选 >1 -> ambiguous（不随意选择第一条）。
+    - ±tol_days 容差仅在候选**唯一**且未被占用时采纳；>1 候选 -> ambiguous；不因「日期接近」直接认定同一事件。
+    - 已用 dividend 事件不再复用（杜绝多个 adjust_factor 复用同一 dividend 而误判 VERIFIED）。
+    - VERIFIED 仅当：所有 af 均独立唯一匹配、所有 div 均被解释、无重复日期、无 ambiguous、且至少一个匹配。
+    - 无法唯一匹配 -> UNVERIFIED 并保留详细原因。
+    - 字段兼容：保留 matched_exact/matched_within_tol/matched_ex_dates/only_in_af/only_in_div/duplicate_af_dates；
+      新增 matched(明细)/ambiguous/duplicate_div_dates（只增不删）。
+    """
     res = {"status": UNVERIFIED, "n_af_events": 0, "n_af_total": 0, "n_div_events": 0,
-           "matched_exact": [], "matched_within_tol": [], "matched_ex_dates": [],
-           "only_in_af": [], "only_in_div": [], "duplicate_af_dates": [],
+           "matched_exact": [], "matched_within_tol": [], "matched_ex_dates": [], "matched": [],
+           "only_in_af": [], "only_in_div": [], "ambiguous": [],
+           "duplicate_af_dates": [], "duplicate_div_dates": [],
            "report_year_vs_exdate": [], "window": None, "tol_days": tol_days, "reason": None}
     if af_df is None or len(af_df) == 0:
         res["reason"] = "无复权因子记录"
@@ -111,41 +119,64 @@ def verify_corp_actions(af_df, div_df, window=None, tol_days=5) -> dict:
         s = pd.Timestamp(window[0]); e = pd.Timestamp(window[1])
         af = af[(af["dividOperateDate"] >= s) & (af["dividOperateDate"] <= e)]
         res["window"] = [str(s.date()), str(e.date())]
-    af_dates = [pd.Timestamp(x) for x in af["dividOperateDate"].dropna().tolist()]
+    af_dates = sorted(pd.Timestamp(x) for x in af["dividOperateDate"].dropna().tolist())
     res["n_af_events"] = len(af_dates)
     from collections import Counter
-    af_str = [str(x.date()) for x in af_dates]
-    res["duplicate_af_dates"] = [d for d, c in Counter(af_str).items() if c > 1]
+    res["duplicate_af_dates"] = sorted([d for d, c in Counter(str(x.date()) for x in af_dates).items() if c > 1])
     div_dates = []
     if div_df is not None and len(div_df) and "dividOperateDate" in div_df.columns:
         for x in div_df["dividOperateDate"].tolist():
             s2 = str(x).strip()
-            if s2 and s2.lower() not in ("nan", "nat", "none", ""):
-                try:
-                    dd = pd.Timestamp(s2)
-                    if window is not None and not (pd.Timestamp(window[0]) <= dd <= pd.Timestamp(window[1])):
-                        continue
-                    div_dates.append(dd)
-                except Exception:
-                    pass
+            if not s2 or s2.lower() in ("nan", "nat", "none", ""):
+                continue
+            try:
+                dd = pd.Timestamp(s2)
+            except Exception:
+                continue
+            if window is not None and not (pd.Timestamp(window[0]) <= dd <= pd.Timestamp(window[1])):
+                continue
+            div_dates.append(dd)
+    div_dates.sort()
     res["n_div_events"] = len(div_dates)
-    used_div = set(); matched_exact = []; matched_tol = []; only_af = []
-    for a2 in af_dates:
-        exact = [d for d in div_dates if d == a2]
-        if exact:
-            matched_exact.append(str(a2.date())); used_div.add(exact[0]); continue
-        near = [d for d in div_dates if abs((d - a2).days) <= int(tol_days)]
-        if near:
-            d0 = near[0]; matched_tol.append({"af": str(a2.date()), "div": str(d0.date()), "days": int((a2 - d0).days)})
-            used_div.add(d0)
-        else:
-            only_af.append(str(a2.date()))
-    only_div = [str(d.date()) for d in div_dates if d not in used_div]
-    res["matched_exact"] = sorted(matched_exact)
-    res["matched_within_tol"] = sorted(matched_tol, key=lambda z: z["af"])
-    res["matched_ex_dates"] = sorted(set(matched_exact) | {m["af"] for m in matched_tol})
-    res["only_in_af"] = sorted(only_af)
-    res["only_in_div"] = sorted(only_div)
+    res["duplicate_div_dates"] = sorted([d for d, c in Counter(str(x.date()) for x in div_dates).items() if c > 1])
+    used_div = set()
+    assigned_af = set()
+    matched = []
+    # Phase 1：精确日期（唯一候选才匹配；>1 候选 -> ambiguous）
+    for ai, a in enumerate(af_dates):
+        exact = [di for di, d in enumerate(div_dates) if d == a and di not in used_div]
+        if len(exact) == 1:
+            di = exact[0]; used_div.add(di); assigned_af.add(ai)
+            matched.append({"af_date": str(a.date()), "div_date": str(div_dates[di].date()),
+                            "date_diff_days": 0, "method": "exact"})
+        elif len(exact) > 1:
+            res["ambiguous"].append({"af_date": str(a.date()),
+                                     "candidates": [str(div_dates[di].date()) for di in exact],
+                                     "reason": "multiple_exact_candidates"})
+    # Phase 2：容差（唯一候选才匹配；>1 -> ambiguous；不因接近直接认定）
+    if tol_days and int(tol_days) > 0:
+        for ai, a in enumerate(af_dates):
+            if ai in assigned_af:
+                continue
+            near = [di for di, d in enumerate(div_dates)
+                    if di not in used_div and d != a and abs((d - a).days) <= int(tol_days)]
+            if len(near) == 1:
+                di = near[0]; used_div.add(di); assigned_af.add(ai)
+                matched.append({"af_date": str(a.date()), "div_date": str(div_dates[di].date()),
+                                "date_diff_days": int((div_dates[di] - a).days), "method": "tolerance"})
+            elif len(near) > 1:
+                res["ambiguous"].append({"af_date": str(a.date()),
+                                         "candidates": [str(div_dates[di].date()) for di in near],
+                                         "reason": "multiple_tolerance_candidates"})
+    amb_af = {amb["af_date"] for amb in res["ambiguous"]}
+    res["matched"] = matched
+    res["matched_exact"] = sorted(m["af_date"] for m in matched if m["method"] == "exact")
+    res["matched_within_tol"] = sorted([{"af": m["af_date"], "div": m["div_date"], "days": m["date_diff_days"]}
+                                        for m in matched if m["method"] == "tolerance"], key=lambda z: z["af"])
+    res["matched_ex_dates"] = sorted(m["af_date"] for m in matched)
+    res["only_in_af"] = sorted(str(a.date()) for ai, a in enumerate(af_dates)
+                               if ai not in assigned_af and str(a.date()) not in amb_af)
+    res["only_in_div"] = sorted(str(div_dates[di].date()) for di in range(len(div_dates)) if di not in used_div)
     if div_df is not None and "_report_year" in getattr(div_df, "columns", []):
         for _, row in div_df.iterrows():
             op = str(row.get("dividOperateDate") or "").strip()
@@ -155,16 +186,28 @@ def verify_corp_actions(af_df, div_df, window=None, tol_days=5) -> dict:
                         "dividOperateDate": str(pd.Timestamp(op).date())})
                 except Exception:
                     pass
-    ok = (len(af_dates) > 0 and len(res["duplicate_af_dates"]) == 0 and len(only_af) == 0
-          and len(only_div) == 0 and (len(matched_exact) + len(matched_tol)) > 0)
-    if ok:
+    reasons = []
+    if res["duplicate_af_dates"]:
+        reasons.append("重复adjust_factor日期:%s" % ",".join(res["duplicate_af_dates"]))
+    if res["duplicate_div_dates"]:
+        reasons.append("重复dividend日期:%s" % ",".join(res["duplicate_div_dates"]))
+    if res["ambiguous"]:
+        reasons.append("匹配歧义%d处" % len(res["ambiguous"]))
+    if res["only_in_af"]:
+        reasons.append("未匹配adjust_factor事件%s" % ",".join(res["only_in_af"][:8]))
+    if res["only_in_div"]:
+        reasons.append("未解释dividend事件%s" % ",".join(res["only_in_div"][:8]))
+    if not af_dates:
+        reasons.append("窗口内无adjust_factor事件")
+    if not matched:
+        reasons.append("无任何匹配")
+    if not reasons:
         res["status"] = VERIFIED
-        res["note"] = ("窗口内 adjust_factor 与分红送转事件全部对应（精确 %d + 容差 %d, tol≤%dd）"
-                       % (len(matched_exact), len(matched_tol), int(tol_days)))
+        res["note"] = ("窗口内 adjust_factor 与 dividend 严格一对一匹配（精确%d + 容差%d）"
+                       % (len(res["matched_exact"]), len(res["matched_within_tol"])))
     else:
-        res["reason"] = ("公司行为未通过：dup=%d, exact=%d, tol=%d, only_in_af=%d%s, only_in_div=%d"
-                         % (len(res["duplicate_af_dates"]), len(matched_exact), len(matched_tol),
-                            len(only_af), ("(" + ",".join(sorted(only_af)) + ")" if only_af else ""), len(only_div)))
+        res["status"] = UNVERIFIED
+        res["reason"] = "公司行为未通过：" + "；".join(reasons)
     return res
 
 
@@ -384,7 +427,10 @@ def supplement_corp_with_tushare(code, af_df, baostock_div_df, window, *, use_tu
         pass
 
     b_div_events = T.baostock_div_df_to_events(baostock_div_df, window=window)
-    gap = list(bres.get("only_in_af", []))
+    _amb = bres.get("ambiguous", []) or []
+    gap = sorted(set(bres.get("only_in_af", [])) | {a.get("af_date") for a in _amb if a.get("af_date")})
+    if _amb:
+        rep["blocking_reasons"].append("Baostock 公司行为存在匹配歧义 %d 处(ambiguous)，不得放行" % len(_amb))
     bstat = "baostock_field_verified" if bres.get("status") == VERIFIED else "baostock_partial_evidence"
     for e in b_div_events:
         rep["evidence"].append(_ev_evidence("baostock", code, e, bstat, "baostock_adjust_factor<->dividend",
