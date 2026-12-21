@@ -8,6 +8,12 @@ import pytest
 
 from app.prediction.research import tushare_source as T
 
+@pytest.fixture(autouse=True)
+def _hermetic_token(monkeypatch):
+    """测试全程隔离真实 .env/token：默认 dummy token，避免依赖本机 .env（CI 无 .env 时会报错）。"""
+    monkeypatch.setattr(T, "get_token", lambda: "dummy-token")
+
+
 
 class FakePro:
     def __init__(self, fail_times=0):
