@@ -334,3 +334,139 @@ def _inner(sess, rep, code, start, end, coverage_min):
         rep["blocking_reasons"].append("corporate_actions:" + str(rep["corporate_actions"].get("reason")))
     if rep["verified_raw"].get("status") != VERIFIED_RAW:
         rep["blocking_reasons"].append("verified_raw:" + str(rep["verified_raw"].get("reason")))
+
+
+# ============================ Increment 19.1：公司行为补充核验入口（Tushare 第二来源，RESEARCH） ============================
+PARTIAL = "PARTIAL"   # 补充核验中间态：部分补充/未完全核实；**不得进入 CORP_VERIFIED 门禁**
+
+
+def _ev_evidence(source, code, ev, match_status, match_method, reason, matched=None, fetched_at=None, data_version=None):
+    """单事件可追溯证据结构（字段不适用则留空，绝不填造）。"""
+    ev = ev or {}
+    d = {"source": source, "stock_code": str(code),
+         "event_date": ev.get("event_date"), "event_type": ev.get("event_type"),
+         "cash_div": ev.get("cash_div"), "stk_div": ev.get("stk_div"),
+         "stk_bo_rate": ev.get("stk_bo_rate"), "stk_co_rate": ev.get("stk_co_rate"),
+         "match_status": match_status, "match_method": match_method,
+         "source_record": ev.get("source_record"),
+         "fetched_at": fetched_at, "data_version": data_version, "verification_reason": reason}
+    if matched is not None:
+        d["matched_with"] = {"source": matched.get("source"), "event_date": matched.get("event_date"),
+                             "event_type": matched.get("event_type")}
+    return d
+
+
+def supplement_corp_with_tushare(code, af_df, baostock_div_df, window, *, use_tushare=True,
+                                 ts_div_df=None, ts_fetch=None, tol_days=0, field_tol=0.02):
+    """公司行为补充核验入口（RESEARCH）。
+
+    - Baostock 原始验证先执行并**原样保留**（baostock_original）；
+    - 仅当 Baostock 未通过且有明确 only_in_af 缺口时，才**按需**请求 Tushare 作为第二来源证据；
+    - 合并结果保留双方原始数据（baostock_original / tushare_events），不覆盖/不伪造/不冒充；
+    - **不因 Tushare 调用成功而自动提升状态**：只剩 Baostock 无法交叉核对字段时，最高仅 PARTIAL；
+    - PARTIAL / UNVERIFIED 一律 can_enter_corp_gate=False；
+    - 每个公司行为事件产出可追溯 evidence（source/date/type/cash/stock/match/reason/data_version）。
+    """
+    from . import tushare_source as T
+    rep = {"code": str(code), "window": [str(window[0]), str(window[1])],
+           "tags": ["RESEARCH", "HISTORICAL_REPLAY"], "writes_production": False, "oos_eligible": False,
+           "baostock_original": None, "tushare_status": None, "tushare_events": None,
+           "supplement_match": None, "final_status": UNVERIFIED, "can_enter_corp_gate": False,
+           "evidence": [], "blocking_reasons": [], "tushare_used": False,
+           "data_version": {"baostock": None, "tushare": None}}
+
+    bres = verify_corp_actions(af_df, baostock_div_df, window=(window[0], window[1]))
+    rep["baostock_original"] = bres
+    try:
+        from . import baostock_source as B
+        rep["data_version"]["baostock"] = B.baostock_version()
+    except Exception:
+        pass
+
+    b_div_events = T.baostock_div_df_to_events(baostock_div_df, window=window)
+    gap = list(bres.get("only_in_af", []))
+    bstat = "baostock_field_verified" if bres.get("status") == VERIFIED else "baostock_partial_evidence"
+    for e in b_div_events:
+        rep["evidence"].append(_ev_evidence("baostock", code, e, bstat, "baostock_adjust_factor<->dividend",
+                                            "Baostock 内部 adjust_factor 与 dividend 对齐",
+                                            data_version=rep["data_version"]["baostock"]))
+
+    if bres.get("status") == VERIFIED:
+        rep["final_status"] = VERIFIED
+        rep["can_enter_corp_gate"] = True
+        return rep
+
+    if not gap:
+        rep["final_status"] = PARTIAL if bres.get("matched_ex_dates") else UNVERIFIED
+        rep["blocking_reasons"].append("Baostock 公司行为未通过但无明确 only_in_af 缺口；不自动放行")
+        return rep
+
+    if not use_tushare:
+        rep["final_status"] = PARTIAL
+        rep["blocking_reasons"].append("Tushare 未启用；gap=%d 未补充 -> PARTIAL" % len(gap))
+        for d in gap:
+            rep["evidence"].append(_ev_evidence("baostock", code, {"event_date": d, "event_type": "unknown"},
+                                                "unmatched", None, "Tushare 未启用，gap 未验证"))
+        return rep
+
+    rep["tushare_used"] = True
+    try:
+        if ts_div_df is None:
+            ts_div_df = ts_fetch(code) if ts_fetch is not None else T.fetch_dividend(code)
+        rep["data_version"]["tushare"] = T.tushare_version()
+        rep["tushare_status"] = "OK"
+    except T.TushareRateLimit as e:
+        rep["tushare_status"] = "RATE_LIMITED"
+        rep["blocking_reasons"].append("tushare_rate_limited: %s" % str(e)[:120])
+        rep["final_status"] = PARTIAL if bres.get("matched_ex_dates") else UNVERIFIED
+        for d in gap:
+            rep["evidence"].append(_ev_evidence("baostock", code, {"event_date": d, "event_type": "unknown"},
+                                                "unmatched", None, "Tushare 限流，未取到补充证据(BLOCKED)"))
+        return rep
+    except T.TushareAuthError as e:
+        rep["tushare_status"] = "AUTH_ERROR"
+        rep["blocking_reasons"].append("tushare_auth: %s" % str(e)[:100])
+        rep["final_status"] = UNVERIFIED
+        return rep
+    except Exception as e:  # noqa: BLE001
+        rep["tushare_status"] = "ERROR:%s" % type(e).__name__
+        rep["blocking_reasons"].append("tushare_error: %s" % str(e)[:120])
+        rep["final_status"] = UNVERIFIED
+        return rep
+
+    ts_events = T.normalize_tushare_dividend_events(ts_div_df, window=window)
+    rep["tushare_events"] = ts_events
+    af_gap_events = [{"source": "baostock", "event_date": d, "event_type": "unknown",
+                      "cash_div": None, "stk_div": None, "stk_bo_rate": None, "stk_co_rate": None,
+                      "source_record": {"dividOperateDate": d}} for d in gap]
+    m = T.strict_match_events(af_gap_events, ts_events, tol_days=tol_days, field_tol=field_tol)
+    rep["supplement_match"] = m
+    for mt in m["matched"]:
+        rep["evidence"].append(_ev_evidence("baostock", code, mt["baostock"], "supplemented_by_tushare",
+                                            mt["match_method"],
+                                            "Tushare 提供该日第二来源事件(cash/stock 见 tushare)；baostock af 无 cash/stock 字段 -> 仅日期佐证，PARTIAL",
+                                            matched=mt["tushare"], data_version=rep["data_version"]["tushare"]))
+    for u in m["unmatched_baostock"]:
+        rep["evidence"].append(_ev_evidence("baostock", code, u, "unmatched", None, "Tushare 无对应事件"))
+    for a in m["ambiguous"]:
+        rep["evidence"].append(_ev_evidence("baostock", code, a["baostock"], "ambiguous", None,
+                                            "候选歧义: %s" % a.get("reason")))
+    for c in m["conflicts"]:
+        rep["evidence"].append(_ev_evidence("baostock", code, c["baostock"], "conflict", None,
+                                            "冲突: %s" % c.get("reason")))
+    for te in ts_events:
+        rep["evidence"].append(_ev_evidence("tushare", code, te, "tushare_raw_event", "tushare_dividend",
+                                            "Tushare 原始事件(实施)", data_version=rep["data_version"]["tushare"]))
+
+    n_gap, n_sup = len(af_gap_events), len(m["matched"])
+    if n_gap > 0 and n_sup == n_gap and not m["conflicts"] and not m["ambiguous"]:
+        rep["final_status"] = PARTIAL
+        rep["blocking_reasons"].append("gap 全部由 Tushare 第二来源日期精确覆盖，但 Baostock af 无 cash/stock 字段可交叉核对 -> PARTIAL（不进入 CORP_VERIFIED）")
+    elif n_sup > 0:
+        rep["final_status"] = PARTIAL
+        rep["blocking_reasons"].append("部分补充: %d/%d gap 事件被 Tushare 匹配" % (n_sup, n_gap))
+    else:
+        rep["final_status"] = UNVERIFIED
+        rep["blocking_reasons"].append("Tushare 未能匹配任何 gap 事件")
+    rep["can_enter_corp_gate"] = False
+    return rep
