@@ -661,12 +661,25 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
     present = set(str(k[0]) for k in grouped.keys())
     for rm in REQUIRED_MODELS:
         if rm not in present:
-            models.append({"model_name": rm, "model_version": None, "artifact_id": None,
-                           "source": "prediction_event", "status": "NO_PREDICTION", "feature_version": None,
-                           "horizons": {l: {"status": "NO_PREDICTION", "horizon_days": h, "quantiles": None,
+            # INC27: 无事件时区分「无生产制品」与「有制品但无前向预测事件」（NO_PRODUCTION_ARTIFACT / NO_PREDICTION）
+            _art = None
+            try:
+                from ..models import artifact_registry as _ar
+                _art = _ar.find_artifact_by_model(rm, purpose="production")
+            except Exception:
+                _art = None
+            if _art:
+                _st = "NO_PREDICTION"; _rsn = "有生产制品但无该模型真实预测事件"
+                _mv = _art.get("model_version"); _aid = _art.get("artifact_id")
+            else:
+                _st = "NO_PRODUCTION_ARTIFACT"; _rsn = "无生产模型制品（需先训练并登记生产制品）"
+                _mv = None; _aid = None
+            models.append({"model_name": rm, "model_version": _mv, "artifact_id": _aid,
+                           "source": "prediction_event", "status": _st, "feature_version": None,
+                           "horizons": {l: {"status": _st, "horizon_days": h, "quantiles": None,
                                             "buy": None, "sell": None, "capital_pnls": [], "risk": None,
-                                            "reason": "无该模型真实预测事件"} for l, h in HORIZONS},
-                           "oos": {"status": "NO_PREDICTION", "sample_count": 0},
+                                            "reason": _rsn} for l, h in HORIZONS},
+                           "oos": {"status": _st, "sample_count": 0},
                            "calibration": {"status": "nominal_uncalibrated"}, "decision_basis": "none"})
 
     # P1-01(26.3)：按 horizon 独立采纳模型（每个周期只与同周期指标比较，绝不跨周期混合指标）

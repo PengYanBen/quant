@@ -87,6 +87,21 @@
     h += kv("预计净收益率(P50)", pct(o.expected_net_return), signCls(o.expected_net_return));
     h += kv("潜在亏损率", o.potential_loss_rate != null ? pct(o.potential_loss_rate) : "-", "p-down");
     h += '</div><div class="pc-note">' + esc(o.note || "") + '　<a class="dc-link" onclick="dcShowTrace(null)">查看总计算依据 ›</a></div></div>';
+    if ((o.decision_status || "") === "NO_VALID_MODEL_DECISION") {
+      var _px = (q.current_price != null) ? Number(q.current_price) : null;
+      var _lotCost = (_px != null) ? _px * 100 : null;
+      var _cap = (o.capital != null) ? Number(o.capital) : null;
+      var _msg = '<div class="dc-banner" style="background:rgba(239,68,68,.08);border-color:rgba(239,68,68,.4);margin-top:8px">'
+        + '<b>本次无可执行交易计划（NO_VALID_MODEL_DECISION）。</b>统计基线已产出各周期名义价格分布（P10–P90，见下方 B 区各周期），但未生成买卖计划。';
+      if (_lotCost != null && _cap != null) {
+        _msg += '该股一手(100股)约需 <b>¥' + money(_lotCost) + '</b>，当前资金 <b>¥' + money(_cap) + '</b>'
+          + (_cap < _lotCost ? '，<b>不足以买入一手</b> → 请在顶部下拉中选择 ≥ ¥' + money(_lotCost) + ' 的资金档位，或改选低价标的。' : '。');
+      }
+      var _bl = (p.evidence && p.evidence.block_reasons) || [];
+      if (_bl.length) _msg += '<br><span class="tiny muted">证据/阻断：' + esc(_bl.join('；')) + '</span>';
+      _msg += '</div>';
+      h += _msg;
+    }
     return h;
   }
   function statusCls(s) { if (!s) return "b-mut"; if (s === "READY") return "b-ok"; if (s === "ESTIMATE_ONLY" || s === "NA") return "b-warn"; return "b-err"; }
@@ -179,7 +194,7 @@
     models.forEach(function (m) {
       const oos = m.oos || {};
       h += '<tr><td>' + esc(m.model_name) + '</td><td>' + esc(m.model_version || "-") + '</td><td class="tiny">' + esc(m.source) + '</td><td>' +
-        badge(m.status, m.status === "OK" ? "b-ok" : (m.status === "NO_PREDICTION" ? "b-mut" : "b-warn")) + '</td>' +
+        badge(m.status, m.status === "OK" ? "b-ok" : ((m.status === "NO_PREDICTION" || m.status === "NO_PRODUCTION_ARTIFACT") ? "b-mut" : "b-warn")) + '</td>' +
         '<td class="num">' + cellP50(m, "T+1") + '</td><td class="num">' + cellP50(m, "T+3") + '</td><td class="num">' + cellP50(m, "T+5") + '</td>' +
         '<td class="num">' + cellNR(m, "T+1") + '</td><td class="tiny">' + esc(oos.status || "-") + '</td></tr>';
     });
