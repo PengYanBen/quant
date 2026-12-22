@@ -147,6 +147,19 @@ def init_phase1_tables() -> None:
         c.execute("CREATE INDEX IF NOT EXISTS idx_fs_sym_date ON feature_snapshots(symbol, anchor_date)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_mhl_sym_date ON multi_horizon_labels(symbol, anchor_date)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_mhl_status ON multi_horizon_labels(label_status, horizon)")
+
+        # ===== Increment 24: FORWARD_CAPTURE 独立通道 最小字段/表（向后兼容，不删旧列）=====
+        _ensure_columns(c, "multitarget_labels", [
+            ("label_availability_source", "TEXT"),
+            ("label_matured_at", "TEXT"),
+            ("prediction_event_id", "TEXT"),
+        ])
+        c.execute("""CREATE TABLE IF NOT EXISTS collector_activation(
+            activation_id TEXT PRIMARY KEY, activation_at_utc TEXT NOT NULL, source_tz TEXT NOT NULL,
+            activation_at_raw TEXT NOT NULL, process_token TEXT, host TEXT, created REAL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS forward_oos_audit(
+            audit_id TEXT PRIMARY KEY, prediction_event_id TEXT, label_id TEXT, status TEXT,
+            reasons_json TEXT, checks_json TEXT, evidence_mode TEXT, created REAL)""")
     _inited[0] = True
 
 
@@ -843,7 +856,8 @@ MTL_COLS = ["label_id", "symbol", "anchor_date", "horizon", "target_date", "anch
             "reference_return_from_anchor_close", "executable_return_from_next_open",
             "entry_price", "exit_price", "holding_days", "transaction_cost",
             "executable_return", "stop_loss_triggered", "take_profit_triggered",
-            "path_max_return_from_entry", "path_min_return_from_entry", "calculation_rule_version"]
+            "path_max_return_from_entry", "path_min_return_from_entry", "calculation_rule_version",
+            "label_availability_source", "label_matured_at", "prediction_event_id"]
 
 
 def save_multitarget_labels(labels) -> dict:
@@ -877,7 +891,8 @@ def save_multitarget_labels(labels) -> dict:
                      (None if l.get("stop_loss_triggered") is None else int(bool(l.get("stop_loss_triggered")))),
                      (None if l.get("take_profit_triggered") is None else int(bool(l.get("take_profit_triggered")))),
                      l.get("path_max_return_from_entry"), l.get("path_min_return_from_entry"),
-                     l.get("calculation_rule_version")))
+                     l.get("calculation_rule_version"),
+                     l.get("label_availability_source"), l.get("label_matured_at"), l.get("prediction_event_id")))
                 if cur.rowcount == 1:
                     counts["inserted_count"] += 1
                 else:
@@ -1057,3 +1072,79 @@ def verify_local_capture_evidence(evidence_id) -> dict:
         c.execute("UPDATE local_capture_evidence SET verification_status=?, verified_at=? WHERE evidence_id=?",
                   (status, (_tu.now_iso() if ok else None), evidence_id))
     return {"ok": ok, "reasons": reasons, "verification_status": status}
+
+
+# ================= Increment 24: FORWARD_CAPTURE 支撑（append-only 审计 + 激活时间 + 标签证据） =================
+def record_collector_activation(source_tz="Asia/Shanghai", process_token=None, host=None) -> dict:
+    """幂等记录 Collector 首次启用时间（machine-level 一次写入，不覆盖历史）。"""
+    _ensure()
+    from . import timeutil as _tu
+    import datetime as _dt
+    with _lock, _conn() as c:
+        row = c.execute("SELECT activation_at_utc, activation_at_raw, source_tz FROM collector_activation "
+                        "ORDER BY created ASC LIMIT 1").fetchone()
+        if row:
+            return {"activation_at_utc": row[0], "activation_at_raw": row[1], "source_tz": row[2], "created_now": False}
+        now = _tu.now()
+        raw = now.isoformat()
+        utc = now.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        aid = "ca-" + _det_id(["collector_activation", utc, host or "", process_token or ""])
+        c.execute("INSERT OR IGNORE INTO collector_activation(activation_id,activation_at_utc,source_tz,"
+                  "activation_at_raw,process_token,host,created) VALUES(?,?,?,?,?,?,?)",
+                  (aid, utc, source_tz, raw, process_token, host, time.time()))
+    return {"activation_at_utc": utc, "activation_at_raw": raw, "source_tz": source_tz, "created_now": True}
+
+
+def get_collector_activation():
+    """返回最早一次 collector 激活记录（dict）或 None。"""
+    _ensure()
+    with _lock, _conn() as c:
+        row = c.execute("SELECT activation_id,activation_at_utc,source_tz,activation_at_raw,created "
+                        "FROM collector_activation ORDER BY created ASC LIMIT 1").fetchone()
+    if not row:
+        return None
+    return dict(zip(["activation_id", "activation_at_utc", "source_tz", "activation_at_raw", "created"], row))
+
+
+def save_forward_oos_audit(rec: dict) -> str:
+    """append-only 审计（每次判定追加一行，绝不覆盖历史）。"""
+    _ensure()
+    import uuid as _uuid
+    audit_id = rec.get("audit_id") or ("fa-" + _uuid.uuid4().hex[:16])
+    with _lock, _conn() as c:
+        c.execute("INSERT INTO forward_oos_audit(audit_id,prediction_event_id,label_id,status,"
+                  "reasons_json,checks_json,evidence_mode,created) VALUES(?,?,?,?,?,?,?,?)",
+                  (audit_id, rec.get("prediction_event_id"), rec.get("label_id"), rec.get("status"),
+                   json.dumps(rec.get("reasons") or [], ensure_ascii=False, default=str),
+                   json.dumps(rec.get("checks") or {}, ensure_ascii=False, default=str),
+                   rec.get("evidence_mode"), time.time()))
+    return audit_id
+
+
+def list_forward_oos_audit(prediction_event_id=None, label_id=None, limit=200) -> list:
+    _ensure()
+    where, args = [], []
+    if prediction_event_id:
+        where.append("prediction_event_id=?"); args.append(prediction_event_id)
+    if label_id:
+        where.append("label_id=?"); args.append(label_id)
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT audit_id,prediction_event_id,label_id,status,reasons_json,checks_json,"
+                         "evidence_mode,created FROM forward_oos_audit" + wsql +
+                         " ORDER BY created DESC LIMIT ?", args + [int(limit)]).fetchall()
+    cols = ["audit_id", "prediction_event_id", "label_id", "status", "reasons_json", "checks_json", "evidence_mode", "created"]
+    return [dict(zip(cols, r)) for r in rows]
+
+
+def set_label_forward_evidence(label_id, *, label_availability_source, label_matured_at,
+                               local_capture_evidence_id=None, prediction_event_id=None) -> bool:
+    """为已存在的前向标签补写采集证据字段（只改这几列）。"""
+    _ensure()
+    with _lock, _conn() as c:
+        cur = c.execute(
+            "UPDATE multitarget_labels SET label_availability_source=?, label_matured_at=?, "
+            "local_capture_evidence_id=COALESCE(?, local_capture_evidence_id), "
+            "prediction_event_id=COALESCE(?, prediction_event_id) WHERE label_id=?",
+            (label_availability_source, label_matured_at, local_capture_evidence_id, prediction_event_id, label_id))
+        return cur.rowcount > 0

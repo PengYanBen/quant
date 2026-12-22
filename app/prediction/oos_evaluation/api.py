@@ -85,3 +85,36 @@ def oos_calibration(model_name: str = None, horizon: str = None, limit: int = 10
         return JSONResponse({"evidence": cal_store.list_evidence(model_name=model_name, horizon=horizon, limit=int(limit))})
     except Exception as e:  # noqa
         return JSONResponse({"evidence": [], "error": type(e).__name__}, status_code=200)
+
+
+# ===== Increment 24: FORWARD_CAPTURE 独立读取路由（只读；独立轨道，绝不进 STRICT/正式 OOS）=====
+@router.get("/oos/forward/overview")
+def oos_forward_overview():
+    from . import forward_capture_validator as fcv
+    try:
+        return JSONResponse(fcv.forward_oos_overview())
+    except Exception as e:  # noqa
+        return JSONResponse({"oos_track": "FORWARD", "error": type(e).__name__}, status_code=200)
+
+
+@router.post("/oos/forward/eligibility")
+def oos_forward_eligibility(prediction_event_id: str, label_id: str,
+                            raw_verified: bool = None, corp_verified: bool = None,
+                            fixture_mode: bool = False):
+    from . import forward_capture_validator as fcv
+    try:
+        return JSONResponse(fcv.validate_forward_oos(
+            prediction_event_id, label_id, raw_verified=raw_verified,
+            corp_verified=corp_verified, fixture_mode=bool(fixture_mode)))
+    except Exception as e:  # noqa
+        return JSONResponse({"status": "BLOCKED", "error": type(e).__name__}, status_code=200)
+
+
+@router.get("/oos/forward/audit")
+def oos_forward_audit(prediction_event_id: str = None, label_id: str = None, limit: int = 200):
+    from .. import phase1_store as ps
+    try:
+        return JSONResponse({"audit": ps.list_forward_oos_audit(
+            prediction_event_id=prediction_event_id, label_id=label_id, limit=int(limit))})
+    except Exception as e:  # noqa
+        return JSONResponse({"audit": [], "error": type(e).__name__}, status_code=200)

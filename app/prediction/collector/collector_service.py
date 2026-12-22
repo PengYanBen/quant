@@ -68,6 +68,12 @@ def run_daily_collection(symbols, trade_date=None, days=None, _provider=None,
                          retry_count=0, max_retries=0):
     """执行当日采集（逐 symbol 独立、幂等、可恢复、失败隔离）。"""
     trade_date = resolve_trade_date(trade_date)
+    # Increment 24: 记录 Collector 首次启用时间（区分历史回填 vs 前向采集；幂等）
+    try:
+        import socket as _socket
+        phase1_store.record_collector_activation(host=_socket.gethostname())
+    except Exception:  # noqa
+        pass
     fetch = _provider or provider_adapter.fetch_history
     run_id = _run_id(trade_date, retry_count)
     started = timeutil.now().timestamp()
