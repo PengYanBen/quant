@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Increment 25 — 每日真实前向采集 → 可信验证 → 预测事件(T+1/2/3) → 标签 → FORWARD OOS 资格 → 状态报告。
+
+复用现有模块（不重写 Collector/Snapshot/Label）：
+- research.baostock_source: 采集 raw/qfq/hfq/adjust_factor/dividend/calendar
+- collector.snapshot_service.observe_and_snapshot: 不可变 Data Snapshot + local_capture_evidence + Feature Snapshot
+- phase1_store.run_and_record_forward_verification: 真跑 raw/corp/adjust 验证 + content_hash 一致才写 VERIFIED
+- prediction_events.create_prediction_event: 生成 T+1/T+2/T+3 预测事件
+- label_engine.compute_multitarget_labels + phase1_store: 目标日未到 → pending（不提前成熟）
+- oos_evaluation.forward_capture_validator: FORWARD 资格（STRICT 不变，FORWARD 独立）
+
+用法：
+  PREDICTION_DB_PATH=data/forward_daily/prediction.db python scripts/forward_daily.py --symbols 600000,600036 [--end 2026-12-21]
+退出码 0；不伪造 VERIFIED/成熟标签；真实不可用如实记录 reason。
+"""
+import os, sys, json, argparse, hashlib
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pandas as pd
+from app.prediction import timeutil, phase1_store as ps, prediction_events as pe
+from app.prediction.collector import snapshot_service as SS
+from app.prediction.research import baostock_source as B
+from app.prediction import label_engine as LE
+from app.prediction.oos_evaluation import forward_capture_validator as fcv
+
+START = "2015-01-01"
+
+
+def _afv(af):
+    return ("af:" + hashlib.sha256(af.to_csv(index=False).encode()).hexdigest()[:16]) if len(af) else "af:empty"
+
+
+def _dist(qfq, code):
+    try:
+        from app.prediction.models.statistical.baseline import predict_statistical
+        from app.prediction.models import runner as RUN
+        rule, _ = RUN.build_rule(code, float(qfq["close"].iloc[-1]))
+        mc = predict_statistical(qfq, code, mc_sims=300, rule=rule)
+        return {k: mc[k] for k in ("high", "low", "close") if k in mc}
+    except Exception:
+        return None
+
+
+def run_symbol(code, end):
+    r = {"code": code}
+    try:
+        with B.BaostockSession(timeout=25.0) as sess:
+            raw = B.fetch_kline(code, START, end, "raw", session=sess)
+            qfq = B.fetch_kline(code, START, end, "qfq", session=sess)
+            hfq = B.fetch_kline(code, START, end, "hfq", session=sess)
+            af = B.fetch_adjust_factor(code, "2000-01-01", end, session=sess)
+            div = B.fetch_dividends_range(code, int(START[:4]) - 1, int(end[:4]), session=sess)
+            cal = B.fetch_trade_dates(START, end, session=sess)
+        afv = _afv(af)
+        qfq = qfq.copy(); qfq.attrs = dict(qfq.attrs or {}); qfq.attrs["adjust_factor_version"] = afv
+        data_as_of = str(pd.Timestamp(qfq["date"].iloc[-1]).date())
+        r["data_as_of"] = data_as_of
+        obs = SS.observe_and_snapshot(code, qfq, data_as_of, first_observed_at=timeutil.now_iso())
+        d = obs["data"]; f = obs["feature"]
+        r["data_snapshot_id"] = d.get("data_snapshot_id"); r["content_hash"] = (d.get("content_hash") or "")[:16]
+        r["pit_class"] = obs.get("pit_class"); r["evidence_verified"] = obs.get("evidence_verified")
+        if not (d.get("ok") and f.get("ok")):
+            r["error"] = "snapshot_failed"; return r
+        vres = ps.run_and_record_forward_verification(code, d["data_snapshot_id"], raw_df=raw, qfq_df=qfq,
+                                                      hfq_df=hfq, af_df=af, div_df=div, cal_df=cal,
+                                                      start=START, end=end)
+        r["verify_status"] = vres.get("verify_status")
+        dist = _dist(qfq, code)
+        events = []
+        for hid in ("T+1", "T+2", "T+3"):
+            try:
+                ev = pe.create_prediction_event(
+                    symbol=code, horizon=hid, prediction_started_at=f.get("feature_computed_at"),
+                    prediction_completed_at=timeutil.now_iso(), feature_available_at=f.get("feature_computed_at"),
+                    input_data_snapshot_id=d["data_snapshot_id"], feature_snapshot_id=f["feature_snapshot_id"],
+                    model_name="statistical_mc", model_version="v1", feature_version="v2",
+                    prediction_cutoff=timeutil.now_iso(), prediction_status="produced",
+                    data_fetched_at=d.get("fetched_at"), first_observed_at=d.get("first_observed_at"),
+                    data_as_of=data_as_of, vendor_published_at=None,
+                    source_record_id=obs.get("local_capture_evidence_id"),
+                    local_hash_verified=bool(obs.get("evidence_verified")), pred_distribution=dist or {},
+                    algo_metadata={"algorithm_version": "mc_v1"})
+                events.append((hid, ev["prediction_event_id"]))
+            except Exception as e:
+                events.append((hid, {"error": "%s:%s" % (type(e).__name__, str(e)[:120])}))
+        r["events"] = events
+        # 标签（T+1/2/3 目标日未到 → pending；复用 Label Engine）
+        try:
+            labs = LE.compute_multitarget_labels(code, qfq, [data_as_of],
+                                                 horizon_ids=["T+1", "T+2", "T+3"], today=timeutil.today_str())
+            ps.save_multitarget_labels(labs)
+            r["labels"] = [{"horizon": l["horizon"], "target_date": l.get("target_date"),
+                            "label_status": l["label_status"]} for l in labs]
+        except Exception as e:
+            r["labels_error"] = "%s:%s" % (type(e).__name__, str(e)[:140])
+        # FORWARD OOS 资格判定（每个真实事件 vs 对应标签）
+        verdicts = []
+        try:
+            ls = ps.list_multitarget_labels(symbol=code, limit=50)
+            lab_by_h = {}
+            for lb in ls:
+                if str(lb.get("anchor_date")) == data_as_of:
+                    lab_by_h[lb["horizon"]] = lb["label_id"]
+            for hid, ev_id in events:
+                if not isinstance(ev_id, str):
+                    continue
+                lid = lab_by_h.get(hid)
+                if not lid:
+                    verdicts.append({"horizon": hid, "status": "NO_LABEL"}); continue
+                v = fcv.validate_forward_oos(ev_id, lid)
+                verdicts.append({"horizon": hid, "status": v["status"],
+                                 "codes": sorted({x.get("code") for x in (v.get("reasons") or [])})})
+        except Exception as e:
+            verdicts.append({"error": "%s:%s" % (type(e).__name__, str(e)[:140])})
+        r["verdicts"] = verdicts
+    except Exception as e:
+        r["error"] = "%s:%s" % (type(e).__name__, str(e)[:220])
+    return r
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--symbols", default="600000,600036")
+    ap.add_argument("--end", default="2026-12-21")
+    a = ap.parse_args()
+    ps.init_phase1_tables(); pe.init_prediction_event_tables()
+    act = ps.record_collector_activation(host="forward_daily")
+    symbols = [x.strip() for x in a.symbols.split(",") if x.strip()]
+    results = [run_symbol(s, a.end) for s in symbols]
+    print(json.dumps({"activation_at": act.get("activation_at_utc"), "today": timeutil.today_str(),
+                      "end": a.end, "results": results,
+                      "forward_oos_overview": fcv.forward_oos_overview()},
+                     ensure_ascii=False, indent=2, default=str))
+
+
+if __name__ == "__main__":
+    main()
