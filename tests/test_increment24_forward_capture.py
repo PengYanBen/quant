@@ -482,3 +482,28 @@ def test_public_save_has_no_capability_param(env):
     # 凭据/能力不能经公开函数参数授予
     import inspect as _inspect
     assert "capability" not in _inspect.signature(ps.save_forward_verification_evidence).parameters
+
+
+# ================= Increment 25.1：移除模块级 capability 写入入口 回归 =================
+def test_no_module_level_capability_or_writer(env):
+    # 25.1 P0：模块不再暴露 capability 或内部写入函数（下划线不构成访问控制）
+    assert not hasattr(ps, "_TRUSTED_VERIFICATION_CAPABILITY")
+    assert not hasattr(ps, "_write_forward_verification_evidence")
+
+
+def test_module_public_attrs_cannot_forge_verified(env):
+    # 通过公开模块属性/普通存储接口，无法把调用者声明写成 VERIFIED
+    s = build(verification="none")
+    # 1) 普通存储入口：trusted_verifier_run + 全 True → 只能 UNVERIFIED
+    ps.save_forward_verification_evidence({"symbol": s["sym"], "data_snapshot_id": s["pred"]["dsid"],
+        "content_hash": s["pred_ch"], "data_version": s["pred_source_version"],
+        "rule_version": ps.FORWARD_VERIFY_RULE_VERSION, "raw_verified": True, "corp_verified": True,
+        "adjust_verified": True, "verify_status": "VERIFIED",
+        "verification_source": ps.TRUSTED_VERIFICATION_SOURCE})
+    vf = ps.get_forward_verification_evidence(data_snapshot_id=s["pred"]["dsid"], content_hash=s["pred_ch"])
+    assert vf["verify_status"] == "UNVERIFIED" and vf["verification_source"] != ps.TRUSTED_VERIFICATION_SOURCE
+    # 2) 遍历模块属性，确认不存在可写 VERIFIED 的独立内部写入入口
+    assert "capability" not in __import__("inspect").signature(ps.save_forward_verification_evidence).parameters
+    for name in dir(ps):
+        if "forward_verification" in name and name.startswith("_write"):
+            raise AssertionError("unexpected internal verification writer exposed: %s" % name)

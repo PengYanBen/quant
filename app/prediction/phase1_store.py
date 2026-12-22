@@ -1165,7 +1165,6 @@ def set_label_forward_evidence(label_id, *, label_availability_source, label_mat
 # ================= Increment 24.1/24.2: FORWARD 资格真实性（可信验证写入 + 原子资格声明 + 审计一致性）=================
 FORWARD_VERIFY_RULE_VERSION = "forward_capture_verify_v1"
 TRUSTED_VERIFICATION_SOURCE = "trusted_verifier_run"
-_TRUSTED_VERIFICATION_CAPABILITY = object()  # 私有能力令牌：不可从外部构造，仅真实验证路径持有
 
 
 def _now_iso_utc():
@@ -1177,18 +1176,12 @@ def _now_iso_utc():
         return _dt.datetime.now(_dt.timezone.utc).isoformat()
 
 
-def _write_forward_verification_evidence(rec, *, capability) -> str:
-    """内部写入（私有）：只有 capability is _TRUSTED_VERIFICATION_CAPABILITY 才可写 VERIFIED；
-    否则强制 UNVERIFIED + 布尔 False + verification_source='untrusted_caller'。"""
+def save_forward_verification_evidence(rec) -> str:
+    """公开存储入口：**只能写 UNVERIFIED**——无视调用者传入的任何 verification_source / 布尔 / verify_status。
+    VERIFIED 只能由 run_and_record_forward_verification 内部在真实验证全部通过后写入；
+    模块不再暴露任何 capability 或内部写入函数，普通存储接口/模块属性均无法伪造 VERIFIED。"""
     _ensure()
     import uuid as _uuid
-    trusted = (capability is _TRUSTED_VERIFICATION_CAPABILITY)
-    if trusted:
-        raw_v = bool(rec.get("raw_verified")); corp_v = bool(rec.get("corp_verified"))
-        adj_v = bool(rec.get("adjust_verified")); vstatus = rec.get("verify_status")
-        vsrc = rec.get("verification_source") or TRUSTED_VERIFICATION_SOURCE
-    else:
-        raw_v = corp_v = adj_v = False; vstatus = "UNVERIFIED"; vsrc = "untrusted_caller"
     vid = rec.get("verification_id") or ("fv-" + _uuid.uuid4().hex[:16])
     with _lock, _conn() as c:
         cur = c.execute(
@@ -1197,7 +1190,7 @@ def _write_forward_verification_evidence(rec, *, capability) -> str:
             "verification_source,verification_at,detail_json,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (vid, rec.get("symbol"), rec.get("data_snapshot_id"), rec.get("content_hash"),
              rec.get("data_version"), rec.get("rule_version"),
-             int(raw_v), int(corp_v), int(adj_v), vstatus, vsrc,
+             0, 0, 0, "UNVERIFIED", "untrusted_caller",
              rec.get("verification_at") or _now_iso_utc(),
              json.dumps(rec.get("detail") or {}, ensure_ascii=False, default=str), time.time()))
         if cur.rowcount == 1:
@@ -1207,13 +1200,6 @@ def _write_forward_verification_evidence(rec, *, capability) -> str:
                       (rec.get("symbol"), rec.get("data_snapshot_id"), rec.get("content_hash"),
                        rec.get("rule_version"))).fetchone()
     return r[0] if r else vid
-
-
-def save_forward_verification_evidence(rec) -> str:
-    """公开存储入口：**永远无法写 VERIFIED**——无视调用者传入的 verification_source / 布尔 / verify_status。
-    可信身份只能由内部真实验证路径（run_and_record_forward_verification，持有私有 capability）授予；
-    传入任何 verification_source（包括 trusted_verifier_run）都会被强制 UNVERIFIED / untrusted_caller。"""
-    return _write_forward_verification_evidence(rec, capability=None)
 
 
 def run_and_record_forward_verification(symbol, data_snapshot_id, *, raw_df, qfq_df, hfq_df, af_df,
@@ -1249,7 +1235,25 @@ def run_and_record_forward_verification(symbol, data_snapshot_id, *, raw_df, qfq
            "verify_status": ("VERIFIED" if all_ok else "UNVERIFIED"),
            "verification_source": TRUSTED_VERIFICATION_SOURCE, "verification_at": _now_iso_utc(),
            "detail": {"hash_match": hash_match, "adjust": adjust, "corp": corp, "raw": rawres}}
-    vid = _write_forward_verification_evidence(rec, capability=_TRUSTED_VERIFICATION_CAPABILITY)
+    import uuid as _uuid
+    vid = rec.get("verification_id") or ("fv-" + _uuid.uuid4().hex[:16])
+    with _lock, _conn() as c:
+        cur = c.execute(
+            "INSERT OR IGNORE INTO forward_verification_evidence(verification_id,symbol,data_snapshot_id,"
+            "content_hash,data_version,rule_version,raw_verified,corp_verified,adjust_verified,verify_status,"
+            "verification_source,verification_at,detail_json,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (vid, rec.get("symbol"), rec.get("data_snapshot_id"), rec.get("content_hash"),
+             rec.get("data_version"), rec.get("rule_version"),
+             int(rec.get("raw_verified")), int(rec.get("corp_verified")), int(rec.get("adjust_verified")),
+             rec.get("verify_status"), rec.get("verification_source"),
+             rec.get("verification_at") or _now_iso_utc(),
+             json.dumps(rec.get("detail") or {}, ensure_ascii=False, default=str), time.time()))
+        if cur.rowcount != 1:
+            _rr = c.execute("SELECT verification_id FROM forward_verification_evidence WHERE symbol=? AND "
+                            "data_snapshot_id=? AND content_hash=? AND rule_version=?",
+                            (rec.get("symbol"), rec.get("data_snapshot_id"), rec.get("content_hash"),
+                             rec.get("rule_version"))).fetchone()
+            vid = _rr[0] if _rr else vid
     return {"ok": all_ok, "verification_id": vid, "verify_status": rec["verify_status"],
             "raw_verified": raw_ok, "corp_verified": corp_ok, "adjust_verified": adjust_ok,
             "hash_match": hash_match}

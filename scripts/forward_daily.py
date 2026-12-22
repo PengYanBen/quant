@@ -10,17 +10,60 @@
 - oos_evaluation.forward_capture_validator: FORWARD 资格（STRICT 不变，FORWARD 独立）
 
 用法：
-  PREDICTION_DB_PATH=data/forward_daily/prediction.db python scripts/forward_daily.py --symbols 600000,600036 [--end 2026-12-21]
+  PREDICTION_DB_PATH=data/forward_daily/prediction.db python scripts/forward_daily.py --symbols 600000,600036 [--end YYYY-MM-DD]
 退出码 0；不伪造 VERIFIED/成熟标签；真实不可用如实记录 reason。
 """
-import os, sys, json, argparse, hashlib
+import os, sys, json, argparse, hashlib, datetime
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pandas as pd
 from app.prediction import timeutil, phase1_store as ps, prediction_events as pe
+from app.prediction import trading_calendar as tcal
 from app.prediction.collector import snapshot_service as SS
 from app.prediction.research import baostock_source as B
 from app.prediction import label_engine as LE
 from app.prediction.oos_evaluation import forward_capture_validator as fcv
+
+CLOSE_HOUR = int(os.getenv("FORWARD_DATA_CLOSE_HOUR", "15"))
+PUBLISH_BUFFER_MIN = int(os.getenv("FORWARD_DATA_PUBLISH_BUFFER_MIN", "30"))
+
+
+def _pick_end_trading_day(now, is_trading_day, close_hour=15, publish_buffer_min=30):
+    """纯函数：返回 (最新已完成交易日 'YYYY-MM-DD', 选择依据)。
+    当日为交易日且已过 收盘+数据发布缓冲 → 今日；否则回退到上一已完成交易日（不做历史回填）。"""
+    today = now.strftime("%Y-%m-%d")
+    cutoff = now.replace(hour=close_hour, minute=publish_buffer_min, second=0, microsecond=0)
+    try:
+        td_today = bool(is_trading_day(today))
+    except Exception:
+        td_today = now.weekday() < 5
+    if td_today and now >= cutoff:
+        return today, "today_trading_day_after_close_plus_publish_buffer(%02d:%02d)" % (close_hour, publish_buffer_min)
+    d = now
+    for _ in range(40):
+        d = d - datetime.timedelta(days=1)
+        ds = d.strftime("%Y-%m-%d")
+        try:
+            ok = bool(is_trading_day(ds))
+        except Exception:
+            ok = d.weekday() < 5
+        if ok:
+            return ds, "previous_completed_trading_day(before_close_or_non_trading_day)"
+    return today, "fallback_today_no_calendar"
+
+
+def _latest_completed_trading_day(now=None):
+    """默认结束日 = 最新已完成交易日（使用项目交易日历 + 时间工具，非 datetime.today() 直接判断）。"""
+    if now is None:
+        now = timeutil.now()
+    return _pick_end_trading_day(now, tcal.is_trading_day, CLOSE_HOUR, PUBLISH_BUFFER_MIN)
+
+
+def _resolve_end(arg_end):
+    """显式 --end 优先；否则用最新已完成交易日（动态推进，非固定日期）。"""
+    if arg_end:
+        return arg_end, "explicit_arg"
+    return _latest_completed_trading_day()
+
 
 START = "2015-01-01"
 
@@ -120,14 +163,16 @@ def run_symbol(code, end):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--symbols", default="600000,600036")
-    ap.add_argument("--end", default="2026-12-21")
+    ap.add_argument("--end", default=None,
+                    help="结束交易日 YYYY-MM-DD；缺省=最新已完成交易日（当日需过收盘+数据发布缓冲，否则取上一交易日）")
     a = ap.parse_args()
+    end, end_basis = _resolve_end(a.end)
     ps.init_phase1_tables(); pe.init_prediction_event_tables()
     act = ps.record_collector_activation(host="forward_daily")
     symbols = [x.strip() for x in a.symbols.split(",") if x.strip()]
-    results = [run_symbol(s, a.end) for s in symbols]
+    results = [run_symbol(s, end) for s in symbols]
     print(json.dumps({"activation_at": act.get("activation_at_utc"), "today": timeutil.today_str(),
-                      "end": a.end, "results": results,
+                      "end": end, "end_selection": end_basis, "results": results,
                       "forward_oos_overview": fcv.forward_oos_overview()},
                      ensure_ascii=False, indent=2, default=str))
 
