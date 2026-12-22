@@ -288,14 +288,34 @@ def history(symbol: str | None = None, limit: int = 100):
     return {"ok": True, "count": len(rows), "decisions": rows}
 
 
-@router.get("/center")
-def decision_center(symbol: str = "600000", capital: float = 30000):
-    """决策中心（Section 7）：真实行情+实时报价+用户确认成本 → 决策面板 payload（ESTIMATE 级，后端全算）。"""
-    from . import estimate_service
+def _build_card_payload(symbol, capital):
+    """Increment 26：在既有 /center payload 之上追加归一化验证等级 + 模型×周期对比（向后兼容超集）。"""
+    from . import estimate_service, decision_card as _dc
     try:
-        return estimate_service.build_center_payload(symbol=symbol, capital=capital)
+        payload = estimate_service.build_center_payload(symbol=symbol, capital=capital)
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            return payload if isinstance(payload, dict) else {"ok": False, "error": "center_payload_failed"}
+        try:
+            return _dc.build_decision_card(payload)
+        except Exception as e:  # 富化失败不破坏原 payload
+            _p = dict(payload)
+            _p.setdefault("verification_grade", "CANNOT_VERIFY")
+            _p["decision_card_error"] = "%s: %s" % (type(e).__name__, str(e)[:160])
+            return _p
     except Exception as e:  # noqa
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+
+
+@router.get("/center")
+def decision_center(symbol: str = "600000", capital: float = 30000):
+    """决策中心：真实行情+实时报价 → 决策面板 payload；Increment 26 增补验证等级与模型×周期对比（向后兼容超集）。"""
+    return _build_card_payload(symbol, capital)
+
+
+@router.get("/card")
+def decision_card_view(symbol: str = "600000", capital: float = 30000):
+    """Increment 26 交易决策 MVP 决策卡：买入区间/最高买价/卖出/止盈止损/成本后收益与风险收益比 + 模型×周期对比 + 归一化验证等级（诚实标注；ELIGIBLE=0 时绝不为 VERIFIED_OOS）。"""
+    return _build_card_payload(symbol, capital)
 
 
 @router.get("/{decision_id}")
