@@ -160,6 +160,15 @@ def init_phase1_tables() -> None:
         c.execute("""CREATE TABLE IF NOT EXISTS forward_oos_audit(
             audit_id TEXT PRIMARY KEY, prediction_event_id TEXT, label_id TEXT, status TEXT,
             reasons_json TEXT, checks_json TEXT, evidence_mode TEXT, created REAL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS forward_verification_evidence(
+            verification_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, data_snapshot_id TEXT NOT NULL,
+            content_hash TEXT NOT NULL, data_version TEXT, rule_version TEXT NOT NULL,
+            raw_verified INTEGER, corp_verified INTEGER, adjust_verified INTEGER, verify_status TEXT,
+            detail_json TEXT, created REAL,
+            UNIQUE(symbol, data_snapshot_id, content_hash, rule_version))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS forward_oos_eligible(
+            prediction_event_id TEXT NOT NULL, label_id TEXT NOT NULL, verdict_json TEXT, created REAL,
+            PRIMARY KEY(prediction_event_id, label_id))""")
     _inited[0] = True
 
 
@@ -1148,3 +1157,81 @@ def set_label_forward_evidence(label_id, *, label_availability_source, label_mat
             "prediction_event_id=COALESCE(?, prediction_event_id) WHERE label_id=?",
             (label_availability_source, label_matured_at, local_capture_evidence_id, prediction_event_id, label_id))
         return cur.rowcount > 0
+
+
+# ================= Increment 24.1: FORWARD 资格真实性（不可变验证证据 + 原子资格声明）=================
+def save_forward_verification_evidence(rec) -> str:
+    """写入不可变可信验证证据（幂等；冲突绝不覆盖，返回既有 id）。"""
+    _ensure()
+    import uuid as _uuid
+    vid = rec.get("verification_id") or ("fv-" + _uuid.uuid4().hex[:16])
+    with _lock, _conn() as c:
+        cur = c.execute(
+            "INSERT OR IGNORE INTO forward_verification_evidence(verification_id,symbol,data_snapshot_id,"
+            "content_hash,data_version,rule_version,raw_verified,corp_verified,adjust_verified,verify_status,"
+            "detail_json,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (vid, rec.get("symbol"), rec.get("data_snapshot_id"), rec.get("content_hash"),
+             rec.get("data_version"), rec.get("rule_version"),
+             int(bool(rec.get("raw_verified"))), int(bool(rec.get("corp_verified"))),
+             int(bool(rec.get("adjust_verified"))), rec.get("verify_status"),
+             json.dumps(rec.get("detail") or {}, ensure_ascii=False, default=str), time.time()))
+        if cur.rowcount == 1:
+            return vid
+        r = c.execute("SELECT verification_id FROM forward_verification_evidence WHERE symbol=? AND "
+                      "data_snapshot_id=? AND content_hash=? AND rule_version=?",
+                      (rec.get("symbol"), rec.get("data_snapshot_id"), rec.get("content_hash"),
+                       rec.get("rule_version"))).fetchone()
+    return r[0] if r else vid
+
+
+def get_forward_verification_evidence(symbol=None, data_snapshot_id=None, content_hash=None, rule_version=None):
+    """读取可信验证证据（最新一条）或 None。"""
+    _ensure()
+    where, args = [], []
+    if symbol: where.append("symbol=?"); args.append(str(symbol))
+    if data_snapshot_id: where.append("data_snapshot_id=?"); args.append(str(data_snapshot_id))
+    if content_hash: where.append("content_hash=?"); args.append(str(content_hash))
+    if rule_version: where.append("rule_version=?"); args.append(str(rule_version))
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    with _lock, _conn() as c:
+        row = c.execute("SELECT verification_id,symbol,data_snapshot_id,content_hash,data_version,"
+                        "rule_version,raw_verified,corp_verified,adjust_verified,verify_status,detail_json,created "
+                        "FROM forward_verification_evidence" + wsql + " ORDER BY created DESC LIMIT 1", args).fetchone()
+    if not row:
+        return None
+    cols = ["verification_id", "symbol", "data_snapshot_id", "content_hash", "data_version", "rule_version",
+            "raw_verified", "corp_verified", "adjust_verified", "verify_status", "detail_json", "created"]
+    d = dict(zip(cols, row))
+    d["raw_verified"] = bool(d["raw_verified"]); d["corp_verified"] = bool(d["corp_verified"])
+    d["adjust_verified"] = bool(d["adjust_verified"])
+    return d
+
+
+def claim_forward_oos_eligible(prediction_event_id, label_id, verdict_json=None) -> bool:
+    """原子声明唯一有效资格（INSERT OR IGNORE + 主键唯一约束）。返回 True=首次声明成功，False=已存在(重复)。"""
+    _ensure()
+    with _lock, _conn() as c:
+        cur = c.execute(
+            "INSERT OR IGNORE INTO forward_oos_eligible(prediction_event_id,label_id,verdict_json,created) "
+            "VALUES(?,?,?,?)",
+            (prediction_event_id, label_id,
+             json.dumps(verdict_json or {}, ensure_ascii=False, default=str), time.time()))
+        return cur.rowcount == 1
+
+
+def get_forward_oos_eligible(prediction_event_id=None, label_id=None):
+    _ensure()
+    where, args = [], []
+    if prediction_event_id: where.append("prediction_event_id=?"); args.append(prediction_event_id)
+    if label_id: where.append("label_id=?"); args.append(label_id)
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT prediction_event_id,label_id,created FROM forward_oos_eligible" + wsql +
+                         " ORDER BY created DESC", args).fetchall()
+    return [dict(zip(["prediction_event_id", "label_id", "created"], r)) for r in rows]
+
+
+def count_forward_oos_eligible():
+    _ensure()
+    with _lock, _conn() as c:
+        return int(c.execute("SELECT COUNT(*) FROM forward_oos_eligible").fetchone()[0])

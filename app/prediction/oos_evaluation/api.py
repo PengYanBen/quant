@@ -99,15 +99,27 @@ def oos_forward_overview():
 
 @router.post("/oos/forward/eligibility")
 def oos_forward_eligibility(prediction_event_id: str, label_id: str,
-                            raw_verified: bool = None, corp_verified: bool = None,
-                            fixture_mode: bool = False):
+                            expected_symbol: str = None, expected_horizon: str = None):
+    """FORWARD 资格判定（只读计算）。P0-01：不接受客户端 raw_verified/corp_verified/fixture 声明；
+    真实性只由持久化可信验证证据 forward_verification_evidence 决定。"""
     from . import forward_capture_validator as fcv
     try:
         return JSONResponse(fcv.validate_forward_oos(
-            prediction_event_id, label_id, raw_verified=raw_verified,
-            corp_verified=corp_verified, fixture_mode=bool(fixture_mode)))
+            prediction_event_id, label_id, expected_symbol=expected_symbol,
+            expected_horizon=expected_horizon))
     except Exception as e:  # noqa
         return JSONResponse({"status": "BLOCKED", "error": type(e).__name__}, status_code=200)
+
+
+@router.get("/oos/forward/verification")
+def oos_forward_verification(data_snapshot_id: str, symbol: str = None, content_hash: str = None):
+    """只读查询持久化可信验证证据（不可变）。"""
+    from .. import phase1_store as ps
+    try:
+        return JSONResponse({"verification": ps.get_forward_verification_evidence(
+            symbol=symbol, data_snapshot_id=data_snapshot_id, content_hash=content_hash)})
+    except Exception as e:  # noqa
+        return JSONResponse({"verification": None, "error": type(e).__name__}, status_code=200)
 
 
 @router.get("/oos/forward/audit")
