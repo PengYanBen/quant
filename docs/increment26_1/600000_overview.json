@@ -1,0 +1,40 @@
+{
+  "decision_basis": "statistical_baseline_only",
+  "adopted_model": {
+    "model_name": "statistical_mc",
+    "model_version": "unified_mc_v15_2",
+    "artifact_id": null,
+    "source": "computed_estimate_on_real_kline"
+  },
+  "estimated_horizon_ranking": [
+    {
+      "horizon": "T+5",
+      "net_return": 0.06106
+    },
+    {
+      "horizon": "T+3",
+      "net_return": 0.04744
+    },
+    {
+      "horizon": "T+1",
+      "net_return": 0.02793
+    }
+  ],
+  "estimated_best_horizon": "T+5",
+  "decision_status": "ESTIMATE_ONLY",
+  "buy_range_low": null,
+  "buy_range_low_reason": "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，不以涨跌停下沿或其它价格冒充合理买入下限",
+  "buy_range_high": 10.03,
+  "max_acceptable_buy_price": 10.03,
+  "preferred_entry_price": null,
+  "legal_price_limit_low": 9.45,
+  "legal_price_limit_high": 11.55,
+  "expected_sell_price": 10.664,
+  "take_profit": 10.878,
+  "take_profit_2": 11.083,
+  "stop_loss": 9.4459,
+  "expected_net_return": 0.06106,
+  "potential_loss_rate": -0.0675,
+  "capital": 30000.0,
+  "note": "decision_basis=real_model 时为真实模型结论；statistical_baseline_only 仅为统计估算基线（非多模型结论）；none=无合格模型。周期排序为未验证估算排序。"
+}

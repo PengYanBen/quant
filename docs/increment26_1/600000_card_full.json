@@ -1,0 +1,3997 @@
+{
+  "ok": true,
+  "symbol": "600000",
+  "name": "浦发银行",
+  "board": "main",
+  "is_st": false,
+  "quote": {
+    "current_price": 10.64,
+    "prev_close": 10.5,
+    "quote_time": "2026-12-22T16:11:58",
+    "quote_time_source": "eastmoney_f86",
+    "price_class": "LATEST_MARKET_QUOTE",
+    "source": "eastmoney spot + qfq daily"
+  },
+  "cost": {
+    "status": "server_managed_default",
+    "version": "cn_a_share_server_managed_v1",
+    "effective_date": "2026-01-01",
+    "source": "公开标准费率（程序内置，估算）",
+    "confirmed_at": null,
+    "note": "server_managed_default：未经用户保存/券商核验，净收益计算使用此可追溯配置；不标 executable。",
+    "rates": {
+      "commission_rate": 0.00025,
+      "commission_min": 5.0,
+      "stamp_tax_rate": 0.0005,
+      "transfer_fee_rate": 1e-05,
+      "buy_slippage_rate": 0.0005,
+      "sell_slippage_rate": 0.0005,
+      "slippage_rate": 0.0005,
+      "lot_size": 100,
+      "tick_size": 0.01,
+      "price_limit_pct": 0.1,
+      "fixed_order_fee": 0.0,
+      "security_type": "stock",
+      "market": "cn_a_share",
+      "version": "cn_a_share_server_managed_v1",
+      "effective_date": "2026-01-01",
+      "cost_status": "server_managed_default"
+    }
+  },
+  "evidence": {
+    "price_class": "LATEST_MARKET_QUOTE",
+    "quote_time_available": true,
+    "rule_uncertain": false,
+    "cost_status": "server_managed_default",
+    "cost_note": "server_managed_default 公开标准费率（程序内置估算，非 user_confirmed、非 broker_verified）",
+    "oos_status": "BLOCKED",
+    "calibration_status": "nominal_uncalibrated",
+    "grade": "ESTIMATE",
+    "not_live_ready_reason": "最新行情非实时可执行盘口 + 成本未券商核验 + 无 OOS/校准证据",
+    "block_reasons": [
+      "oos_sample=0",
+      "cost=server_managed_default",
+      "price=LATEST_MARKET_QUOTE"
+    ]
+  },
+  "overview": {
+    "decision_basis": "statistical_baseline_only",
+    "adopted_model": {
+      "model_name": "statistical_mc",
+      "model_version": "unified_mc_v15_2",
+      "artifact_id": null,
+      "source": "computed_estimate_on_real_kline"
+    },
+    "estimated_horizon_ranking": [
+      {
+        "horizon": "T+5",
+        "net_return": 0.06106
+      },
+      {
+        "horizon": "T+3",
+        "net_return": 0.04744
+      },
+      {
+        "horizon": "T+1",
+        "net_return": 0.02793
+      }
+    ],
+    "estimated_best_horizon": "T+5",
+    "decision_status": "ESTIMATE_ONLY",
+    "buy_range_low": null,
+    "buy_range_low_reason": "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，不以涨跌停下沿或其它价格冒充合理买入下限",
+    "buy_range_high": 10.03,
+    "max_acceptable_buy_price": 10.03,
+    "preferred_entry_price": null,
+    "legal_price_limit_low": 9.45,
+    "legal_price_limit_high": 11.55,
+    "expected_sell_price": 10.664,
+    "take_profit": 10.878,
+    "take_profit_2": 11.083,
+    "stop_loss": 9.4459,
+    "expected_net_return": 0.06106,
+    "potential_loss_rate": -0.0675,
+    "capital": 30000.0,
+    "note": "decision_basis=real_model 时为真实模型结论；statistical_baseline_only 仅为统计估算基线（非多模型结论）；none=无合格模型。周期排序为未验证估算排序。"
+  },
+  "models": [
+    {
+      "model_name": "statistical_mc",
+      "model_version": "unified_mc_v15_2",
+      "artifact_id": null,
+      "source": "computed_estimate_on_real_kline",
+      "status": "ESTIMATE",
+      "horizons": {
+        "T+1": {
+          "status": "ESTIMATE_ONLY",
+          "target_date": "2026-12-23",
+          "horizon_days": 1,
+          "quantiles": {
+            "high": {
+              "p10": 10.649,
+              "p25": 10.679,
+              "p50": 10.729,
+              "p75": 10.802,
+              "p90": 10.883,
+              "interval_80": [
+                10.649,
+                10.883
+              ],
+              "interval_50": [
+                10.679,
+                10.802
+              ]
+            },
+            "low": {
+              "p10": 10.409,
+              "p25": 10.486,
+              "p50": 10.551,
+              "p75": 10.599,
+              "p90": 10.629,
+              "interval_80": [
+                10.409,
+                10.629
+              ],
+              "interval_50": [
+                10.486,
+                10.599
+              ]
+            },
+            "close": {
+              "p10": 10.472,
+              "p25": 10.561,
+              "p50": 10.64,
+              "p75": 10.732,
+              "p90": 10.829,
+              "interval_80": [
+                10.472,
+                10.829
+              ],
+              "interval_50": [
+                10.561,
+                10.732
+              ]
+            }
+          },
+          "probabilities": {
+            "up": 0.3418,
+            "down": 0.3384,
+            "flat": 0.3198
+          },
+          "path_meta": {
+            "method": "single_day_mc",
+            "algorithm_version": "mc_single_v1",
+            "horizon_days": 1,
+            "seed": 20261214,
+            "mc_sims": 10000,
+            "source": "unified_predict_statistical",
+            "intraday_available": true,
+            "path": {
+              "path_max_high": {
+                "p10": 10.649,
+                "p25": 10.679,
+                "p50": 10.729,
+                "p75": 10.802,
+                "p90": 10.883,
+                "interval_80": [
+                  10.649,
+                  10.883
+                ],
+                "interval_50": [
+                  10.679,
+                  10.802
+                ]
+              },
+              "path_min_low": {
+                "p10": 10.409,
+                "p25": 10.486,
+                "p50": 10.551,
+                "p75": 10.599,
+                "p90": 10.629,
+                "interval_80": [
+                  10.409,
+                  10.629
+                ],
+                "interval_50": [
+                  10.486,
+                  10.599
+                ]
+              }
+            }
+          },
+          "risk": {
+            "mae": 0.010208,
+            "mfe": 0.010584,
+            "volatility": 0.016776315789473736,
+            "risk_reward_ratio": 1.0368,
+            "mae_source": "single_day_mc",
+            "provenance_ok": false
+          },
+          "buy": {
+            "feasible": true,
+            "decision_status": "ESTIMATE_ONLY",
+            "buy_high": 10.33,
+            "order_shares": 2900,
+            "max_acceptable_buy_price": 10.33,
+            "reasonable_buy_high": 10.33,
+            "reasonable_buy_low": null,
+            "reasonable_buy_low_reason": "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，不以涨跌停下沿或其它价格冒充合理买入下限",
+            "legal_price_limit_low": 9.45,
+            "legal_price_limit_high": 11.55,
+            "preferred_entry_price": null,
+            "net_return": 0.02793,
+            "net_rr": 1.0296,
+            "stop_ref": 10.0701,
+            "loss_amt": 1105.0789,
+            "reason": null,
+            "basis": "反向求解满足 净收益率≥r_min、最大亏损≤dd_max、净RR≥rr_min、止损可执行(含真实MAE)、整手/资金 的最高买入价 = 最高可接受买入价 = 超过此价不再买入；合理区间下限/首选挂单价需价值/入场模型依据，缺失则 null。",
+            "scenarios": {
+              "scenario_type": "model_prediction",
+              "prediction_meta": {
+                "source_model": "statistical_mc",
+                "model_version": "mc_single_v1_h1",
+                "horizon": "T+1",
+                "calibration_version": "nominal_uncalibrated",
+                "prediction_timestamp": "2026-12-22T16:11:58",
+                "prediction_status": "not_strict"
+              },
+              "quantile_check": {
+                "ordered": true,
+                "violations": [],
+                "missing": []
+              },
+              "bearish": {
+                "reference": "P10",
+                "terminal_price": 10.472,
+                "net_return": 0.0117,
+                "net_pnl": 350.768,
+                "missing_quantile": null,
+                "p25_terminal": 10.561
+              },
+              "base": {
+                "reference": "P50",
+                "terminal_price": 10.64,
+                "net_return": 0.02793,
+                "net_pnl": 837.3541,
+                "missing_quantile": null
+              },
+              "bullish": {
+                "reference": "P90",
+                "terminal_price": 10.829,
+                "net_return": 0.04619,
+                "net_pnl": 1384.7635,
+                "missing_quantile": null,
+                "p75_terminal": 10.732
+              },
+              "note": "P10/P25 为持有期终点悲观情景，非止损价、非持有期间最低价；缺失分位数返回 None。"
+            },
+            "cost_breakdown": {
+              "commission_buy": 7.4893,
+              "commission_sell": 7.714,
+              "stamp_tax": 15.428,
+              "transfer_fee_buy": 0.2996,
+              "transfer_fee_sell": 0.3086,
+              "buy_slippage": 14.9785,
+              "sell_slippage": 15.428,
+              "fixed_fee": 0.0
+            }
+          },
+          "sell": {
+            "preferred_sell_price": 10.64,
+            "take_profit_1": 10.732,
+            "take_profit_2": 10.829,
+            "stop_loss_price": 10.0701,
+            "breakeven_sell_price": 10.36,
+            "time_exit_date": "2026-12-23",
+            "time_exit_price": 10.64,
+            "scenario_pnl": {
+              "p10": {
+                "terminal_price": 10.472,
+                "net_return": 0.0117,
+                "net_pnl": 350.768
+              },
+              "p50": {
+                "terminal_price": 10.64,
+                "net_return": 0.027931,
+                "net_pnl": 837.3541
+              },
+              "p90": {
+                "terminal_price": 10.829,
+                "net_return": 0.04619,
+                "net_pnl": 1384.7635
+              }
+            },
+            "net_profit_breakdown": {
+              "p10": {
+                "expected_sell_price": 10.472,
+                "gross_profit": 411.8,
+                "commission_buy": 7.4893,
+                "commission_sell": 7.5922,
+                "stamp_tax": 15.1844,
+                "transfer_fee_buy": 0.2996,
+                "transfer_fee_sell": 0.3037,
+                "buy_slippage": 14.9785,
+                "sell_slippage": 15.1844,
+                "fixed_fee": 0.0,
+                "total_cost": 61.032,
+                "net_profit": 350.768,
+                "net_return": 0.0117,
+                "buy_amount": 29979.7673,
+                "sell_amount": 30368.8,
+                "shares": 2900,
+                "buy_price": 10.33
+              },
+              "p50": {
+                "expected_sell_price": 10.64,
+                "gross_profit": 899.0,
+                "commission_buy": 7.4893,
+                "commission_sell": 7.714,
+                "stamp_tax": 15.428,
+                "transfer_fee_buy": 0.2996,
+                "transfer_fee_sell": 0.3086,
+                "buy_slippage": 14.9785,
+                "sell_slippage": 15.428,
+                "fixed_fee": 0.0,
+                "total_cost": 61.6459,
+                "net_profit": 837.3541,
+                "net_return": 0.027931,
+                "buy_amount": 29979.7673,
+                "sell_amount": 30856.0,
+                "shares": 2900,
+                "buy_price": 10.33
+              },
+              "p90": {
+                "expected_sell_price": 10.829,
+                "gross_profit": 1447.1,
+                "commission_buy": 7.4893,
+                "commission_sell": 7.851,
+                "stamp_tax": 15.7021,
+                "transfer_fee_buy": 0.2996,
+                "transfer_fee_sell": 0.314,
+                "buy_slippage": 14.9785,
+                "sell_slippage": 15.7021,
+                "fixed_fee": 0.0,
+                "total_cost": 62.3365,
+                "net_profit": 1384.7635,
+                "net_return": 0.04619,
+                "buy_amount": 29979.7673,
+                "sell_amount": 31404.1,
+                "shares": 2900,
+                "buy_price": 10.33
+              }
+            },
+            "risk_notes": {
+              "gap_risk": "止损可能跳空成交，实际亏损可能大于止损价名义亏损",
+              "limit_move_unfillable": "跌停/涨停时可能无法成交，止盈/止损不保证执行",
+              "t_plus_1": "A股 T+1：当日买入的股份次一交易日方可卖出",
+              "same_day_tp_sl": "止盈与止损同日触发时采用保守顺序（先按止损成交处理）",
+              "p10_not_lowest": "P10 为持有期终点悲观情景价，不代表持有期间最低价",
+              "stop_unfillable": "止损价不保证成交（跳空/跌停可能无法卖出，实际亏损可能更大）",
+              "touch_probability_unverified": "止盈价触及概率未经验证，P50/P75/P90 仅为情景价，非承诺成交价"
+            }
+          },
+          "capital_pnls": [
+            {
+              "capital": 10000,
+              "shares": 900,
+              "gross": 279.0,
+              "net": 254.5867,
+              "net_return": 0.027355
+            },
+            {
+              "capital": 30000,
+              "shares": 2900,
+              "gross": 899.0,
+              "net": 837.3541,
+              "net_return": 0.027931
+            },
+            {
+              "capital": 50000,
+              "shares": 4800,
+              "gross": 1488.0,
+              "net": 1385.9655,
+              "net_return": 0.027931
+            }
+          ],
+          "path": {
+            "path_max_high": {
+              "p10": 10.649,
+              "p25": 10.679,
+              "p50": 10.729,
+              "p75": 10.802,
+              "p90": 10.883,
+              "interval_80": [
+                10.649,
+                10.883
+              ],
+              "interval_50": [
+                10.679,
+                10.802
+              ]
+            },
+            "path_min_low": {
+              "p10": 10.409,
+              "p25": 10.486,
+              "p50": 10.551,
+              "p75": 10.599,
+              "p90": 10.629,
+              "interval_80": [
+                10.409,
+                10.629
+              ],
+              "interval_50": [
+                10.486,
+                10.599
+              ]
+            }
+          },
+          "algorithm_version": "mc_single_v1",
+          "method": "single_day_mc",
+          "seed": 20261214,
+          "mc_sims": 10000
+        },
+        "T+3": {
+          "status": "ESTIMATE_ONLY",
+          "target_date": "2026-12-25",
+          "horizon_days": 3,
+          "quantiles": {
+            "high": {
+              "p10": 10.479,
+              "p25": 10.609,
+              "p50": 10.756,
+              "p75": 10.913,
+              "p90": 11.065,
+              "interval_80": [
+                10.479,
+                11.065
+              ],
+              "interval_50": [
+                10.609,
+                10.913
+              ]
+            },
+            "low": {
+              "p10": 10.258,
+              "p25": 10.4,
+              "p50": 10.549,
+              "p75": 10.695,
+              "p90": 10.832,
+              "interval_80": [
+                10.258,
+                10.832
+              ],
+              "interval_50": [
+                10.4,
+                10.695
+              ]
+            },
+            "close": {
+              "p10": 10.341,
+              "p25": 10.494,
+              "p50": 10.653,
+              "p75": 10.823,
+              "p90": 10.977,
+              "interval_80": [
+                10.341,
+                10.977
+              ],
+              "interval_50": [
+                10.494,
+                10.823
+              ]
+            }
+          },
+          "probabilities": {
+            "up": 0.377,
+            "down": 0.3292,
+            "flat": 0.2938
+          },
+          "path_meta": {
+            "method": "multi_step_daily_path_bootstrap",
+            "algorithm_version": "mc_path_v2",
+            "horizon_days": 3,
+            "seed": 23261223,
+            "mc_sims": 10000,
+            "source": "unified_predict_statistical",
+            "intraday_available": true,
+            "path": {
+              "path_max_high": {
+                "p10": 10.669,
+                "p25": 10.719,
+                "p50": 10.812,
+                "p75": 10.941,
+                "p90": 11.091,
+                "interval_80": [
+                  10.669,
+                  11.091
+                ],
+                "interval_50": [
+                  10.719,
+                  10.941
+                ]
+              },
+              "path_min_low": {
+                "p10": 10.239,
+                "p25": 10.368,
+                "p50": 10.48,
+                "p75": 10.565,
+                "p90": 10.613,
+                "interval_80": [
+                  10.239,
+                  10.613
+                ],
+                "interval_50": [
+                  10.368,
+                  10.565
+                ]
+              }
+            }
+          },
+          "risk": {
+            "mae": 0.018253,
+            "mfe": 0.020028,
+            "volatility": 0.02985074626865676,
+            "risk_reward_ratio": 1.0972,
+            "mae_source": "multi_step_daily_path_bootstrap",
+            "provenance_ok": false
+          },
+          "buy": {
+            "feasible": true,
+            "decision_status": "ESTIMATE_ONLY",
+            "buy_high": 10.15,
+            "order_shares": 2900,
+            "max_acceptable_buy_price": 10.15,
+            "reasonable_buy_high": 10.15,
+            "reasonable_buy_low": null,
+            "reasonable_buy_low_reason": "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，不以涨跌停下沿或其它价格冒充合理买入下限",
+            "legal_price_limit_low": 9.45,
+            "legal_price_limit_high": 11.55,
+            "preferred_entry_price": null,
+            "net_return": 0.04744,
+            "net_rr": 1.0157,
+            "stop_ref": 9.6955,
+            "loss_amt": 1656.599,
+            "reason": null,
+            "basis": "反向求解满足 净收益率≥r_min、最大亏损≤dd_max、净RR≥rr_min、止损可执行(含真实MAE)、整手/资金 的最高买入价 = 最高可接受买入价 = 超过此价不再买入；合理区间下限/首选挂单价需价值/入场模型依据，缺失则 null。",
+            "scenarios": {
+              "scenario_type": "model_prediction",
+              "prediction_meta": {
+                "source_model": "statistical_mc",
+                "model_version": "mc_path_v2_h3",
+                "horizon": "T+3",
+                "calibration_version": "nominal_uncalibrated",
+                "prediction_timestamp": "2026-12-22T16:11:58",
+                "prediction_status": "not_strict"
+              },
+              "quantile_check": {
+                "ordered": true,
+                "violations": [],
+                "missing": []
+              },
+              "bearish": {
+                "reference": "P10",
+                "terminal_price": 10.341,
+                "net_return": 0.01676,
+                "net_pnl": 493.7434,
+                "missing_quantile": null,
+                "p25_terminal": 10.494
+              },
+              "base": {
+                "reference": "P50",
+                "terminal_price": 10.653,
+                "net_return": 0.04744,
+                "net_pnl": 1397.4033,
+                "missing_quantile": null
+              },
+              "bullish": {
+                "reference": "P90",
+                "terminal_price": 10.977,
+                "net_return": 0.07929,
+                "net_pnl": 2335.8194,
+                "missing_quantile": null,
+                "p75_terminal": 10.823
+              },
+              "note": "P10/P25 为持有期终点悲观情景，非止损价、非持有期间最低价；缺失分位数返回 None。"
+            },
+            "cost_breakdown": {
+              "commission_buy": 7.3588,
+              "commission_sell": 7.7234,
+              "stamp_tax": 15.4469,
+              "transfer_fee_buy": 0.2944,
+              "transfer_fee_sell": 0.3089,
+              "buy_slippage": 14.7175,
+              "sell_slippage": 15.4469,
+              "fixed_fee": 0.0
+            }
+          },
+          "sell": {
+            "preferred_sell_price": 10.653,
+            "take_profit_1": 10.823,
+            "take_profit_2": 10.977,
+            "stop_loss_price": 9.6955,
+            "breakeven_sell_price": 10.18,
+            "time_exit_date": "2026-12-25",
+            "time_exit_price": 10.653,
+            "scenario_pnl": {
+              "p10": {
+                "terminal_price": 10.341,
+                "net_return": 0.016761,
+                "net_pnl": 493.7434
+              },
+              "p50": {
+                "terminal_price": 10.653,
+                "net_return": 0.047438,
+                "net_pnl": 1397.4033
+              },
+              "p90": {
+                "terminal_price": 10.977,
+                "net_return": 0.079295,
+                "net_pnl": 2335.8194
+              }
+            },
+            "net_profit_breakdown": {
+              "p10": {
+                "expected_sell_price": 10.341,
+                "gross_profit": 553.9,
+                "commission_buy": 7.3588,
+                "commission_sell": 7.4972,
+                "stamp_tax": 14.9944,
+                "transfer_fee_buy": 0.2944,
+                "transfer_fee_sell": 0.2999,
+                "buy_slippage": 14.7175,
+                "sell_slippage": 14.9944,
+                "fixed_fee": 0.0,
+                "total_cost": 60.1566,
+                "net_profit": 493.7434,
+                "net_return": 0.016761,
+                "buy_amount": 29457.3706,
+                "sell_amount": 29988.9,
+                "shares": 2900,
+                "buy_price": 10.15
+              },
+              "p50": {
+                "expected_sell_price": 10.653,
+                "gross_profit": 1458.7,
+                "commission_buy": 7.3588,
+                "commission_sell": 7.7234,
+                "stamp_tax": 15.4469,
+                "transfer_fee_buy": 0.2944,
+                "transfer_fee_sell": 0.3089,
+                "buy_slippage": 14.7175,
+                "sell_slippage": 15.4469,
+                "fixed_fee": 0.0,
+                "total_cost": 61.2967,
+                "net_profit": 1397.4033,
+                "net_return": 0.047438,
+                "buy_amount": 29457.3706,
+                "sell_amount": 30893.7,
+                "shares": 2900,
+                "buy_price": 10.15
+              },
+              "p90": {
+                "expected_sell_price": 10.977,
+                "gross_profit": 2398.3,
+                "commission_buy": 7.3588,
+                "commission_sell": 7.9583,
+                "stamp_tax": 15.9167,
+                "transfer_fee_buy": 0.2944,
+                "transfer_fee_sell": 0.3183,
+                "buy_slippage": 14.7175,
+                "sell_slippage": 15.9167,
+                "fixed_fee": 0.0,
+                "total_cost": 62.4806,
+                "net_profit": 2335.8194,
+                "net_return": 0.079295,
+                "buy_amount": 29457.3706,
+                "sell_amount": 31833.3,
+                "shares": 2900,
+                "buy_price": 10.15
+              }
+            },
+            "risk_notes": {
+              "gap_risk": "止损可能跳空成交，实际亏损可能大于止损价名义亏损",
+              "limit_move_unfillable": "跌停/涨停时可能无法成交，止盈/止损不保证执行",
+              "t_plus_1": "A股 T+1：当日买入的股份次一交易日方可卖出",
+              "same_day_tp_sl": "止盈与止损同日触发时采用保守顺序（先按止损成交处理）",
+              "p10_not_lowest": "P10 为持有期终点悲观情景价，不代表持有期间最低价",
+              "stop_unfillable": "止损价不保证成交（跳空/跌停可能无法卖出，实际亏损可能更大）",
+              "touch_probability_unverified": "止盈价触及概率未经验证，P50/P75/P90 仅为情景价，非承诺成交价"
+            }
+          },
+          "capital_pnls": [
+            {
+              "capital": 10000,
+              "shares": 900,
+              "gross": 452.7,
+              "net": 428.3576,
+              "net_return": 0.046842
+            },
+            {
+              "capital": 30000,
+              "shares": 2900,
+              "gross": 1458.7,
+              "net": 1397.4033,
+              "net_return": 0.047438
+            },
+            {
+              "capital": 50000,
+              "shares": 4900,
+              "gross": 2464.7,
+              "net": 2361.1298,
+              "net_return": 0.047438
+            }
+          ],
+          "path": {
+            "path_max_high": {
+              "p10": 10.669,
+              "p25": 10.719,
+              "p50": 10.812,
+              "p75": 10.941,
+              "p90": 11.091,
+              "interval_80": [
+                10.669,
+                11.091
+              ],
+              "interval_50": [
+                10.719,
+                10.941
+              ]
+            },
+            "path_min_low": {
+              "p10": 10.239,
+              "p25": 10.368,
+              "p50": 10.48,
+              "p75": 10.565,
+              "p90": 10.613,
+              "interval_80": [
+                10.239,
+                10.613
+              ],
+              "interval_50": [
+                10.368,
+                10.565
+              ]
+            }
+          },
+          "algorithm_version": "mc_path_v2",
+          "method": "multi_step_daily_path_bootstrap",
+          "seed": 23261223,
+          "mc_sims": 10000
+        },
+        "T+5": {
+          "status": "ESTIMATE_ONLY",
+          "target_date": "2026-12-29",
+          "horizon_days": 5,
+          "quantiles": {
+            "high": {
+              "p10": 10.381,
+              "p25": 10.565,
+              "p50": 10.764,
+              "p75": 10.974,
+              "p90": 11.18,
+              "interval_80": [
+                10.381,
+                11.18
+              ],
+              "interval_50": [
+                10.565,
+                10.974
+              ]
+            },
+            "low": {
+              "p10": 10.167,
+              "p25": 10.355,
+              "p50": 10.547,
+              "p75": 10.752,
+              "p90": 10.95,
+              "interval_80": [
+                10.167,
+                10.95
+              ],
+              "interval_50": [
+                10.355,
+                10.752
+              ]
+            },
+            "close": {
+              "p10": 10.255,
+              "p25": 10.445,
+              "p50": 10.664,
+              "p75": 10.878,
+              "p90": 11.083,
+              "interval_80": [
+                10.255,
+                11.083
+              ],
+              "interval_50": [
+                10.445,
+                10.878
+              ]
+            }
+          },
+          "probabilities": {
+            "up": 0.3804,
+            "down": 0.3298,
+            "flat": 0.2898
+          },
+          "path_meta": {
+            "method": "multi_step_daily_path_bootstrap",
+            "algorithm_version": "mc_path_v2",
+            "horizon_days": 5,
+            "seed": 25261229,
+            "mc_sims": 10000,
+            "source": "unified_predict_statistical",
+            "intraday_available": true,
+            "path": {
+              "path_max_high": {
+                "p10": 10.678,
+                "p25": 10.744,
+                "p50": 10.869,
+                "p75": 11.041,
+                "p90": 11.229,
+                "interval_80": [
+                  10.678,
+                  11.229
+                ],
+                "interval_50": [
+                  10.744,
+                  11.041
+                ]
+              },
+              "path_min_low": {
+                "p10": 10.124,
+                "p25": 10.289,
+                "p50": 10.431,
+                "p75": 10.536,
+                "p90": 10.6,
+                "interval_80": [
+                  10.124,
+                  10.6
+                ],
+                "interval_50": [
+                  10.289,
+                  10.536
+                ]
+              }
+            }
+          },
+          "risk": {
+            "mae": 0.023647,
+            "mfe": 0.026146,
+            "volatility": 0.03882220555138782,
+            "risk_reward_ratio": 1.1057,
+            "mae_source": "multi_step_daily_path_bootstrap",
+            "provenance_ok": false
+          },
+          "buy": {
+            "feasible": true,
+            "decision_status": "ESTIMATE_ONLY",
+            "buy_high": 10.03,
+            "order_shares": 2900,
+            "max_acceptable_buy_price": 10.03,
+            "reasonable_buy_high": 10.03,
+            "reasonable_buy_low": null,
+            "reasonable_buy_low_reason": "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，不以涨跌停下沿或其它价格冒充合理买入下限",
+            "legal_price_limit_low": 9.45,
+            "legal_price_limit_high": 11.55,
+            "preferred_entry_price": null,
+            "net_return": 0.06106,
+            "net_rr": 1.0154,
+            "stop_ref": 9.4459,
+            "loss_amt": 2024.0403,
+            "reason": null,
+            "basis": "反向求解满足 净收益率≥r_min、最大亏损≤dd_max、净RR≥rr_min、止损可执行(含真实MAE)、整手/资金 的最高买入价 = 最高可接受买入价 = 超过此价不再买入；合理区间下限/首选挂单价需价值/入场模型依据，缺失则 null。",
+            "scenarios": {
+              "scenario_type": "model_prediction",
+              "prediction_meta": {
+                "source_model": "statistical_mc",
+                "model_version": "mc_path_v2_h5",
+                "horizon": "T+5",
+                "calibration_version": "nominal_uncalibrated",
+                "prediction_timestamp": "2026-12-22T16:11:58",
+                "prediction_status": "not_strict"
+              },
+              "quantile_check": {
+                "ordered": true,
+                "violations": [],
+                "missing": []
+              },
+              "bearish": {
+                "reference": "P10",
+                "terminal_price": 10.255,
+                "net_return": 0.02037,
+                "net_pnl": 592.9221,
+                "missing_quantile": null,
+                "p25_terminal": 10.445
+              },
+              "base": {
+                "reference": "P50",
+                "terminal_price": 10.664,
+                "net_return": 0.06106,
+                "net_pnl": 1777.5276,
+                "missing_quantile": null
+              },
+              "bullish": {
+                "reference": "P90",
+                "terminal_price": 11.083,
+                "net_return": 0.10275,
+                "net_pnl": 2991.0966,
+                "missing_quantile": null,
+                "p75_terminal": 10.878
+              },
+              "note": "P10/P25 为持有期终点悲观情景，非止损价、非持有期间最低价；缺失分位数返回 None。"
+            },
+            "cost_breakdown": {
+              "commission_buy": 7.2717,
+              "commission_sell": 7.7314,
+              "stamp_tax": 15.4628,
+              "transfer_fee_buy": 0.2909,
+              "transfer_fee_sell": 0.3093,
+              "buy_slippage": 14.5435,
+              "sell_slippage": 15.4628,
+              "fixed_fee": 0.0
+            }
+          },
+          "sell": {
+            "preferred_sell_price": 10.664,
+            "take_profit_1": 10.878,
+            "take_profit_2": 11.083,
+            "stop_loss_price": 9.4459,
+            "breakeven_sell_price": 10.06,
+            "time_exit_date": "2026-12-29",
+            "time_exit_price": 10.664,
+            "scenario_pnl": {
+              "p10": {
+                "terminal_price": 10.255,
+                "net_return": 0.020369,
+                "net_pnl": 592.9221
+              },
+              "p50": {
+                "terminal_price": 10.664,
+                "net_return": 0.061064,
+                "net_pnl": 1777.5276
+              },
+              "p90": {
+                "terminal_price": 11.083,
+                "net_return": 0.102755,
+                "net_pnl": 2991.0966
+              }
+            },
+            "net_profit_breakdown": {
+              "p10": {
+                "expected_sell_price": 10.255,
+                "gross_profit": 652.5,
+                "commission_buy": 7.2717,
+                "commission_sell": 7.4349,
+                "stamp_tax": 14.8698,
+                "transfer_fee_buy": 0.2909,
+                "transfer_fee_sell": 0.2974,
+                "buy_slippage": 14.5435,
+                "sell_slippage": 14.8698,
+                "fixed_fee": 0.0,
+                "total_cost": 59.5779,
+                "net_profit": 592.9221,
+                "net_return": 0.020369,
+                "buy_amount": 29109.1061,
+                "sell_amount": 29739.5,
+                "shares": 2900,
+                "buy_price": 10.03
+              },
+              "p50": {
+                "expected_sell_price": 10.664,
+                "gross_profit": 1838.6,
+                "commission_buy": 7.2717,
+                "commission_sell": 7.7314,
+                "stamp_tax": 15.4628,
+                "transfer_fee_buy": 0.2909,
+                "transfer_fee_sell": 0.3093,
+                "buy_slippage": 14.5435,
+                "sell_slippage": 15.4628,
+                "fixed_fee": 0.0,
+                "total_cost": 61.0724,
+                "net_profit": 1777.5276,
+                "net_return": 0.061064,
+                "buy_amount": 29109.1061,
+                "sell_amount": 30925.6,
+                "shares": 2900,
+                "buy_price": 10.03
+              },
+              "p90": {
+                "expected_sell_price": 11.083,
+                "gross_profit": 3053.7,
+                "commission_buy": 7.2717,
+                "commission_sell": 8.0352,
+                "stamp_tax": 16.0704,
+                "transfer_fee_buy": 0.2909,
+                "transfer_fee_sell": 0.3214,
+                "buy_slippage": 14.5435,
+                "sell_slippage": 16.0704,
+                "fixed_fee": 0.0,
+                "total_cost": 62.6034,
+                "net_profit": 2991.0966,
+                "net_return": 0.102755,
+                "buy_amount": 29109.1061,
+                "sell_amount": 32140.7,
+                "shares": 2900,
+                "buy_price": 10.03
+              }
+            },
+            "risk_notes": {
+              "gap_risk": "止损可能跳空成交，实际亏损可能大于止损价名义亏损",
+              "limit_move_unfillable": "跌停/涨停时可能无法成交，止盈/止损不保证执行",
+              "t_plus_1": "A股 T+1：当日买入的股份次一交易日方可卖出",
+              "same_day_tp_sl": "止盈与止损同日触发时采用保守顺序（先按止损成交处理）",
+              "p10_not_lowest": "P10 为持有期终点悲观情景价，不代表持有期间最低价",
+              "stop_unfillable": "止损价不保证成交（跳空/跌停可能无法卖出，实际亏损可能更大）",
+              "touch_probability_unverified": "止盈价触及概率未经验证，P50/P75/P90 仅为情景价，非承诺成交价"
+            }
+          },
+          "capital_pnls": [
+            {
+              "capital": 10000,
+              "shares": 900,
+              "gross": 570.6,
+              "net": 546.3026,
+              "net_return": 0.060454
+            },
+            {
+              "capital": 30000,
+              "shares": 2900,
+              "gross": 1838.6,
+              "net": 1777.5276,
+              "net_return": 0.061064
+            },
+            {
+              "capital": 50000,
+              "shares": 4900,
+              "gross": 3106.6,
+              "net": 3003.4088,
+              "net_return": 0.061064
+            }
+          ],
+          "path": {
+            "path_max_high": {
+              "p10": 10.678,
+              "p25": 10.744,
+              "p50": 10.869,
+              "p75": 11.041,
+              "p90": 11.229,
+              "interval_80": [
+                10.678,
+                11.229
+              ],
+              "interval_50": [
+                10.744,
+                11.041
+              ]
+            },
+            "path_min_low": {
+              "p10": 10.124,
+              "p25": 10.289,
+              "p50": 10.431,
+              "p75": 10.536,
+              "p90": 10.6,
+              "interval_80": [
+                10.124,
+                10.6
+              ],
+              "interval_50": [
+                10.289,
+                10.536
+              ]
+            }
+          },
+          "algorithm_version": "mc_path_v2",
+          "method": "multi_step_daily_path_bootstrap",
+          "seed": 25261229,
+          "mc_sims": 10000
+        }
+      },
+      "oos": {
+        "status": "BLOCKED",
+        "sample_count": 0
+      },
+      "calibration": {
+        "status": "nominal_uncalibrated"
+      },
+      "decision_basis": "statistical_baseline",
+      "verification_grade": "UNCALIBRATED_NOMINAL"
+    },
+    {
+      "model_name": "lightgbm",
+      "model_version": null,
+      "artifact_id": null,
+      "source": "prediction_event",
+      "status": "NO_PREDICTION",
+      "feature_version": null,
+      "horizons": {
+        "T+1": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 1,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+3": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 3,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+5": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 5,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        }
+      },
+      "oos": {
+        "status": "NO_PREDICTION",
+        "sample_count": 0
+      },
+      "calibration": {
+        "status": "nominal_uncalibrated"
+      },
+      "decision_basis": "none",
+      "verification_grade": "CANNOT_VERIFY"
+    },
+    {
+      "model_name": "xgboost",
+      "model_version": null,
+      "artifact_id": null,
+      "source": "prediction_event",
+      "status": "NO_PREDICTION",
+      "feature_version": null,
+      "horizons": {
+        "T+1": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 1,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+3": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 3,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+5": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 5,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        }
+      },
+      "oos": {
+        "status": "NO_PREDICTION",
+        "sample_count": 0
+      },
+      "calibration": {
+        "status": "nominal_uncalibrated"
+      },
+      "decision_basis": "none",
+      "verification_grade": "CANNOT_VERIFY"
+    },
+    {
+      "model_name": "arima",
+      "model_version": null,
+      "artifact_id": null,
+      "source": "prediction_event",
+      "status": "NO_PREDICTION",
+      "feature_version": null,
+      "horizons": {
+        "T+1": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 1,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+3": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 3,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+5": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 5,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        }
+      },
+      "oos": {
+        "status": "NO_PREDICTION",
+        "sample_count": 0
+      },
+      "calibration": {
+        "status": "nominal_uncalibrated"
+      },
+      "decision_basis": "none",
+      "verification_grade": "CANNOT_VERIFY"
+    },
+    {
+      "model_name": "garch",
+      "model_version": null,
+      "artifact_id": null,
+      "source": "prediction_event",
+      "status": "NO_PREDICTION",
+      "feature_version": null,
+      "horizons": {
+        "T+1": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 1,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+3": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 3,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+5": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 5,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        }
+      },
+      "oos": {
+        "status": "NO_PREDICTION",
+        "sample_count": 0
+      },
+      "calibration": {
+        "status": "nominal_uncalibrated"
+      },
+      "decision_basis": "none",
+      "verification_grade": "CANNOT_VERIFY"
+    },
+    {
+      "model_name": "hmm",
+      "model_version": null,
+      "artifact_id": null,
+      "source": "prediction_event",
+      "status": "NO_PREDICTION",
+      "feature_version": null,
+      "horizons": {
+        "T+1": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 1,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+3": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 3,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+5": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 5,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        }
+      },
+      "oos": {
+        "status": "NO_PREDICTION",
+        "sample_count": 0
+      },
+      "calibration": {
+        "status": "nominal_uncalibrated"
+      },
+      "decision_basis": "none",
+      "verification_grade": "CANNOT_VERIFY"
+    },
+    {
+      "model_name": "ensemble",
+      "model_version": null,
+      "artifact_id": null,
+      "source": "prediction_event",
+      "status": "NO_PREDICTION",
+      "feature_version": null,
+      "horizons": {
+        "T+1": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 1,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+3": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 3,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        },
+        "T+5": {
+          "status": "NO_PREDICTION",
+          "horizon_days": 5,
+          "quantiles": null,
+          "buy": null,
+          "sell": null,
+          "capital_pnls": [],
+          "risk": null,
+          "reason": "无该模型真实预测事件"
+        }
+      },
+      "oos": {
+        "status": "NO_PREDICTION",
+        "sample_count": 0
+      },
+      "calibration": {
+        "status": "nominal_uncalibrated"
+      },
+      "decision_basis": "none",
+      "verification_grade": "CANNOT_VERIFY"
+    }
+  ],
+  "horizons": {
+    "T+1": {
+      "status": "ESTIMATE_ONLY",
+      "target_date": "2026-12-23",
+      "horizon_days": 1,
+      "quantiles": {
+        "high": {
+          "p10": 10.649,
+          "p25": 10.679,
+          "p50": 10.729,
+          "p75": 10.802,
+          "p90": 10.883,
+          "interval_80": [
+            10.649,
+            10.883
+          ],
+          "interval_50": [
+            10.679,
+            10.802
+          ]
+        },
+        "low": {
+          "p10": 10.409,
+          "p25": 10.486,
+          "p50": 10.551,
+          "p75": 10.599,
+          "p90": 10.629,
+          "interval_80": [
+            10.409,
+            10.629
+          ],
+          "interval_50": [
+            10.486,
+            10.599
+          ]
+        },
+        "close": {
+          "p10": 10.472,
+          "p25": 10.561,
+          "p50": 10.64,
+          "p75": 10.732,
+          "p90": 10.829,
+          "interval_80": [
+            10.472,
+            10.829
+          ],
+          "interval_50": [
+            10.561,
+            10.732
+          ]
+        }
+      },
+      "probabilities": {
+        "up": 0.3418,
+        "down": 0.3384,
+        "flat": 0.3198
+      },
+      "path_meta": {
+        "method": "single_day_mc",
+        "algorithm_version": "mc_single_v1",
+        "horizon_days": 1,
+        "seed": 20261214,
+        "mc_sims": 10000,
+        "source": "unified_predict_statistical",
+        "intraday_available": true,
+        "path": {
+          "path_max_high": {
+            "p10": 10.649,
+            "p25": 10.679,
+            "p50": 10.729,
+            "p75": 10.802,
+            "p90": 10.883,
+            "interval_80": [
+              10.649,
+              10.883
+            ],
+            "interval_50": [
+              10.679,
+              10.802
+            ]
+          },
+          "path_min_low": {
+            "p10": 10.409,
+            "p25": 10.486,
+            "p50": 10.551,
+            "p75": 10.599,
+            "p90": 10.629,
+            "interval_80": [
+              10.409,
+              10.629
+            ],
+            "interval_50": [
+              10.486,
+              10.599
+            ]
+          }
+        }
+      },
+      "risk": {
+        "mae": 0.010208,
+        "mfe": 0.010584,
+        "volatility": 0.016776315789473736,
+        "risk_reward_ratio": 1.0368,
+        "mae_source": "single_day_mc",
+        "provenance_ok": false
+      },
+      "buy": {
+        "feasible": true,
+        "decision_status": "ESTIMATE_ONLY",
+        "buy_high": 10.33,
+        "order_shares": 2900,
+        "max_acceptable_buy_price": 10.33,
+        "reasonable_buy_high": 10.33,
+        "reasonable_buy_low": null,
+        "reasonable_buy_low_reason": "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，不以涨跌停下沿或其它价格冒充合理买入下限",
+        "legal_price_limit_low": 9.45,
+        "legal_price_limit_high": 11.55,
+        "preferred_entry_price": null,
+        "net_return": 0.02793,
+        "net_rr": 1.0296,
+        "stop_ref": 10.0701,
+        "loss_amt": 1105.0789,
+        "reason": null,
+        "basis": "反向求解满足 净收益率≥r_min、最大亏损≤dd_max、净RR≥rr_min、止损可执行(含真实MAE)、整手/资金 的最高买入价 = 最高可接受买入价 = 超过此价不再买入；合理区间下限/首选挂单价需价值/入场模型依据，缺失则 null。",
+        "scenarios": {
+          "scenario_type": "model_prediction",
+          "prediction_meta": {
+            "source_model": "statistical_mc",
+            "model_version": "mc_single_v1_h1",
+            "horizon": "T+1",
+            "calibration_version": "nominal_uncalibrated",
+            "prediction_timestamp": "2026-12-22T16:11:58",
+            "prediction_status": "not_strict"
+          },
+          "quantile_check": {
+            "ordered": true,
+            "violations": [],
+            "missing": []
+          },
+          "bearish": {
+            "reference": "P10",
+            "terminal_price": 10.472,
+            "net_return": 0.0117,
+            "net_pnl": 350.768,
+            "missing_quantile": null,
+            "p25_terminal": 10.561
+          },
+          "base": {
+            "reference": "P50",
+            "terminal_price": 10.64,
+            "net_return": 0.02793,
+            "net_pnl": 837.3541,
+            "missing_quantile": null
+          },
+          "bullish": {
+            "reference": "P90",
+            "terminal_price": 10.829,
+            "net_return": 0.04619,
+            "net_pnl": 1384.7635,
+            "missing_quantile": null,
+            "p75_terminal": 10.732
+          },
+          "note": "P10/P25 为持有期终点悲观情景，非止损价、非持有期间最低价；缺失分位数返回 None。"
+        },
+        "cost_breakdown": {
+          "commission_buy": 7.4893,
+          "commission_sell": 7.714,
+          "stamp_tax": 15.428,
+          "transfer_fee_buy": 0.2996,
+          "transfer_fee_sell": 0.3086,
+          "buy_slippage": 14.9785,
+          "sell_slippage": 15.428,
+          "fixed_fee": 0.0
+        }
+      },
+      "sell": {
+        "preferred_sell_price": 10.64,
+        "take_profit_1": 10.732,
+        "take_profit_2": 10.829,
+        "stop_loss_price": 10.0701,
+        "breakeven_sell_price": 10.36,
+        "time_exit_date": "2026-12-23",
+        "time_exit_price": 10.64,
+        "scenario_pnl": {
+          "p10": {
+            "terminal_price": 10.472,
+            "net_return": 0.0117,
+            "net_pnl": 350.768
+          },
+          "p50": {
+            "terminal_price": 10.64,
+            "net_return": 0.027931,
+            "net_pnl": 837.3541
+          },
+          "p90": {
+            "terminal_price": 10.829,
+            "net_return": 0.04619,
+            "net_pnl": 1384.7635
+          }
+        },
+        "net_profit_breakdown": {
+          "p10": {
+            "expected_sell_price": 10.472,
+            "gross_profit": 411.8,
+            "commission_buy": 7.4893,
+            "commission_sell": 7.5922,
+            "stamp_tax": 15.1844,
+            "transfer_fee_buy": 0.2996,
+            "transfer_fee_sell": 0.3037,
+            "buy_slippage": 14.9785,
+            "sell_slippage": 15.1844,
+            "fixed_fee": 0.0,
+            "total_cost": 61.032,
+            "net_profit": 350.768,
+            "net_return": 0.0117,
+            "buy_amount": 29979.7673,
+            "sell_amount": 30368.8,
+            "shares": 2900,
+            "buy_price": 10.33
+          },
+          "p50": {
+            "expected_sell_price": 10.64,
+            "gross_profit": 899.0,
+            "commission_buy": 7.4893,
+            "commission_sell": 7.714,
+            "stamp_tax": 15.428,
+            "transfer_fee_buy": 0.2996,
+            "transfer_fee_sell": 0.3086,
+            "buy_slippage": 14.9785,
+            "sell_slippage": 15.428,
+            "fixed_fee": 0.0,
+            "total_cost": 61.6459,
+            "net_profit": 837.3541,
+            "net_return": 0.027931,
+            "buy_amount": 29979.7673,
+            "sell_amount": 30856.0,
+            "shares": 2900,
+            "buy_price": 10.33
+          },
+          "p90": {
+            "expected_sell_price": 10.829,
+            "gross_profit": 1447.1,
+            "commission_buy": 7.4893,
+            "commission_sell": 7.851,
+            "stamp_tax": 15.7021,
+            "transfer_fee_buy": 0.2996,
+            "transfer_fee_sell": 0.314,
+            "buy_slippage": 14.9785,
+            "sell_slippage": 15.7021,
+            "fixed_fee": 0.0,
+            "total_cost": 62.3365,
+            "net_profit": 1384.7635,
+            "net_return": 0.04619,
+            "buy_amount": 29979.7673,
+            "sell_amount": 31404.1,
+            "shares": 2900,
+            "buy_price": 10.33
+          }
+        },
+        "risk_notes": {
+          "gap_risk": "止损可能跳空成交，实际亏损可能大于止损价名义亏损",
+          "limit_move_unfillable": "跌停/涨停时可能无法成交，止盈/止损不保证执行",
+          "t_plus_1": "A股 T+1：当日买入的股份次一交易日方可卖出",
+          "same_day_tp_sl": "止盈与止损同日触发时采用保守顺序（先按止损成交处理）",
+          "p10_not_lowest": "P10 为持有期终点悲观情景价，不代表持有期间最低价",
+          "stop_unfillable": "止损价不保证成交（跳空/跌停可能无法卖出，实际亏损可能更大）",
+          "touch_probability_unverified": "止盈价触及概率未经验证，P50/P75/P90 仅为情景价，非承诺成交价"
+        }
+      },
+      "capital_pnls": [
+        {
+          "capital": 10000,
+          "shares": 900,
+          "gross": 279.0,
+          "net": 254.5867,
+          "net_return": 0.027355
+        },
+        {
+          "capital": 30000,
+          "shares": 2900,
+          "gross": 899.0,
+          "net": 837.3541,
+          "net_return": 0.027931
+        },
+        {
+          "capital": 50000,
+          "shares": 4800,
+          "gross": 1488.0,
+          "net": 1385.9655,
+          "net_return": 0.027931
+        }
+      ],
+      "path": {
+        "path_max_high": {
+          "p10": 10.649,
+          "p25": 10.679,
+          "p50": 10.729,
+          "p75": 10.802,
+          "p90": 10.883,
+          "interval_80": [
+            10.649,
+            10.883
+          ],
+          "interval_50": [
+            10.679,
+            10.802
+          ]
+        },
+        "path_min_low": {
+          "p10": 10.409,
+          "p25": 10.486,
+          "p50": 10.551,
+          "p75": 10.599,
+          "p90": 10.629,
+          "interval_80": [
+            10.409,
+            10.629
+          ],
+          "interval_50": [
+            10.486,
+            10.599
+          ]
+        }
+      },
+      "algorithm_version": "mc_single_v1",
+      "method": "single_day_mc",
+      "seed": 20261214,
+      "mc_sims": 10000
+    },
+    "T+3": {
+      "status": "ESTIMATE_ONLY",
+      "target_date": "2026-12-25",
+      "horizon_days": 3,
+      "quantiles": {
+        "high": {
+          "p10": 10.479,
+          "p25": 10.609,
+          "p50": 10.756,
+          "p75": 10.913,
+          "p90": 11.065,
+          "interval_80": [
+            10.479,
+            11.065
+          ],
+          "interval_50": [
+            10.609,
+            10.913
+          ]
+        },
+        "low": {
+          "p10": 10.258,
+          "p25": 10.4,
+          "p50": 10.549,
+          "p75": 10.695,
+          "p90": 10.832,
+          "interval_80": [
+            10.258,
+            10.832
+          ],
+          "interval_50": [
+            10.4,
+            10.695
+          ]
+        },
+        "close": {
+          "p10": 10.341,
+          "p25": 10.494,
+          "p50": 10.653,
+          "p75": 10.823,
+          "p90": 10.977,
+          "interval_80": [
+            10.341,
+            10.977
+          ],
+          "interval_50": [
+            10.494,
+            10.823
+          ]
+        }
+      },
+      "probabilities": {
+        "up": 0.377,
+        "down": 0.3292,
+        "flat": 0.2938
+      },
+      "path_meta": {
+        "method": "multi_step_daily_path_bootstrap",
+        "algorithm_version": "mc_path_v2",
+        "horizon_days": 3,
+        "seed": 23261223,
+        "mc_sims": 10000,
+        "source": "unified_predict_statistical",
+        "intraday_available": true,
+        "path": {
+          "path_max_high": {
+            "p10": 10.669,
+            "p25": 10.719,
+            "p50": 10.812,
+            "p75": 10.941,
+            "p90": 11.091,
+            "interval_80": [
+              10.669,
+              11.091
+            ],
+            "interval_50": [
+              10.719,
+              10.941
+            ]
+          },
+          "path_min_low": {
+            "p10": 10.239,
+            "p25": 10.368,
+            "p50": 10.48,
+            "p75": 10.565,
+            "p90": 10.613,
+            "interval_80": [
+              10.239,
+              10.613
+            ],
+            "interval_50": [
+              10.368,
+              10.565
+            ]
+          }
+        }
+      },
+      "risk": {
+        "mae": 0.018253,
+        "mfe": 0.020028,
+        "volatility": 0.02985074626865676,
+        "risk_reward_ratio": 1.0972,
+        "mae_source": "multi_step_daily_path_bootstrap",
+        "provenance_ok": false
+      },
+      "buy": {
+        "feasible": true,
+        "decision_status": "ESTIMATE_ONLY",
+        "buy_high": 10.15,
+        "order_shares": 2900,
+        "max_acceptable_buy_price": 10.15,
+        "reasonable_buy_high": 10.15,
+        "reasonable_buy_low": null,
+        "reasonable_buy_low_reason": "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，不以涨跌停下沿或其它价格冒充合理买入下限",
+        "legal_price_limit_low": 9.45,
+        "legal_price_limit_high": 11.55,
+        "preferred_entry_price": null,
+        "net_return": 0.04744,
+        "net_rr": 1.0157,
+        "stop_ref": 9.6955,
+        "loss_amt": 1656.599,
+        "reason": null,
+        "basis": "反向求解满足 净收益率≥r_min、最大亏损≤dd_max、净RR≥rr_min、止损可执行(含真实MAE)、整手/资金 的最高买入价 = 最高可接受买入价 = 超过此价不再买入；合理区间下限/首选挂单价需价值/入场模型依据，缺失则 null。",
+        "scenarios": {
+          "scenario_type": "model_prediction",
+          "prediction_meta": {
+            "source_model": "statistical_mc",
+            "model_version": "mc_path_v2_h3",
+            "horizon": "T+3",
+            "calibration_version": "nominal_uncalibrated",
+            "prediction_timestamp": "2026-12-22T16:11:58",
+            "prediction_status": "not_strict"
+          },
+          "quantile_check": {
+            "ordered": true,
+            "violations": [],
+            "missing": []
+          },
+          "bearish": {
+            "reference": "P10",
+            "terminal_price": 10.341,
+            "net_return": 0.01676,
+            "net_pnl": 493.7434,
+            "missing_quantile": null,
+            "p25_terminal": 10.494
+          },
+          "base": {
+            "reference": "P50",
+            "terminal_price": 10.653,
+            "net_return": 0.04744,
+            "net_pnl": 1397.4033,
+            "missing_quantile": null
+          },
+          "bullish": {
+            "reference": "P90",
+            "terminal_price": 10.977,
+            "net_return": 0.07929,
+            "net_pnl": 2335.8194,
+            "missing_quantile": null,
+            "p75_terminal": 10.823
+          },
+          "note": "P10/P25 为持有期终点悲观情景，非止损价、非持有期间最低价；缺失分位数返回 None。"
+        },
+        "cost_breakdown": {
+          "commission_buy": 7.3588,
+          "commission_sell": 7.7234,
+          "stamp_tax": 15.4469,
+          "transfer_fee_buy": 0.2944,
+          "transfer_fee_sell": 0.3089,
+          "buy_slippage": 14.7175,
+          "sell_slippage": 15.4469,
+          "fixed_fee": 0.0
+        }
+      },
+      "sell": {
+        "preferred_sell_price": 10.653,
+        "take_profit_1": 10.823,
+        "take_profit_2": 10.977,
+        "stop_loss_price": 9.6955,
+        "breakeven_sell_price": 10.18,
+        "time_exit_date": "2026-12-25",
+        "time_exit_price": 10.653,
+        "scenario_pnl": {
+          "p10": {
+            "terminal_price": 10.341,
+            "net_return": 0.016761,
+            "net_pnl": 493.7434
+          },
+          "p50": {
+            "terminal_price": 10.653,
+            "net_return": 0.047438,
+            "net_pnl": 1397.4033
+          },
+          "p90": {
+            "terminal_price": 10.977,
+            "net_return": 0.079295,
+            "net_pnl": 2335.8194
+          }
+        },
+        "net_profit_breakdown": {
+          "p10": {
+            "expected_sell_price": 10.341,
+            "gross_profit": 553.9,
+            "commission_buy": 7.3588,
+            "commission_sell": 7.4972,
+            "stamp_tax": 14.9944,
+            "transfer_fee_buy": 0.2944,
+            "transfer_fee_sell": 0.2999,
+            "buy_slippage": 14.7175,
+            "sell_slippage": 14.9944,
+            "fixed_fee": 0.0,
+            "total_cost": 60.1566,
+            "net_profit": 493.7434,
+            "net_return": 0.016761,
+            "buy_amount": 29457.3706,
+            "sell_amount": 29988.9,
+            "shares": 2900,
+            "buy_price": 10.15
+          },
+          "p50": {
+            "expected_sell_price": 10.653,
+            "gross_profit": 1458.7,
+            "commission_buy": 7.3588,
+            "commission_sell": 7.7234,
+            "stamp_tax": 15.4469,
+            "transfer_fee_buy": 0.2944,
+            "transfer_fee_sell": 0.3089,
+            "buy_slippage": 14.7175,
+            "sell_slippage": 15.4469,
+            "fixed_fee": 0.0,
+            "total_cost": 61.2967,
+            "net_profit": 1397.4033,
+            "net_return": 0.047438,
+            "buy_amount": 29457.3706,
+            "sell_amount": 30893.7,
+            "shares": 2900,
+            "buy_price": 10.15
+          },
+          "p90": {
+            "expected_sell_price": 10.977,
+            "gross_profit": 2398.3,
+            "commission_buy": 7.3588,
+            "commission_sell": 7.9583,
+            "stamp_tax": 15.9167,
+            "transfer_fee_buy": 0.2944,
+            "transfer_fee_sell": 0.3183,
+            "buy_slippage": 14.7175,
+            "sell_slippage": 15.9167,
+            "fixed_fee": 0.0,
+            "total_cost": 62.4806,
+            "net_profit": 2335.8194,
+            "net_return": 0.079295,
+            "buy_amount": 29457.3706,
+            "sell_amount": 31833.3,
+            "shares": 2900,
+            "buy_price": 10.15
+          }
+        },
+        "risk_notes": {
+          "gap_risk": "止损可能跳空成交，实际亏损可能大于止损价名义亏损",
+          "limit_move_unfillable": "跌停/涨停时可能无法成交，止盈/止损不保证执行",
+          "t_plus_1": "A股 T+1：当日买入的股份次一交易日方可卖出",
+          "same_day_tp_sl": "止盈与止损同日触发时采用保守顺序（先按止损成交处理）",
+          "p10_not_lowest": "P10 为持有期终点悲观情景价，不代表持有期间最低价",
+          "stop_unfillable": "止损价不保证成交（跳空/跌停可能无法卖出，实际亏损可能更大）",
+          "touch_probability_unverified": "止盈价触及概率未经验证，P50/P75/P90 仅为情景价，非承诺成交价"
+        }
+      },
+      "capital_pnls": [
+        {
+          "capital": 10000,
+          "shares": 900,
+          "gross": 452.7,
+          "net": 428.3576,
+          "net_return": 0.046842
+        },
+        {
+          "capital": 30000,
+          "shares": 2900,
+          "gross": 1458.7,
+          "net": 1397.4033,
+          "net_return": 0.047438
+        },
+        {
+          "capital": 50000,
+          "shares": 4900,
+          "gross": 2464.7,
+          "net": 2361.1298,
+          "net_return": 0.047438
+        }
+      ],
+      "path": {
+        "path_max_high": {
+          "p10": 10.669,
+          "p25": 10.719,
+          "p50": 10.812,
+          "p75": 10.941,
+          "p90": 11.091,
+          "interval_80": [
+            10.669,
+            11.091
+          ],
+          "interval_50": [
+            10.719,
+            10.941
+          ]
+        },
+        "path_min_low": {
+          "p10": 10.239,
+          "p25": 10.368,
+          "p50": 10.48,
+          "p75": 10.565,
+          "p90": 10.613,
+          "interval_80": [
+            10.239,
+            10.613
+          ],
+          "interval_50": [
+            10.368,
+            10.565
+          ]
+        }
+      },
+      "algorithm_version": "mc_path_v2",
+      "method": "multi_step_daily_path_bootstrap",
+      "seed": 23261223,
+      "mc_sims": 10000
+    },
+    "T+5": {
+      "status": "ESTIMATE_ONLY",
+      "target_date": "2026-12-29",
+      "horizon_days": 5,
+      "quantiles": {
+        "high": {
+          "p10": 10.381,
+          "p25": 10.565,
+          "p50": 10.764,
+          "p75": 10.974,
+          "p90": 11.18,
+          "interval_80": [
+            10.381,
+            11.18
+          ],
+          "interval_50": [
+            10.565,
+            10.974
+          ]
+        },
+        "low": {
+          "p10": 10.167,
+          "p25": 10.355,
+          "p50": 10.547,
+          "p75": 10.752,
+          "p90": 10.95,
+          "interval_80": [
+            10.167,
+            10.95
+          ],
+          "interval_50": [
+            10.355,
+            10.752
+          ]
+        },
+        "close": {
+          "p10": 10.255,
+          "p25": 10.445,
+          "p50": 10.664,
+          "p75": 10.878,
+          "p90": 11.083,
+          "interval_80": [
+            10.255,
+            11.083
+          ],
+          "interval_50": [
+            10.445,
+            10.878
+          ]
+        }
+      },
+      "probabilities": {
+        "up": 0.3804,
+        "down": 0.3298,
+        "flat": 0.2898
+      },
+      "path_meta": {
+        "method": "multi_step_daily_path_bootstrap",
+        "algorithm_version": "mc_path_v2",
+        "horizon_days": 5,
+        "seed": 25261229,
+        "mc_sims": 10000,
+        "source": "unified_predict_statistical",
+        "intraday_available": true,
+        "path": {
+          "path_max_high": {
+            "p10": 10.678,
+            "p25": 10.744,
+            "p50": 10.869,
+            "p75": 11.041,
+            "p90": 11.229,
+            "interval_80": [
+              10.678,
+              11.229
+            ],
+            "interval_50": [
+              10.744,
+              11.041
+            ]
+          },
+          "path_min_low": {
+            "p10": 10.124,
+            "p25": 10.289,
+            "p50": 10.431,
+            "p75": 10.536,
+            "p90": 10.6,
+            "interval_80": [
+              10.124,
+              10.6
+            ],
+            "interval_50": [
+              10.289,
+              10.536
+            ]
+          }
+        }
+      },
+      "risk": {
+        "mae": 0.023647,
+        "mfe": 0.026146,
+        "volatility": 0.03882220555138782,
+        "risk_reward_ratio": 1.1057,
+        "mae_source": "multi_step_daily_path_bootstrap",
+        "provenance_ok": false
+      },
+      "buy": {
+        "feasible": true,
+        "decision_status": "ESTIMATE_ONLY",
+        "buy_high": 10.03,
+        "order_shares": 2900,
+        "max_acceptable_buy_price": 10.03,
+        "reasonable_buy_high": 10.03,
+        "reasonable_buy_low": null,
+        "reasonable_buy_low_reason": "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，不以涨跌停下沿或其它价格冒充合理买入下限",
+        "legal_price_limit_low": 9.45,
+        "legal_price_limit_high": 11.55,
+        "preferred_entry_price": null,
+        "net_return": 0.06106,
+        "net_rr": 1.0154,
+        "stop_ref": 9.4459,
+        "loss_amt": 2024.0403,
+        "reason": null,
+        "basis": "反向求解满足 净收益率≥r_min、最大亏损≤dd_max、净RR≥rr_min、止损可执行(含真实MAE)、整手/资金 的最高买入价 = 最高可接受买入价 = 超过此价不再买入；合理区间下限/首选挂单价需价值/入场模型依据，缺失则 null。",
+        "scenarios": {
+          "scenario_type": "model_prediction",
+          "prediction_meta": {
+            "source_model": "statistical_mc",
+            "model_version": "mc_path_v2_h5",
+            "horizon": "T+5",
+            "calibration_version": "nominal_uncalibrated",
+            "prediction_timestamp": "2026-12-22T16:11:58",
+            "prediction_status": "not_strict"
+          },
+          "quantile_check": {
+            "ordered": true,
+            "violations": [],
+            "missing": []
+          },
+          "bearish": {
+            "reference": "P10",
+            "terminal_price": 10.255,
+            "net_return": 0.02037,
+            "net_pnl": 592.9221,
+            "missing_quantile": null,
+            "p25_terminal": 10.445
+          },
+          "base": {
+            "reference": "P50",
+            "terminal_price": 10.664,
+            "net_return": 0.06106,
+            "net_pnl": 1777.5276,
+            "missing_quantile": null
+          },
+          "bullish": {
+            "reference": "P90",
+            "terminal_price": 11.083,
+            "net_return": 0.10275,
+            "net_pnl": 2991.0966,
+            "missing_quantile": null,
+            "p75_terminal": 10.878
+          },
+          "note": "P10/P25 为持有期终点悲观情景，非止损价、非持有期间最低价；缺失分位数返回 None。"
+        },
+        "cost_breakdown": {
+          "commission_buy": 7.2717,
+          "commission_sell": 7.7314,
+          "stamp_tax": 15.4628,
+          "transfer_fee_buy": 0.2909,
+          "transfer_fee_sell": 0.3093,
+          "buy_slippage": 14.5435,
+          "sell_slippage": 15.4628,
+          "fixed_fee": 0.0
+        }
+      },
+      "sell": {
+        "preferred_sell_price": 10.664,
+        "take_profit_1": 10.878,
+        "take_profit_2": 11.083,
+        "stop_loss_price": 9.4459,
+        "breakeven_sell_price": 10.06,
+        "time_exit_date": "2026-12-29",
+        "time_exit_price": 10.664,
+        "scenario_pnl": {
+          "p10": {
+            "terminal_price": 10.255,
+            "net_return": 0.020369,
+            "net_pnl": 592.9221
+          },
+          "p50": {
+            "terminal_price": 10.664,
+            "net_return": 0.061064,
+            "net_pnl": 1777.5276
+          },
+          "p90": {
+            "terminal_price": 11.083,
+            "net_return": 0.102755,
+            "net_pnl": 2991.0966
+          }
+        },
+        "net_profit_breakdown": {
+          "p10": {
+            "expected_sell_price": 10.255,
+            "gross_profit": 652.5,
+            "commission_buy": 7.2717,
+            "commission_sell": 7.4349,
+            "stamp_tax": 14.8698,
+            "transfer_fee_buy": 0.2909,
+            "transfer_fee_sell": 0.2974,
+            "buy_slippage": 14.5435,
+            "sell_slippage": 14.8698,
+            "fixed_fee": 0.0,
+            "total_cost": 59.5779,
+            "net_profit": 592.9221,
+            "net_return": 0.020369,
+            "buy_amount": 29109.1061,
+            "sell_amount": 29739.5,
+            "shares": 2900,
+            "buy_price": 10.03
+          },
+          "p50": {
+            "expected_sell_price": 10.664,
+            "gross_profit": 1838.6,
+            "commission_buy": 7.2717,
+            "commission_sell": 7.7314,
+            "stamp_tax": 15.4628,
+            "transfer_fee_buy": 0.2909,
+            "transfer_fee_sell": 0.3093,
+            "buy_slippage": 14.5435,
+            "sell_slippage": 15.4628,
+            "fixed_fee": 0.0,
+            "total_cost": 61.0724,
+            "net_profit": 1777.5276,
+            "net_return": 0.061064,
+            "buy_amount": 29109.1061,
+            "sell_amount": 30925.6,
+            "shares": 2900,
+            "buy_price": 10.03
+          },
+          "p90": {
+            "expected_sell_price": 11.083,
+            "gross_profit": 3053.7,
+            "commission_buy": 7.2717,
+            "commission_sell": 8.0352,
+            "stamp_tax": 16.0704,
+            "transfer_fee_buy": 0.2909,
+            "transfer_fee_sell": 0.3214,
+            "buy_slippage": 14.5435,
+            "sell_slippage": 16.0704,
+            "fixed_fee": 0.0,
+            "total_cost": 62.6034,
+            "net_profit": 2991.0966,
+            "net_return": 0.102755,
+            "buy_amount": 29109.1061,
+            "sell_amount": 32140.7,
+            "shares": 2900,
+            "buy_price": 10.03
+          }
+        },
+        "risk_notes": {
+          "gap_risk": "止损可能跳空成交，实际亏损可能大于止损价名义亏损",
+          "limit_move_unfillable": "跌停/涨停时可能无法成交，止盈/止损不保证执行",
+          "t_plus_1": "A股 T+1：当日买入的股份次一交易日方可卖出",
+          "same_day_tp_sl": "止盈与止损同日触发时采用保守顺序（先按止损成交处理）",
+          "p10_not_lowest": "P10 为持有期终点悲观情景价，不代表持有期间最低价",
+          "stop_unfillable": "止损价不保证成交（跳空/跌停可能无法卖出，实际亏损可能更大）",
+          "touch_probability_unverified": "止盈价触及概率未经验证，P50/P75/P90 仅为情景价，非承诺成交价"
+        }
+      },
+      "capital_pnls": [
+        {
+          "capital": 10000,
+          "shares": 900,
+          "gross": 570.6,
+          "net": 546.3026,
+          "net_return": 0.060454
+        },
+        {
+          "capital": 30000,
+          "shares": 2900,
+          "gross": 1838.6,
+          "net": 1777.5276,
+          "net_return": 0.061064
+        },
+        {
+          "capital": 50000,
+          "shares": 4900,
+          "gross": 3106.6,
+          "net": 3003.4088,
+          "net_return": 0.061064
+        }
+      ],
+      "path": {
+        "path_max_high": {
+          "p10": 10.678,
+          "p25": 10.744,
+          "p50": 10.869,
+          "p75": 11.041,
+          "p90": 11.229,
+          "interval_80": [
+            10.678,
+            11.229
+          ],
+          "interval_50": [
+            10.744,
+            11.041
+          ]
+        },
+        "path_min_low": {
+          "p10": 10.124,
+          "p25": 10.289,
+          "p50": 10.431,
+          "p75": 10.536,
+          "p90": 10.6,
+          "interval_80": [
+            10.124,
+            10.6
+          ],
+          "interval_50": [
+            10.289,
+            10.536
+          ]
+        }
+      },
+      "algorithm_version": "mc_path_v2",
+      "method": "multi_step_daily_path_bootstrap",
+      "seed": 25261229,
+      "mc_sims": 10000
+    }
+  },
+  "chart": {
+    "history": [
+      {
+        "date": "2026-06-30",
+        "open": 8.27,
+        "close": 8.19,
+        "high": 8.28,
+        "low": 8.07
+      },
+      {
+        "date": "2026-07-01",
+        "open": 8.16,
+        "close": 8.23,
+        "high": 8.33,
+        "low": 8.12
+      },
+      {
+        "date": "2026-07-02",
+        "open": 8.29,
+        "close": 8.28,
+        "high": 8.42,
+        "low": 8.14
+      },
+      {
+        "date": "2026-07-03",
+        "open": 8.27,
+        "close": 8.27,
+        "high": 8.4,
+        "low": 8.17
+      },
+      {
+        "date": "2026-07-06",
+        "open": 8.26,
+        "close": 8.5,
+        "high": 8.51,
+        "low": 8.2
+      },
+      {
+        "date": "2026-07-07",
+        "open": 8.47,
+        "close": 8.47,
+        "high": 8.55,
+        "low": 8.36
+      },
+      {
+        "date": "2026-07-08",
+        "open": 8.43,
+        "close": 8.58,
+        "high": 8.61,
+        "low": 8.37
+      },
+      {
+        "date": "2026-07-09",
+        "open": 8.55,
+        "close": 8.56,
+        "high": 8.59,
+        "low": 8.45
+      },
+      {
+        "date": "2026-07-10",
+        "open": 8.56,
+        "close": 8.64,
+        "high": 8.69,
+        "low": 8.5
+      },
+      {
+        "date": "2026-07-13",
+        "open": 8.62,
+        "close": 8.77,
+        "high": 8.79,
+        "low": 8.59
+      },
+      {
+        "date": "2026-07-14",
+        "open": 8.78,
+        "close": 8.74,
+        "high": 8.79,
+        "low": 8.65
+      },
+      {
+        "date": "2026-07-15",
+        "open": 8.66,
+        "close": 8.89,
+        "high": 8.9,
+        "low": 8.64
+      },
+      {
+        "date": "2026-07-16",
+        "open": 8.92,
+        "close": 8.85,
+        "high": 8.94,
+        "low": 8.8
+      },
+      {
+        "date": "2026-07-17",
+        "open": 8.85,
+        "close": 8.87,
+        "high": 8.97,
+        "low": 8.82
+      },
+      {
+        "date": "2026-07-20",
+        "open": 8.85,
+        "close": 9.14,
+        "high": 9.17,
+        "low": 8.8
+      },
+      {
+        "date": "2026-07-21",
+        "open": 9.12,
+        "close": 8.95,
+        "high": 9.22,
+        "low": 8.9
+      },
+      {
+        "date": "2026-07-22",
+        "open": 8.93,
+        "close": 9.01,
+        "high": 9.01,
+        "low": 8.78
+      },
+      {
+        "date": "2026-07-23",
+        "open": 8.92,
+        "close": 9.05,
+        "high": 9.06,
+        "low": 8.91
+      },
+      {
+        "date": "2026-07-24",
+        "open": 9.08,
+        "close": 9.04,
+        "high": 9.12,
+        "low": 9.02
+      },
+      {
+        "date": "2026-07-27",
+        "open": 9.0,
+        "close": 9.05,
+        "high": 9.13,
+        "low": 8.96
+      },
+      {
+        "date": "2026-07-28",
+        "open": 9.12,
+        "close": 9.19,
+        "high": 9.21,
+        "low": 9.04
+      },
+      {
+        "date": "2026-07-29",
+        "open": 9.19,
+        "close": 9.28,
+        "high": 9.35,
+        "low": 9.17
+      },
+      {
+        "date": "2026-07-30",
+        "open": 9.26,
+        "close": 9.71,
+        "high": 9.72,
+        "low": 9.25
+      },
+      {
+        "date": "2026-07-31",
+        "open": 9.59,
+        "close": 9.51,
+        "high": 9.59,
+        "low": 9.28
+      },
+      {
+        "date": "2026-08-03",
+        "open": 9.51,
+        "close": 9.63,
+        "high": 9.65,
+        "low": 9.45
+      },
+      {
+        "date": "2026-08-04",
+        "open": 9.56,
+        "close": 9.4,
+        "high": 9.58,
+        "low": 9.35
+      },
+      {
+        "date": "2026-08-05",
+        "open": 9.49,
+        "close": 9.26,
+        "high": 9.49,
+        "low": 9.23
+      },
+      {
+        "date": "2026-08-06",
+        "open": 9.28,
+        "close": 9.29,
+        "high": 9.35,
+        "low": 9.16
+      },
+      {
+        "date": "2026-08-07",
+        "open": 9.26,
+        "close": 9.21,
+        "high": 9.29,
+        "low": 9.14
+      },
+      {
+        "date": "2026-08-10",
+        "open": 9.2,
+        "close": 9.29,
+        "high": 9.38,
+        "low": 9.16
+      },
+      {
+        "date": "2026-08-11",
+        "open": 9.27,
+        "close": 9.21,
+        "high": 9.34,
+        "low": 9.18
+      },
+      {
+        "date": "2026-08-12",
+        "open": 9.21,
+        "close": 9.17,
+        "high": 9.22,
+        "low": 9.12
+      },
+      {
+        "date": "2026-08-13",
+        "open": 9.16,
+        "close": 9.18,
+        "high": 9.2,
+        "low": 9.1
+      },
+      {
+        "date": "2026-08-14",
+        "open": 9.14,
+        "close": 9.1,
+        "high": 9.17,
+        "low": 9.06
+      },
+      {
+        "date": "2026-08-17",
+        "open": 9.09,
+        "close": 9.04,
+        "high": 9.09,
+        "low": 8.98
+      },
+      {
+        "date": "2026-08-18",
+        "open": 9.07,
+        "close": 8.97,
+        "high": 9.08,
+        "low": 8.96
+      },
+      {
+        "date": "2026-08-19",
+        "open": 9.01,
+        "close": 9.08,
+        "high": 9.09,
+        "low": 8.98
+      },
+      {
+        "date": "2026-08-20",
+        "open": 9.03,
+        "close": 9.11,
+        "high": 9.14,
+        "low": 8.98
+      },
+      {
+        "date": "2026-08-21",
+        "open": 9.09,
+        "close": 9.05,
+        "high": 9.15,
+        "low": 9.03
+      },
+      {
+        "date": "2026-08-24",
+        "open": 9.01,
+        "close": 9.22,
+        "high": 9.24,
+        "low": 9.0
+      },
+      {
+        "date": "2026-08-25",
+        "open": 9.24,
+        "close": 9.08,
+        "high": 9.28,
+        "low": 9.06
+      },
+      {
+        "date": "2026-08-26",
+        "open": 9.05,
+        "close": 9.21,
+        "high": 9.25,
+        "low": 9.02
+      },
+      {
+        "date": "2026-08-27",
+        "open": 9.18,
+        "close": 9.07,
+        "high": 9.2,
+        "low": 8.98
+      },
+      {
+        "date": "2026-08-28",
+        "open": 9.01,
+        "close": 9.0,
+        "high": 9.04,
+        "low": 8.95
+      },
+      {
+        "date": "2026-08-31",
+        "open": 9.01,
+        "close": 9.16,
+        "high": 9.18,
+        "low": 9.0
+      },
+      {
+        "date": "2026-09-01",
+        "open": 9.13,
+        "close": 9.35,
+        "high": 9.36,
+        "low": 9.1
+      },
+      {
+        "date": "2026-09-02",
+        "open": 9.35,
+        "close": 9.28,
+        "high": 9.43,
+        "low": 9.25
+      },
+      {
+        "date": "2026-09-03",
+        "open": 9.24,
+        "close": 9.27,
+        "high": 9.47,
+        "low": 9.22
+      },
+      {
+        "date": "2026-09-04",
+        "open": 9.27,
+        "close": 9.43,
+        "high": 9.45,
+        "low": 9.26
+      },
+      {
+        "date": "2026-09-07",
+        "open": 9.43,
+        "close": 9.23,
+        "high": 9.46,
+        "low": 9.19
+      },
+      {
+        "date": "2026-09-08",
+        "open": 9.21,
+        "close": 9.28,
+        "high": 9.34,
+        "low": 9.21
+      },
+      {
+        "date": "2026-09-09",
+        "open": 9.25,
+        "close": 9.23,
+        "high": 9.29,
+        "low": 9.21
+      },
+      {
+        "date": "2026-09-10",
+        "open": 9.22,
+        "close": 9.35,
+        "high": 9.36,
+        "low": 9.19
+      },
+      {
+        "date": "2026-09-11",
+        "open": 9.35,
+        "close": 9.26,
+        "high": 9.35,
+        "low": 9.22
+      },
+      {
+        "date": "2026-09-14",
+        "open": 9.28,
+        "close": 9.4,
+        "high": 9.43,
+        "low": 9.24
+      },
+      {
+        "date": "2026-09-15",
+        "open": 9.39,
+        "close": 9.18,
+        "high": 9.42,
+        "low": 9.16
+      },
+      {
+        "date": "2026-09-16",
+        "open": 9.17,
+        "close": 9.1,
+        "high": 9.2,
+        "low": 9.0
+      },
+      {
+        "date": "2026-09-17",
+        "open": 9.1,
+        "close": 9.06,
+        "high": 9.14,
+        "low": 9.03
+      },
+      {
+        "date": "2026-09-18",
+        "open": 9.05,
+        "close": 9.07,
+        "high": 9.15,
+        "low": 9.0
+      },
+      {
+        "date": "2026-09-21",
+        "open": 9.04,
+        "close": 9.01,
+        "high": 9.06,
+        "low": 8.91
+      },
+      {
+        "date": "2026-09-22",
+        "open": 9.03,
+        "close": 9.04,
+        "high": 9.07,
+        "low": 8.97
+      },
+      {
+        "date": "2026-09-23",
+        "open": 9.02,
+        "close": 8.98,
+        "high": 9.05,
+        "low": 8.95
+      },
+      {
+        "date": "2026-09-24",
+        "open": 8.99,
+        "close": 9.0,
+        "high": 9.05,
+        "low": 8.97
+      },
+      {
+        "date": "2026-09-28",
+        "open": 9.03,
+        "close": 9.16,
+        "high": 9.18,
+        "low": 9.0
+      },
+      {
+        "date": "2026-09-29",
+        "open": 9.15,
+        "close": 9.18,
+        "high": 9.25,
+        "low": 9.09
+      },
+      {
+        "date": "2026-09-30",
+        "open": 9.22,
+        "close": 9.48,
+        "high": 9.49,
+        "low": 9.16
+      },
+      {
+        "date": "2026-10-08",
+        "open": 9.45,
+        "close": 9.7,
+        "high": 9.71,
+        "low": 9.41
+      },
+      {
+        "date": "2026-10-09",
+        "open": 9.7,
+        "close": 9.54,
+        "high": 9.74,
+        "low": 9.54
+      },
+      {
+        "date": "2026-10-12",
+        "open": 9.59,
+        "close": 9.67,
+        "high": 9.7,
+        "low": 9.55
+      },
+      {
+        "date": "2026-10-13",
+        "open": 9.67,
+        "close": 9.59,
+        "high": 9.7,
+        "low": 9.57
+      },
+      {
+        "date": "2026-10-14",
+        "open": 9.6,
+        "close": 9.65,
+        "high": 9.71,
+        "low": 9.57
+      },
+      {
+        "date": "2026-10-15",
+        "open": 9.65,
+        "close": 9.64,
+        "high": 9.7,
+        "low": 9.53
+      },
+      {
+        "date": "2026-10-16",
+        "open": 9.6,
+        "close": 9.73,
+        "high": 9.79,
+        "low": 9.53
+      },
+      {
+        "date": "2026-10-19",
+        "open": 9.72,
+        "close": 9.78,
+        "high": 9.84,
+        "low": 9.65
+      },
+      {
+        "date": "2026-10-20",
+        "open": 9.79,
+        "close": 9.76,
+        "high": 9.86,
+        "low": 9.68
+      },
+      {
+        "date": "2026-10-21",
+        "open": 9.72,
+        "close": 9.66,
+        "high": 9.76,
+        "low": 9.61
+      },
+      {
+        "date": "2026-10-22",
+        "open": 9.66,
+        "close": 9.62,
+        "high": 9.73,
+        "low": 9.55
+      },
+      {
+        "date": "2026-10-23",
+        "open": 9.69,
+        "close": 9.53,
+        "high": 9.73,
+        "low": 9.52
+      },
+      {
+        "date": "2026-10-26",
+        "open": 9.48,
+        "close": 9.62,
+        "high": 9.68,
+        "low": 9.45
+      },
+      {
+        "date": "2026-10-27",
+        "open": 9.56,
+        "close": 9.82,
+        "high": 9.87,
+        "low": 9.53
+      },
+      {
+        "date": "2026-10-28",
+        "open": 9.8,
+        "close": 9.85,
+        "high": 9.93,
+        "low": 9.73
+      },
+      {
+        "date": "2026-10-29",
+        "open": 9.85,
+        "close": 9.99,
+        "high": 10.01,
+        "low": 9.84
+      },
+      {
+        "date": "2026-10-30",
+        "open": 9.98,
+        "close": 10.02,
+        "high": 10.04,
+        "low": 9.9
+      },
+      {
+        "date": "2026-11-02",
+        "open": 9.98,
+        "close": 10.06,
+        "high": 10.22,
+        "low": 9.93
+      },
+      {
+        "date": "2026-11-03",
+        "open": 10.06,
+        "close": 10.09,
+        "high": 10.18,
+        "low": 9.85
+      },
+      {
+        "date": "2026-11-04",
+        "open": 10.05,
+        "close": 10.09,
+        "high": 10.23,
+        "low": 10.05
+      },
+      {
+        "date": "2026-11-05",
+        "open": 10.09,
+        "close": 9.87,
+        "high": 10.1,
+        "low": 9.82
+      },
+      {
+        "date": "2026-11-06",
+        "open": 9.91,
+        "close": 10.03,
+        "high": 10.07,
+        "low": 9.84
+      },
+      {
+        "date": "2026-11-09",
+        "open": 9.94,
+        "close": 10.1,
+        "high": 10.15,
+        "low": 9.94
+      },
+      {
+        "date": "2026-11-10",
+        "open": 10.06,
+        "close": 10.2,
+        "high": 10.24,
+        "low": 10.0
+      },
+      {
+        "date": "2026-11-11",
+        "open": 10.22,
+        "close": 10.17,
+        "high": 10.31,
+        "low": 10.15
+      },
+      {
+        "date": "2026-11-12",
+        "open": 10.14,
+        "close": 10.21,
+        "high": 10.24,
+        "low": 10.03
+      },
+      {
+        "date": "2026-11-13",
+        "open": 10.19,
+        "close": 10.4,
+        "high": 10.44,
+        "low": 10.12
+      },
+      {
+        "date": "2026-11-16",
+        "open": 10.45,
+        "close": 10.78,
+        "high": 10.78,
+        "low": 10.39
+      },
+      {
+        "date": "2026-11-17",
+        "open": 10.78,
+        "close": 10.86,
+        "high": 10.88,
+        "low": 10.73
+      },
+      {
+        "date": "2026-11-18",
+        "open": 10.76,
+        "close": 10.72,
+        "high": 10.89,
+        "low": 10.68
+      },
+      {
+        "date": "2026-11-19",
+        "open": 10.72,
+        "close": 10.7,
+        "high": 10.82,
+        "low": 10.61
+      },
+      {
+        "date": "2026-11-20",
+        "open": 10.68,
+        "close": 10.87,
+        "high": 10.88,
+        "low": 10.6
+      },
+      {
+        "date": "2026-11-23",
+        "open": 10.8,
+        "close": 10.75,
+        "high": 10.86,
+        "low": 10.64
+      },
+      {
+        "date": "2026-11-24",
+        "open": 10.62,
+        "close": 10.69,
+        "high": 10.75,
+        "low": 10.45
+      },
+      {
+        "date": "2026-11-25",
+        "open": 10.74,
+        "close": 10.67,
+        "high": 10.79,
+        "low": 10.52
+      },
+      {
+        "date": "2026-11-26",
+        "open": 10.68,
+        "close": 10.72,
+        "high": 10.72,
+        "low": 10.53
+      },
+      {
+        "date": "2026-11-27",
+        "open": 10.69,
+        "close": 10.55,
+        "high": 10.72,
+        "low": 10.44
+      },
+      {
+        "date": "2026-11-30",
+        "open": 10.48,
+        "close": 10.23,
+        "high": 10.55,
+        "low": 10.1
+      },
+      {
+        "date": "2026-12-01",
+        "open": 10.12,
+        "close": 10.26,
+        "high": 10.26,
+        "low": 10.03
+      },
+      {
+        "date": "2026-12-02",
+        "open": 10.17,
+        "close": 10.26,
+        "high": 10.38,
+        "low": 10.1
+      },
+      {
+        "date": "2026-12-03",
+        "open": 10.29,
+        "close": 10.35,
+        "high": 10.37,
+        "low": 10.17
+      },
+      {
+        "date": "2026-12-04",
+        "open": 10.4,
+        "close": 10.41,
+        "high": 10.44,
+        "low": 10.15
+      },
+      {
+        "date": "2026-12-07",
+        "open": 10.39,
+        "close": 10.42,
+        "high": 10.42,
+        "low": 10.24
+      },
+      {
+        "date": "2026-12-08",
+        "open": 10.48,
+        "close": 10.27,
+        "high": 10.5,
+        "low": 10.18
+      },
+      {
+        "date": "2026-12-09",
+        "open": 10.32,
+        "close": 10.32,
+        "high": 10.34,
+        "low": 10.12
+      },
+      {
+        "date": "2026-12-10",
+        "open": 10.34,
+        "close": 10.27,
+        "high": 10.35,
+        "low": 10.19
+      },
+      {
+        "date": "2026-12-11",
+        "open": 10.42,
+        "close": 10.38,
+        "high": 10.43,
+        "low": 10.24
+      },
+      {
+        "date": "2026-12-14",
+        "open": 10.31,
+        "close": 10.18,
+        "high": 10.36,
+        "low": 10.11
+      },
+      {
+        "date": "2026-12-15",
+        "open": 10.21,
+        "close": 10.32,
+        "high": 10.4,
+        "low": 10.15
+      },
+      {
+        "date": "2026-12-16",
+        "open": 10.31,
+        "close": 10.4,
+        "high": 10.43,
+        "low": 10.24
+      },
+      {
+        "date": "2026-12-17",
+        "open": 10.35,
+        "close": 10.51,
+        "high": 10.59,
+        "low": 10.3
+      },
+      {
+        "date": "2026-12-18",
+        "open": 10.5,
+        "close": 10.41,
+        "high": 10.57,
+        "low": 10.36
+      },
+      {
+        "date": "2026-12-21",
+        "open": 10.38,
+        "close": 10.5,
+        "high": 10.6,
+        "low": 10.38
+      },
+      {
+        "date": "2026-12-22",
+        "open": 10.58,
+        "close": 10.64,
+        "high": 10.66,
+        "low": 10.41
+      }
+    ],
+    "current_price": 10.64,
+    "horizons": {
+      "T+1": {
+        "target_date": "2026-12-23",
+        "close": {
+          "p10": 10.472,
+          "p25": 10.561,
+          "p50": 10.64,
+          "p75": 10.732,
+          "p90": 10.829,
+          "interval_80": [
+            10.472,
+            10.829
+          ],
+          "interval_50": [
+            10.561,
+            10.732
+          ]
+        }
+      },
+      "T+3": {
+        "target_date": "2026-12-25",
+        "close": {
+          "p10": 10.341,
+          "p25": 10.494,
+          "p50": 10.653,
+          "p75": 10.823,
+          "p90": 10.977,
+          "interval_80": [
+            10.341,
+            10.977
+          ],
+          "interval_50": [
+            10.494,
+            10.823
+          ]
+        }
+      },
+      "T+5": {
+        "target_date": "2026-12-29",
+        "close": {
+          "p10": 10.255,
+          "p25": 10.445,
+          "p50": 10.664,
+          "p75": 10.878,
+          "p90": 11.083,
+          "interval_80": [
+            10.255,
+            11.083
+          ],
+          "interval_50": [
+            10.445,
+            10.878
+          ]
+        }
+      }
+    }
+  },
+  "model_reliability": {
+    "status": "BLOCKED",
+    "models": [],
+    "note": "无合格真实 OOS 样本（ELIGIBLE=0），各模型无法给出可验证 MAE/MFE/Pinball/覆盖率；不填充虚构数据。"
+  },
+  "calc_trace": {
+    "input": {
+      "current_price": 10.64,
+      "prev_close": 10.5,
+      "quote_time": "2026-12-22T16:11:58",
+      "quote_time_source": "eastmoney_f86",
+      "history_last_date": "2026-12-22",
+      "history_bars": 1204
+    },
+    "cost": {
+      "commission_rate": 0.00025,
+      "commission_min": 5.0,
+      "stamp_tax_rate": 0.0005,
+      "transfer_fee_rate": 1e-05,
+      "buy_slippage_rate": 0.0005,
+      "sell_slippage_rate": 0.0005,
+      "slippage_rate": 0.0005,
+      "lot_size": 100,
+      "tick_size": 0.01,
+      "price_limit_pct": 0.1,
+      "fixed_order_fee": 0.0,
+      "security_type": "stock",
+      "market": "cn_a_share",
+      "version": "cn_a_share_server_managed_v1",
+      "effective_date": "2026-01-01",
+      "cost_status": "server_managed_default",
+      "source": "server_managed_default(program_builtin)",
+      "confirmed_at": null
+    },
+    "models": [
+      {
+        "model_name": "statistical_mc",
+        "model_version": "unified_mc_v15_2",
+        "source": "computed_estimate_on_real_kline",
+        "status": "ESTIMATE"
+      },
+      {
+        "model_name": "lightgbm",
+        "model_version": null,
+        "source": "prediction_event",
+        "status": "NO_PREDICTION"
+      },
+      {
+        "model_name": "xgboost",
+        "model_version": null,
+        "source": "prediction_event",
+        "status": "NO_PREDICTION"
+      },
+      {
+        "model_name": "arima",
+        "model_version": null,
+        "source": "prediction_event",
+        "status": "NO_PREDICTION"
+      },
+      {
+        "model_name": "garch",
+        "model_version": null,
+        "source": "prediction_event",
+        "status": "NO_PREDICTION"
+      },
+      {
+        "model_name": "hmm",
+        "model_version": null,
+        "source": "prediction_event",
+        "status": "NO_PREDICTION"
+      },
+      {
+        "model_name": "ensemble",
+        "model_version": null,
+        "source": "prediction_event",
+        "status": "NO_PREDICTION"
+      }
+    ],
+    "decision_basis": "statistical_baseline_only",
+    "formula": {
+      "buy": "反向逐 tick 求解 净收益≥r_min / 最大亏损≤dd_max / 净RR≥rr_min / 止损可执行 / 整手资金 / 涨跌停 的最高买入价",
+      "sell": "build_exit_plan：止盈=P75/P90终点情景，首选卖出=P50，止损=stop_ref，保本价覆盖双边成本，时间退出用交易日历",
+      "net": "net_pnl = order_sell_proceeds - order_buy_cost",
+      "multi_day": "T+3/T+5 逐日路径模拟（每日按当日前收涨跌停约束），区分 intraday_path 与 close_path"
+    },
+    "block_reason_detail": "ESTIMATE 级：无真实 OOS/校准时如实标注；成本 server_managed_default、价格最新行情；非正式 OK / 非 LIVE_READY。"
+  },
+  "model_horizon_comparison": [
+    {
+      "model_name": "statistical_mc",
+      "model_version": "unified_mc_v15_2",
+      "source": "computed_estimate_on_real_kline",
+      "horizon": "T+1",
+      "horizon_days": 1,
+      "status": "ESTIMATE_ONLY",
+      "buy_range_low": null,
+      "buy_range_high": 10.33,
+      "max_acceptable_buy_price": 10.33,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": 9.45,
+      "legal_price_limit_high": 11.55,
+      "expected_sell_price": 10.64,
+      "take_profit_1": 10.732,
+      "take_profit_2": 10.829,
+      "stop_loss_price": 10.0701,
+      "breakeven_sell_price": 10.36,
+      "net_return": 0.02793,
+      "net_rr": 1.0296,
+      "loss_amt": 1105.0789,
+      "potential_loss_rate": -0.036836,
+      "actual_performance": null,
+      "verification_grade": "UNCALIBRATED_NOMINAL",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "valid_nominal_distribution_without_validated_oos_calibration"
+      ]
+    },
+    {
+      "model_name": "statistical_mc",
+      "model_version": "unified_mc_v15_2",
+      "source": "computed_estimate_on_real_kline",
+      "horizon": "T+3",
+      "horizon_days": 3,
+      "status": "ESTIMATE_ONLY",
+      "buy_range_low": null,
+      "buy_range_high": 10.15,
+      "max_acceptable_buy_price": 10.15,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": 9.45,
+      "legal_price_limit_high": 11.55,
+      "expected_sell_price": 10.653,
+      "take_profit_1": 10.823,
+      "take_profit_2": 10.977,
+      "stop_loss_price": 9.6955,
+      "breakeven_sell_price": 10.18,
+      "net_return": 0.04744,
+      "net_rr": 1.0157,
+      "loss_amt": 1656.599,
+      "potential_loss_rate": -0.05522,
+      "actual_performance": null,
+      "verification_grade": "UNCALIBRATED_NOMINAL",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "valid_nominal_distribution_without_validated_oos_calibration"
+      ]
+    },
+    {
+      "model_name": "statistical_mc",
+      "model_version": "unified_mc_v15_2",
+      "source": "computed_estimate_on_real_kline",
+      "horizon": "T+5",
+      "horizon_days": 5,
+      "status": "ESTIMATE_ONLY",
+      "buy_range_low": null,
+      "buy_range_high": 10.03,
+      "max_acceptable_buy_price": 10.03,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": 9.45,
+      "legal_price_limit_high": 11.55,
+      "expected_sell_price": 10.664,
+      "take_profit_1": 10.878,
+      "take_profit_2": 11.083,
+      "stop_loss_price": 9.4459,
+      "breakeven_sell_price": 10.06,
+      "net_return": 0.06106,
+      "net_rr": 1.0154,
+      "loss_amt": 2024.0403,
+      "potential_loss_rate": -0.067468,
+      "actual_performance": null,
+      "verification_grade": "UNCALIBRATED_NOMINAL",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "valid_nominal_distribution_without_validated_oos_calibration"
+      ]
+    },
+    {
+      "model_name": "lightgbm",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+1",
+      "horizon_days": 1,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "lightgbm",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+3",
+      "horizon_days": 3,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "lightgbm",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+5",
+      "horizon_days": 5,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "xgboost",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+1",
+      "horizon_days": 1,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "xgboost",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+3",
+      "horizon_days": 3,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "xgboost",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+5",
+      "horizon_days": 5,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "arima",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+1",
+      "horizon_days": 1,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "arima",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+3",
+      "horizon_days": 3,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "arima",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+5",
+      "horizon_days": 5,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "garch",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+1",
+      "horizon_days": 1,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "garch",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+3",
+      "horizon_days": 3,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "garch",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+5",
+      "horizon_days": 5,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "hmm",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+1",
+      "horizon_days": 1,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "hmm",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+3",
+      "horizon_days": 3,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "hmm",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+5",
+      "horizon_days": 5,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "ensemble",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+1",
+      "horizon_days": 1,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "ensemble",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+3",
+      "horizon_days": 3,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    },
+    {
+      "model_name": "ensemble",
+      "model_version": null,
+      "source": "prediction_event",
+      "horizon": "T+5",
+      "horizon_days": 5,
+      "status": "NO_PREDICTION",
+      "buy_range_low": null,
+      "buy_range_high": null,
+      "max_acceptable_buy_price": null,
+      "preferred_entry_price": null,
+      "legal_price_limit_low": null,
+      "legal_price_limit_high": null,
+      "expected_sell_price": null,
+      "take_profit_1": null,
+      "take_profit_2": null,
+      "stop_loss_price": null,
+      "breakeven_sell_price": null,
+      "net_return": null,
+      "net_rr": null,
+      "loss_amt": null,
+      "potential_loss_rate": null,
+      "actual_performance": null,
+      "verification_grade": "CANNOT_VERIFY",
+      "grade_reasons": [
+        "forward_oos_eligible=0",
+        "no_verifiable_evidence"
+      ]
+    }
+  ],
+  "verification_grade": "UNCALIBRATED_NOMINAL",
+  "verification_grade_detail": {
+    "grade": "UNCALIBRATED_NOMINAL",
+    "reasons": [
+      "forward_oos_eligible=0",
+      "valid_nominal_distribution_without_validated_oos_calibration"
+    ],
+    "adopted_model": {
+      "model_name": "statistical_mc",
+      "model_version": "unified_mc_v15_2",
+      "artifact_id": null,
+      "source": "computed_estimate_on_real_kline"
+    },
+    "horizon": "T+5",
+    "oos_status": null,
+    "note": "VERIFIED_OOS 仅在真实前向 OOS 合格样本≥阈值且校准验证通过(且完整身份匹配)时出现；当前真实 OOS 样本为 0 时只可能是 UNCALIBRATED_NOMINAL / CANNOT_VERIFY。"
+  }
+}

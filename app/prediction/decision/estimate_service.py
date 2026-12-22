@@ -497,6 +497,7 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
         hd["calibration_status"] = cal_status
         hd["evidence_mode"] = emode
         hd["pit_strict"] = bool(pit_strict)
+        hd["calibration_version"] = ev.get("calibration_version")
         horizons[label] = hd
         any_pred = True
         if (hd.get("buy") or {}).get("feasible"):
@@ -519,7 +520,45 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
     return {"model_name": model_name, "model_version": model_version, "artifact_id": aid,
             "feature_version": fv, "source": "prediction_event", "status": status,
             "horizons": horizons, "oos": oos0, "calibration": {"status": calib_used},
+            "calibration_method": "split_conformal_time_split", "calibration_method_version": "v2",
             "pit_qualification": pit_qual, "decision_basis": "real_model"}
+
+
+def _model_min_oos_mae(m):
+    vals = []
+    for l, _ in HORIZONS:
+        r = (((m.get("horizons") or {}).get(l) or {}).get("risk") or {}).get("mae")
+        if r is not None:
+            vals.append(float(r))
+    return min(vals) if vals else None
+
+
+def _model_max_buy_attr(m, key):
+    vals = []
+    for l, _ in HORIZONS:
+        b = ((m.get("horizons") or {}).get(l) or {}).get("buy") or {}
+        v = b.get(key)
+        if v is not None:
+            vals.append(float(v))
+    return max(vals) if vals else None
+
+
+def _adoption_key(m):
+    """P1-03：字典序（无任意权重/阈值）—— OOS MAE 越低越好（缺→最差）=> net_rr 越高越好 => net_return（末位裁决）。
+    避免选中"预测乐观但实际误差大"的模型；无足够 OOS 的模型不会进入真实 OK 集合。"""
+    mae = _model_min_oos_mae(m)
+    mae_key = (mae is None, mae if mae is not None else 9e9)
+    rr = _model_max_buy_attr(m, "net_rr")
+    nr = _model_max_buy_attr(m, "net_return")
+    return (mae_key, -(rr if rr is not None else -9e9), -(nr if nr is not None else -9e9))
+
+
+def select_adopted_model(models):
+    """P1-03：从 source=prediction_event 且 status=OK 的真实模型里按多准则字典序选择；无→None（不伪造）。"""
+    real_ok = [m for m in models if m.get("source") == "prediction_event" and m.get("status") == "OK"]
+    if not real_ok:
+        return None
+    return min(real_ok, key=_adoption_key)
 
 
 def build_center_payload(symbol="600000", capital=30000, history_days=120):
@@ -574,14 +613,9 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
                            "oos": {"status": "NO_PREDICTION", "sample_count": 0},
                            "calibration": {"status": "nominal_uncalibrated"}, "decision_basis": "none"})
 
-    # P1-01：采纳真实模型（OK 且至少一周期 feasible），否则统计基线；否则无有效模型
-    def _best_nr(m):
-        nrs = [((m["horizons"].get(l) or {}).get("buy") or {}).get("net_return") for l, _ in HORIZONS]
-        nrs = [x for x in nrs if x is not None]
-        return max(nrs) if nrs else -9e9
-    real_ok = [m for m in models if m.get("source") == "prediction_event" and m.get("status") == "OK"]
-    if real_ok:
-        adopted = max(real_ok, key=_best_nr)
+    # P1-03：多准则字典序选择被采纳模型（非仅最高净收益；无合格模型→统计基线，绝不伪造排名）
+    adopted = select_adopted_model(models)
+    if adopted is not None:
         horizons = adopted["horizons"]
         decision_basis = "real_model"
         adopted_model = {"model_name": adopted["model_name"], "model_version": adopted["model_version"],

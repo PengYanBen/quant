@@ -1,13 +1,16 @@
-"""Increment 26 决策 MVP — 决策卡富化（在既有 /center payload 之上补验证等级 + 模型×周期对比）。
+"""Increment 26 / 26.1 决策 MVP — 决策卡富化（在既有 /center payload 之上补验证等级 + 模型×周期对比）。
 
 纯函数 ``build_decision_card(center_payload, grade_resolver=None)``：
-- 复用 ``estimate_service.build_center_payload`` 已算好的 models / horizons / overview / model_reliability；
+- 复用 ``estimate_service.build_center_payload`` 已算好的 models / horizons / overview；
 - 为每个 model×horizon 附：决策字段（买入区间/最高买价/卖出/止盈止损/净收益/风险收益比/潜在亏损）+
-  **实际历史表现**（真实 OOS MAE/MFE/覆盖率；无合格样本→None，绝不伪造）+
-  **验证等级**（VERIFIED_OOS / WALK_FORWARD / UNCALIBRATED_NOMINAL / CANNOT_VERIFY）；
+  **该周期自身**实际历史表现（仅真实前向 OOS；无→None 不伪造）+ **验证等级**；
 - 生成 ``model_horizon_comparison`` 与整体 ``verification_grade``（取"采纳模型 @ 推荐周期"的真实等级）。
 
-不重算价格/收益公式，只做结构化富化；ELIGIBLE=0 时等级绝不为 VERIFIED_OOS。
+Increment 26.1 修正：
+- P0-01：默认 resolver 向 ``evidence_grade.grade_for_model`` 传入**完整身份**
+  (artifact_id/feature_version/calibration_version/method/method_version)；身份不齐→fail-closed，绝不 VERIFIED_OOS。
+- P1-01：每个周期的 ``has_nominal_dist`` 只由 ``is_valid_distribution``（真实有效分位分布）决定，默认 False。
+- P1-02：``actual_performance`` **严格按 symbol+horizon+model 各自的真实前向 OOS** 取值；绝不复用其他周期。
 """
 from __future__ import annotations
 
@@ -25,22 +28,56 @@ def _plrate(loss_amt, capital):
         return None
 
 
-def _perf(rm):
-    """从 model_reliability.models 的单项提取真实 OOS 指标；无合格样本→None（不伪造）。"""
-    if not isinstance(rm, dict):
+def _horizon_perf(hd):
+    """P1-02：仅返回**该预测周期自身**的真实前向 OOS 指标；非 OOS（路径模拟/研究）或缺失 → None。
+
+    绝不用 T+1 的 MAE 顶替 T+3/T+5，也绝不把研究回测/路径模拟伪装成真实前向 OOS。
+    """
+    if not isinstance(hd, dict):
         return None
-    m = rm.get("metrics") or {}
-    if m.get("path_mae") is None and m.get("path_mfe") is None \
-            and m.get("coverage_80") is None and m.get("close_mae") is None:
+    risk = hd.get("risk") or {}
+    src = risk.get("mae_source")
+    mae = risk.get("mae")
+    mfe = risk.get("mfe")
+    if src != "oos":          # 只有前向 OOS 才算“实际表现”；path_simulation 等为名义估算 → None
         return None
-    return {"sample_count": rm.get("sample_count"), "status": rm.get("status"),
-            "path_mae": m.get("path_mae"), "path_mfe": m.get("path_mfe"),
-            "close_mae": m.get("close_mae"), "coverage_80": m.get("coverage_80"),
-            "sample_period": rm.get("sample_period")}
+    if mae is None and mfe is None:
+        return None
+    return {"mae": mae, "mfe": mfe, "mae_source": src,
+            "status": hd.get("status"), "target_date": hd.get("target_date"),
+            "horizon_days": hd.get("horizon_days")}
 
 
-def _default_resolver(symbol, horizon, model_name, model_version):
-    return EG.grade_for_model(symbol, horizon, model_name, model_version)
+def _identity_for(m, hd):
+    """从模型块 + 该周期块构造完整身份（缺失即 None → fail-closed）。"""
+    hd = hd or {}
+    return {
+        "artifact_id": m.get("artifact_id"),
+        "feature_version": m.get("feature_version"),
+        "calibration_version": hd.get("calibration_version") or m.get("calibration_version"),
+        "method": m.get("calibration_method"),
+        "method_version": m.get("calibration_method_version"),
+        # P1-01：只有当该周期 close 分位分布真实有效时才允许 nominal
+        "has_nominal_dist": EG.is_valid_distribution((hd.get("quantiles") or {}).get("close")),
+    }
+
+
+def _default_resolver(symbol, horizon, model_name, model_version, identity):
+    ident = identity or {}
+    return EG.grade_for_model(
+        symbol, horizon, model_name, model_version,
+        artifact_id=ident.get("artifact_id"),
+        feature_version=ident.get("feature_version"),
+        calibration_version=ident.get("calibration_version"),
+        method=ident.get("method"), method_version=ident.get("method_version"),
+        has_nominal_dist=bool(ident.get("has_nominal_dist", False)))
+
+
+def _resolve(resolver, symbol, horizon, model_name, model_version, identity):
+    """默认走完整身份；注入的测试 resolver 保持 4 参向后兼容。"""
+    if resolver is None:
+        return _default_resolver(symbol, horizon, model_name, model_version, identity)
+    return resolver(symbol, horizon, model_name, model_version)
 
 
 def build_decision_card(center_payload, grade_resolver=None):
@@ -49,27 +86,23 @@ def build_decision_card(center_payload, grade_resolver=None):
     symbol = payload.get("symbol")
     overview = payload.get("overview") or {}
     capital = overview.get("capital")
-    rel = payload.get("model_reliability") or {}
-    rel_models = {}
-    if isinstance(rel, dict):
-        for rm in (rel.get("models") or []):
-            rel_models[(rm.get("model_name"), rm.get("model_version"))] = rm
-    resolver = grade_resolver or _default_resolver
-
     models = payload.get("models") or []
+
     models_out, comp = [], []
     for m in models:
         m = dict(m or {})
         mn, mv = m.get("model_name"), m.get("model_version")
-        perf = _perf(rel_models.get((mn, mv)))
         grades = []
+        identity_map = {}
         for label, _h in HORIZONS:
             hd = (m.get("horizons") or {}).get(label) or {}
             buy = hd.get("buy") or {}
             sell = hd.get("sell") or {}
+            identity = _identity_for(m, hd)
+            identity_map[label] = identity
             if mn:
                 try:
-                    g = resolver(symbol, label, mn, mv)
+                    g = _resolve(grade_resolver, symbol, label, mn, mv, identity)
                 except Exception:
                     g = {"grade": EG.CANNOT_VERIFY, "reasons": ["grade_resolver_error"]}
             else:
@@ -85,19 +118,17 @@ def build_decision_card(center_payload, grade_resolver=None):
                 "legal_price_limit_low": buy.get("legal_price_limit_low"),
                 "legal_price_limit_high": buy.get("legal_price_limit_high"),
                 "expected_sell_price": sell.get("preferred_sell_price"),
-                "take_profit_1": sell.get("take_profit_1"),
-                "take_profit_2": sell.get("take_profit_2"),
+                "take_profit_1": sell.get("take_profit_1"), "take_profit_2": sell.get("take_profit_2"),
                 "stop_loss_price": sell.get("stop_loss_price"),
                 "breakeven_sell_price": sell.get("breakeven_sell_price"),
-                "net_return": buy.get("net_return"),
-                "net_rr": buy.get("net_rr"),
+                "net_return": buy.get("net_return"), "net_rr": buy.get("net_rr"),
                 "loss_amt": buy.get("loss_amt"),
                 "potential_loss_rate": _plrate(buy.get("loss_amt"), capital),
-                "actual_performance": perf,
-                "verification_grade": g.get("grade"),
-                "grade_reasons": g.get("reasons"),
+                "actual_performance": _horizon_perf(hd),   # P1-02：严格按本周期真实 OOS
+                "verification_grade": g.get("grade"), "grade_reasons": g.get("reasons"),
             })
         m["verification_grade"] = EG.strongest_grade(grades)
+        m["_identity_map"] = identity_map
         models_out.append(m)
 
     adopted = overview.get("adopted_model") or None
@@ -107,10 +138,20 @@ def build_decision_card(center_payload, grade_resolver=None):
               "reasons": ["no_adopted_model" if overview.get("decision_basis") == "none"
                           else "no_selected_horizon"]}
     else:
+        adopted_identity = {}
+        for mo in models_out:
+            if (mo.get("model_name") == adopted.get("model_name")
+                    and str(mo.get("model_version")) == str(adopted.get("model_version"))):
+                adopted_identity = (mo.get("_identity_map") or {}).get(best_h) or {}
+                break
         try:
-            og = resolver(symbol, best_h, adopted.get("model_name"), adopted.get("model_version"))
+            og = _resolve(grade_resolver, symbol, best_h,
+                          adopted.get("model_name"), adopted.get("model_version"), adopted_identity)
         except Exception:
             og = {"grade": EG.CANNOT_VERIFY, "reasons": ["grade_resolver_error"]}
+
+    for mo in models_out:
+        mo.pop("_identity_map", None)
 
     payload["models"] = models_out
     payload["model_horizon_comparison"] = comp
@@ -118,8 +159,8 @@ def build_decision_card(center_payload, grade_resolver=None):
     payload["verification_grade_detail"] = {
         "grade": og.get("grade"), "reasons": og.get("reasons"),
         "adopted_model": adopted, "horizon": best_h,
-        "oos_status": (rel.get("status") if isinstance(rel, dict) else None),
-        "note": "VERIFIED_OOS 仅在真实前向 OOS 合格样本≥阈值且校准验证通过时出现；"
+        "oos_status": None,
+        "note": "VERIFIED_OOS 仅在真实前向 OOS 合格样本≥阈值且校准验证通过(且完整身份匹配)时出现；"
                 "当前真实 OOS 样本为 0 时只可能是 UNCALIBRATED_NOMINAL / CANNOT_VERIFY。",
     }
     return payload

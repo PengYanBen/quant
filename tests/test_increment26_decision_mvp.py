@@ -72,7 +72,8 @@ def test_grade_for_model_wiring_empty_oos(monkeypatch):
     from app.prediction.calibration import store as cal_store
     monkeypatch.setattr(agg, "aggregate", lambda **k: {"sample_count": 0, "min_samples": 20, "status": "BLOCKED"})
     monkeypatch.setattr(cal_store, "get_calibration_evidence", lambda **k: None)
-    r = EG.grade_for_model("600000", "T+1", "statistical_mc", "v1")
+    # Increment 26.1 P1-01：has_nominal_dist 默认 False，此处显式声明存在有效分布
+    r = EG.grade_for_model("600000", "T+1", "statistical_mc", "v1", has_nominal_dist=True)
     assert r["grade"] == EG.UNCALIBRATED_NOMINAL
 
 
@@ -81,7 +82,10 @@ def test_grade_for_model_wiring_verified(monkeypatch):
     from app.prediction.calibration import store as cal_store
     monkeypatch.setattr(agg, "aggregate", lambda **k: {"sample_count": 30, "min_samples": 20, "status": "OK"})
     monkeypatch.setattr(cal_store, "get_calibration_evidence", lambda **k: {"validated": True})
-    r = EG.grade_for_model("600000", "T+1", "statistical_mc", "v1")
+    # Increment 26.1 P0-01：VERIFIED_OOS 需完整身份齐备
+    r = EG.grade_for_model("600000", "T+1", "statistical_mc", "v1",
+                           artifact_id="art-1", feature_version="fv-2", calibration_version="cal-1",
+                           method="split_conformal_time_split", method_version="v2", has_nominal_dist=True)
     assert r["grade"] == EG.VERIFIED_OOS
 
 
@@ -141,10 +145,9 @@ def test_card_decision_none_is_cannot_verify():
 
 def test_card_actual_performance_populated_when_oos_present():
     p = _stub_payload()
-    p["model_reliability"] = {"status": "OK", "models": [{
-        "model_name": "statistical_mc", "model_version": "v1", "sample_count": 25, "status": "OK",
-        "metrics": {"path_mae": 0.012, "path_mfe": 0.02, "coverage_80": 0.79}, "sample_period": "x"}]}
+    # Increment 26.1 P1-02：实际表现来自该周期自身真实前向 OOS（risk.mae_source=="oos"），不再跨周期复用 model_reliability
+    p["models"][0]["horizons"]["T+1"]["risk"] = {"mae": 0.012, "mfe": 0.02, "mae_source": "oos"}
     card = DC.build_decision_card(p, grade_resolver=lambda s, h, mn, mv: {"grade": EG.UNCALIBRATED_NOMINAL, "reasons": []})
     r1 = [r for r in card["model_horizon_comparison"] if r["horizon"] == "T+1"][0]
     assert r1["actual_performance"] is not None
-    assert r1["actual_performance"]["path_mae"] == 0.012
+    assert r1["actual_performance"]["mae"] == 0.012
