@@ -164,8 +164,11 @@ def init_phase1_tables() -> None:
             verification_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, data_snapshot_id TEXT NOT NULL,
             content_hash TEXT NOT NULL, data_version TEXT, rule_version TEXT NOT NULL,
             raw_verified INTEGER, corp_verified INTEGER, adjust_verified INTEGER, verify_status TEXT,
+            verification_source TEXT, verification_at TEXT,
             detail_json TEXT, created REAL,
             UNIQUE(symbol, data_snapshot_id, content_hash, rule_version))""")
+        _ensure_columns(c, "forward_verification_evidence", [
+            ("verification_source", "TEXT"), ("verification_at", "TEXT")])
         c.execute("""CREATE TABLE IF NOT EXISTS forward_oos_eligible(
             prediction_event_id TEXT NOT NULL, label_id TEXT NOT NULL, verdict_json TEXT, created REAL,
             PRIMARY KEY(prediction_event_id, label_id))""")
@@ -528,13 +531,13 @@ def get_data_snapshot(snapshot_id):
     _ensure()
     with _lock, _conn() as c:
         r = c.execute("SELECT snapshot_id,symbol,source,adjust,data_asof,fingerprint,created,"
-                      "content_hash,row_count,date_min,date_max,schema_version,fetched_at,adjust_method,adjust_factor_version "
+                      "content_hash,row_count,date_min,date_max,schema_version,fetched_at,adjust_method,adjust_factor_version,source_version "
                       "FROM data_snapshot_metadata WHERE snapshot_id=?", (snapshot_id,)).fetchone()
     if not r:
         return None
     cols = ["snapshot_id", "symbol", "source", "adjust", "data_asof", "fingerprint", "created",
             "content_hash", "row_count", "date_min", "date_max", "schema_version", "fetched_at",
-            "adjust_method", "adjust_factor_version"]
+            "adjust_method", "adjust_factor_version", "source_version"]
     return dict(zip(cols, r))
 
 
@@ -1159,21 +1162,43 @@ def set_label_forward_evidence(label_id, *, label_availability_source, label_mat
         return cur.rowcount > 0
 
 
-# ================= Increment 24.1: FORWARD 资格真实性（不可变验证证据 + 原子资格声明）=================
+# ================= Increment 24.1/24.2: FORWARD 资格真实性（可信验证写入 + 原子资格声明 + 审计一致性）=================
+FORWARD_VERIFY_RULE_VERSION = "forward_capture_verify_v1"
+TRUSTED_VERIFICATION_SOURCE = "trusted_verifier_run"
+
+
+def _now_iso_utc():
+    from . import timeutil as _tu
+    try:
+        return _tu.now_iso()
+    except Exception:
+        import datetime as _dt
+        return _dt.datetime.now(_dt.timezone.utc).isoformat()
+
+
 def save_forward_verification_evidence(rec) -> str:
-    """写入不可变可信验证证据（幂等；冲突绝不覆盖，返回既有 id）。"""
+    """写入验证证据（不可变；幂等冲突返回既有 id）。
+    P0-01：不信任调用者布尔值——仅当 verification_source==TRUSTED_VERIFICATION_SOURCE 才保留传入布尔；
+    否则一律强制 UNVERIFIED + 布尔 False（仅调用存储函数并传 True 无法产生可信验证资格）。"""
     _ensure()
     import uuid as _uuid
+    trusted = (str(rec.get("verification_source") or "") == TRUSTED_VERIFICATION_SOURCE)
+    if trusted:
+        raw_v = bool(rec.get("raw_verified")); corp_v = bool(rec.get("corp_verified"))
+        adj_v = bool(rec.get("adjust_verified")); vstatus = rec.get("verify_status")
+    else:
+        raw_v = corp_v = adj_v = False; vstatus = "UNVERIFIED"
     vid = rec.get("verification_id") or ("fv-" + _uuid.uuid4().hex[:16])
     with _lock, _conn() as c:
         cur = c.execute(
             "INSERT OR IGNORE INTO forward_verification_evidence(verification_id,symbol,data_snapshot_id,"
             "content_hash,data_version,rule_version,raw_verified,corp_verified,adjust_verified,verify_status,"
-            "detail_json,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "verification_source,verification_at,detail_json,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (vid, rec.get("symbol"), rec.get("data_snapshot_id"), rec.get("content_hash"),
              rec.get("data_version"), rec.get("rule_version"),
-             int(bool(rec.get("raw_verified"))), int(bool(rec.get("corp_verified"))),
-             int(bool(rec.get("adjust_verified"))), rec.get("verify_status"),
+             int(raw_v), int(corp_v), int(adj_v), vstatus,
+             (rec.get("verification_source") or "untrusted_caller"),
+             rec.get("verification_at") or _now_iso_utc(),
              json.dumps(rec.get("detail") or {}, ensure_ascii=False, default=str), time.time()))
         if cur.rowcount == 1:
             return vid
@@ -1184,8 +1209,46 @@ def save_forward_verification_evidence(rec) -> str:
     return r[0] if r else vid
 
 
+def run_and_record_forward_verification(symbol, data_snapshot_id, *, raw_df, qfq_df, hfq_df, af_df,
+                                        div_df, cal_df, start, end, rule_version=None,
+                                        coverage_min=0.98) -> dict:
+    """唯一可信验证写入入口：实际执行 raw/公司行为/复权 验证；全通过且数据版本一致才写 VERIFIED。
+    布尔值一律由验证函数结果派生，绝不接受调用者声明。"""
+    _ensure()
+    from . import data_versioning as _dv
+    from .research import baostock_verify as _bv
+    ds = get_data_snapshot(data_snapshot_id)
+    if not ds:
+        return {"ok": False, "reason": "data_snapshot_missing", "verification_id": None}
+    try:
+        hash_match = (_dv.content_hash(qfq_df) == ds.get("content_hash"))
+    except Exception:
+        hash_match = False
+    adjust = _bv.verify_adjust_relation(raw_df, qfq_df, hfq_df, af_df)
+    corp = _bv.verify_corp_actions(af_df, div_df, window=(start, end))
+    prov = {"source": "baostock", "adjustflag": "3", "code": str(symbol),
+            "fetched_at": time.time(), "baostock_version": None}
+    rawres = _bv.verify_raw_baostock(raw_df, str(symbol), cal_df, start, end,
+                                     coverage_min=coverage_min,
+                                     corp_ok=(corp.get("status") == _bv.VERIFIED), provenance=prov)
+    adjust_ok = (adjust.get("status") == _bv.VERIFIED)
+    corp_ok = (corp.get("status") == _bv.VERIFIED)
+    raw_ok = (rawres.get("status") == _bv.VERIFIED_RAW)
+    all_ok = bool(adjust_ok and corp_ok and raw_ok and hash_match)
+    rec = {"symbol": str(symbol), "data_snapshot_id": data_snapshot_id,
+           "content_hash": ds.get("content_hash"), "data_version": ds.get("source_version"),
+           "rule_version": rule_version or FORWARD_VERIFY_RULE_VERSION,
+           "raw_verified": raw_ok, "corp_verified": corp_ok, "adjust_verified": adjust_ok,
+           "verify_status": ("VERIFIED" if all_ok else "UNVERIFIED"),
+           "verification_source": TRUSTED_VERIFICATION_SOURCE, "verification_at": _now_iso_utc(),
+           "detail": {"hash_match": hash_match, "adjust": adjust, "corp": corp, "raw": rawres}}
+    vid = save_forward_verification_evidence(rec)
+    return {"ok": all_ok, "verification_id": vid, "verify_status": rec["verify_status"],
+            "raw_verified": raw_ok, "corp_verified": corp_ok, "adjust_verified": adjust_ok,
+            "hash_match": hash_match}
+
+
 def get_forward_verification_evidence(symbol=None, data_snapshot_id=None, content_hash=None, rule_version=None):
-    """读取可信验证证据（最新一条）或 None。"""
     _ensure()
     where, args = [], []
     if symbol: where.append("symbol=?"); args.append(str(symbol))
@@ -1195,27 +1258,60 @@ def get_forward_verification_evidence(symbol=None, data_snapshot_id=None, conten
     wsql = (" WHERE " + " AND ".join(where)) if where else ""
     with _lock, _conn() as c:
         row = c.execute("SELECT verification_id,symbol,data_snapshot_id,content_hash,data_version,"
-                        "rule_version,raw_verified,corp_verified,adjust_verified,verify_status,detail_json,created "
+                        "rule_version,raw_verified,corp_verified,adjust_verified,verify_status,"
+                        "verification_source,verification_at,detail_json,created "
                         "FROM forward_verification_evidence" + wsql + " ORDER BY created DESC LIMIT 1", args).fetchone()
     if not row:
         return None
     cols = ["verification_id", "symbol", "data_snapshot_id", "content_hash", "data_version", "rule_version",
-            "raw_verified", "corp_verified", "adjust_verified", "verify_status", "detail_json", "created"]
+            "raw_verified", "corp_verified", "adjust_verified", "verify_status", "verification_source",
+            "verification_at", "detail_json", "created"]
     d = dict(zip(cols, row))
-    d["raw_verified"] = bool(d["raw_verified"]); d["corp_verified"] = bool(d["corp_verified"])
-    d["adjust_verified"] = bool(d["adjust_verified"])
+    for k in ("raw_verified", "corp_verified", "adjust_verified"):
+        d[k] = bool(d[k])
     return d
 
 
-def claim_forward_oos_eligible(prediction_event_id, label_id, verdict_json=None) -> bool:
-    """原子声明唯一有效资格（INSERT OR IGNORE + 主键唯一约束）。返回 True=首次声明成功，False=已存在(重复)。"""
+def _insert_audit_row(c, rec):
+    import uuid as _uuid
+    c.execute("INSERT INTO forward_oos_audit(audit_id,prediction_event_id,label_id,status,reasons_json,"
+              "checks_json,evidence_mode,created) VALUES(?,?,?,?,?,?,?,?)",
+              (rec.get("audit_id") or ("fa-" + _uuid.uuid4().hex[:16]),
+               rec.get("prediction_event_id"), rec.get("label_id"), rec.get("status"),
+               json.dumps(rec.get("reasons") or [], ensure_ascii=False, default=str),
+               json.dumps(rec.get("checks") or {}, ensure_ascii=False, default=str),
+               rec.get("evidence_mode"), time.time()))
+
+
+def claim_and_audit_forward_oos(prediction_event_id, label_id, *, verdict_json=None, checks=None,
+                                evidence_mode="FORWARD_CAPTURE") -> dict:
+    """P1-02：同一 SQLite 事务内完成唯一资格声明 + 审计写入；任一失败整体回滚（异常上抛，不伪装 DUPLICATE）。"""
     _ensure()
     with _lock, _conn() as c:
-        cur = c.execute(
-            "INSERT OR IGNORE INTO forward_oos_eligible(prediction_event_id,label_id,verdict_json,created) "
-            "VALUES(?,?,?,?)",
-            (prediction_event_id, label_id,
-             json.dumps(verdict_json or {}, ensure_ascii=False, default=str), time.time()))
+        cur = c.execute("INSERT OR IGNORE INTO forward_oos_eligible(prediction_event_id,label_id,verdict_json,created) "
+                        "VALUES(?,?,?,?)",
+                        (prediction_event_id, label_id,
+                         json.dumps(verdict_json or {}, ensure_ascii=False, default=str), time.time()))
+        claimed = (cur.rowcount == 1)
+        if claimed:
+            status, reasons = "FORWARD_OOS_ELIGIBLE", []
+        else:
+            status = "BLOCKED"
+            reasons = [{"code": "DUPLICATE_SAMPLE", "detail": "another valid eligibility already claimed"}]
+        _insert_audit_row(c, {"prediction_event_id": prediction_event_id, "label_id": label_id,
+                              "status": status, "reasons": reasons, "checks": checks,
+                              "evidence_mode": evidence_mode})
+    return {"claimed": claimed, "status": status, "reasons": reasons}
+
+
+def claim_forward_oos_eligible(prediction_event_id, label_id, verdict_json=None) -> bool:
+    """（兼容保留）单声明；主路径改用 claim_and_audit_forward_oos。"""
+    _ensure()
+    with _lock, _conn() as c:
+        cur = c.execute("INSERT OR IGNORE INTO forward_oos_eligible(prediction_event_id,label_id,verdict_json,created) "
+                        "VALUES(?,?,?,?)",
+                        (prediction_event_id, label_id,
+                         json.dumps(verdict_json or {}, ensure_ascii=False, default=str), time.time()))
         return cur.rowcount == 1
 
 

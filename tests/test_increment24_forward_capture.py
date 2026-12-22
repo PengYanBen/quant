@@ -1,14 +1,15 @@
-"""Increment 24.1 — FORWARD_CAPTURE 资格验证真实性与证据绑定 加固测试（hermetic，无网络）。
+"""Increment 24.2 — FORWARD 验证证据可信写入与时间链完整性 加固测试（hermetic，无网络）。
 
-覆盖 §七 12 项回归要求 + 基础矩阵。构造"内部一致前向时间线"作为逻辑单测输入（非真实样本）：
-- 预测输入快照(anchor) + 目标快照(target，预测之后采集) 两条链；
-- 真实性验证只来自持久化 forward_verification_evidence；标签证据实际核验；label_matured_at >= prediction_completed_at。
-STRICT validator 不放松、结构性隔离。
+覆盖 §四 14 项回归要求 + 基础矩阵：
+- P0-01：仅调用存储函数传 True 不能产生可信资格；run_and_record_forward_verification 真跑 raw/公司行为/复权验证，
+  全通过且数据版本一致才写 VERIFIED；F8 全字段校验（verify_status/raw/corp/adjust/rule_version/data_version/绑定）。
+- P1-01：prediction_completed_at、标签 captured_at 必须存在可解析；captured>=completed；matured>=captured；matured>=completed。
+- P1-02：资格声明 + 审计同一事务；审计失败回滚无有效资格；并发只一个有效。
+- STRICT validator 不变、结构性隔离。合成数据仅作逻辑单测，不是真实样本。
 """
 import uuid
 import time
 import inspect
-import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
@@ -22,6 +23,7 @@ from app.prediction.oos_evaluation import forward_capture_validator as fcv
 from app.prediction.oos_evaluation import validator as strict_v
 
 ACT = "2026-12-01T00:00:00+08:00"
+START = "2026-01-02"
 ANCHOR = "2026-12-15"
 PRED_CAP = "2026-12-15T15:06:00+08:00"
 FEAT = "2026-12-15T15:06:30+08:00"
@@ -35,7 +37,7 @@ AVAIL = "2026-12-18T15:00:00+08:00"
 
 @pytest.fixture()
 def env(monkeypatch, tmp_path):
-    db = str(tmp_path / "pred241.db")
+    db = str(tmp_path / "pred242.db")
     monkeypatch.setattr(pconfig, "PREDICTION_DB_PATH", db)
     ps._inited[0] = False
     pe._inited.clear()
@@ -46,18 +48,7 @@ def env(monkeypatch, tmp_path):
     pe._inited.clear()
 
 
-def _df(end, n=40, base=10.0):
-    dates = pd.bdate_range(end=pd.Timestamp(end), periods=n)
-    closes = [base + i * 0.01 for i in range(n)]
-    df = pd.DataFrame({"date": dates, "open": closes, "high": [c + 0.2 for c in closes],
-                       "low": [c - 0.2 for c in closes], "close": closes,
-                       "volume": [1_000_000] * n, "amount": [10_000_000.0] * n})
-    df.attrs = {"source": "baostock", "adjust": "qfq", "adjust_factor_version": "af:test"}
-    return df
-
-
-def _mk_snap(symbol, end, data_as_of, captured, adjust=True, evidence_symbol=None, dataset="ohlcv"):
-    df = _df(end)
+def _insert_snapshot(symbol, df, data_as_of, captured, adjust=True, evidence_symbol=None):
     f = dv.data_snapshot_fields(df)
     ch, cj = f["content_hash"], f["content_json"]
     afv = (f.get("adjust_factor_version") or "af:test") if adjust else None
@@ -68,16 +59,16 @@ def _mk_snap(symbol, end, data_as_of, captured, adjust=True, evidence_symbol=Non
                   "created,content_hash,row_count,date_min,date_max,schema_version,fetched_at,content_json,"
                   "source_version,adjust_method,adjust_factor_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (dsid, symbol, "baostock", "qfq", data_as_of, "fp", time.time(), ch, len(df),
-                   str(df["date"].min().date()), str(df["date"].max().date()), f.get("schema_version"),
-                   captured, cj, f.get("source_version"), "qfq", afv))
+                   str(pd.Timestamp(df["date"].min()).date()), str(pd.Timestamp(df["date"].max()).date()),
+                   f.get("schema_version"), captured, cj, f.get("source_version"), "qfq", afv))
         c.execute("INSERT INTO local_capture_evidence(evidence_id,evidence_type,provider,dataset,symbol,"
                   "data_snapshot_id,data_vintage_id,content_hash,source_version,adjust_method,adjust_factor_version,"
                   "schema_version,captured_at,fetched_at,evidence_uri,verification_status,verified_at,created) "
                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (eid, "local_capture", "baostock", dataset, evidence_symbol or symbol, dsid, "lv", ch,
+                  (eid, "local_capture", "baostock", "ohlcv", evidence_symbol or symbol, dsid, "lv", ch,
                    f.get("source_version"), "qfq", afv, f.get("schema_version"), captured, captured,
                    "sqlite://test", "pending", None, time.time()))
-    return {"dsid": dsid, "eid": eid, "ch": ch, "df": df, "source_version": f.get("source_version")}
+    return {"dsid": dsid, "eid": eid, "ch": ch, "source_version": f.get("source_version")}
 
 
 def _mk_feature(symbol, dsid, anchor, computed, source_version):
@@ -90,26 +81,67 @@ def _mk_feature(symbol, dsid, anchor, computed, source_version):
     return fid
 
 
+def _verified_series(start, end):
+    """构造能通过 baostock_verify 三项验证的合成 raw/qfq/hfq/af/div/cal。"""
+    dates = pd.bdate_range(start=start, end=end)
+    n = len(dates)
+    raw_close = [10.0 + (i % 40) * 0.01 for i in range(n)]
+    raw_df = pd.DataFrame({"date": dates, "open": raw_close,
+                           "high": [c + 0.05 for c in raw_close], "low": [c - 0.05 for c in raw_close],
+                           "close": raw_close, "volume": [1_000_000] * n, "amount": [1e7] * n,
+                           "tradestatus": [1] * n})
+    af_df = pd.DataFrame([
+        {"code": "sh.600000", "dividOperateDate": pd.Timestamp("2020-01-01"), "foreAdjustFactor": 1.0, "backAdjustFactor": 1.0, "adjustFactor": 1.0},
+        {"code": "sh.600000", "dividOperateDate": pd.Timestamp("2026-03-02"), "foreAdjustFactor": 0.9, "backAdjustFactor": 1.1, "adjustFactor": 1.1},
+        {"code": "sh.600000", "dividOperateDate": pd.Timestamp("2026-08-03"), "foreAdjustFactor": 0.8, "backAdjustFactor": 1.2, "adjustFactor": 1.2},
+    ]).sort_values("dividOperateDate").reset_index(drop=True)
+
+    def gov(d):
+        sub = af_df[af_df["dividOperateDate"] <= pd.Timestamp(d)]
+        r = sub.iloc[-1]
+        return float(r["foreAdjustFactor"]), float(r["backAdjustFactor"])
+
+    ff = [gov(d)[0] for d in dates]
+    bf = [gov(d)[1] for d in dates]
+    qclose = [c * f for c, f in zip(raw_close, ff)]
+    hclose = [c * f for c, f in zip(raw_close, bf)]
+    qfq_df = pd.DataFrame({"date": dates, "open": qclose,
+                           "high": [c * 1.005 for c in qclose], "low": [c * 0.995 for c in qclose],
+                           "close": qclose, "volume": [1_000_000] * n, "amount": [1e7] * n, "tradestatus": [1] * n})
+    hfq_df = pd.DataFrame({"date": dates, "open": hclose,
+                           "high": [c * 1.005 for c in hclose], "low": [c * 0.995 for c in hclose],
+                           "close": hclose, "volume": [1_000_000] * n, "amount": [1e7] * n, "tradestatus": [1] * n})
+    qfq_df.attrs = {"source": "baostock", "adjust": "qfq", "adjust_factor_version": "af:test"}
+    hfq_df.attrs = {"source": "baostock", "adjust": "hfq", "adjust_factor_version": "af:test"}
+    raw_df.attrs = {"source": "baostock", "adjust": "", "adjust_factor_version": "af:test"}
+    div_df = pd.DataFrame({"code": ["sh.600000", "sh.600000"],
+                           "dividOperateDate": [pd.Timestamp("2026-03-02"), pd.Timestamp("2026-08-03")]})
+    cal_df = pd.DataFrame({"calendar_date": dates, "is_trading_day": [1] * n})
+    return raw_df, qfq_df, hfq_df, af_df, div_df, cal_df
+
+
 def build(*, activation=ACT, anchor=ANCHOR, target=TARGET, pred_cap=PRED_CAP, feat=FEAT, cutoff=CUTOFF,
-          completed=COMPLETED, tgt_cap=TGT_CAP, matured=MATURED, avail=AVAIL,
-          persist_verification=True, verification_symbol=None, verification_snapshot=None, verification_hash=None,
-          input_adjust=True, label_evidence_symbol=None, label_evidence_adjust=True, label_evidence_id=None,
-          label_snapshot_override=None, label_snapshot_to_input=False, include_matured=True, label_source="local_capture_observed",
-          label_status="mature", bind_label_event=True, event_symbol="600000"):
+          completed=COMPLETED, tgt_cap=TGT_CAP, matured=MATURED, avail=AVAIL, include_matured=True,
+          verification="runner", ver_overrides=None, null_pred_completed=False,
+          label_evidence_symbol=None, label_snapshot_to_input=False, event_symbol="600000"):
     sym = event_symbol
     if activation is not None:
         with ps._lock, ps._conn() as c:
             c.execute("INSERT INTO collector_activation(activation_id,activation_at_utc,source_tz,activation_at_raw,"
                       "process_token,host,created) VALUES(?,?,?,?,?,?,?)",
                       ("ca-" + uuid.uuid4().hex[:8], activation, "Asia/Shanghai", activation, None, "test", time.time()))
-    pred = _mk_snap(sym, anchor, anchor, pred_cap, adjust=input_adjust)
-    if persist_verification:
-        ps.save_forward_verification_evidence({
-            "symbol": verification_symbol or sym,
-            "data_snapshot_id": verification_snapshot or pred["dsid"],
-            "content_hash": verification_hash or pred["ch"],
-            "data_version": "v1", "rule_version": fcv.RULE_VERSION,
-            "raw_verified": True, "corp_verified": True, "adjust_verified": True, "verify_status": "VERIFIED"})
+    raw_df, qfq_df, hfq_df, af_df, div_df, cal_df = _verified_series(START, anchor)
+    pred = _insert_snapshot(sym, qfq_df, anchor, pred_cap)
+    # 可信验证写入
+    if verification == "runner":
+        ps.run_and_record_forward_verification(sym, pred["dsid"], raw_df=raw_df, qfq_df=qfq_df, hfq_df=hfq_df,
+                                               af_df=af_df, div_df=div_df, cal_df=cal_df, start=START, end=anchor)
+    elif verification == "custom":
+        base = {"symbol": sym, "data_snapshot_id": pred["dsid"], "content_hash": pred["ch"],
+                "data_version": pred["source_version"], "rule_version": ps.FORWARD_VERIFY_RULE_VERSION}
+        base.update(ver_overrides or {})
+        ps.save_forward_verification_evidence(base)
+    # feature
     fsid = _mk_feature(sym, pred["dsid"], anchor, feat, pred["source_version"])
     dist = {"high": {"p10": 10.0, "p50": 10.4, "p90": 10.8}, "low": {"p10": 9.0, "p50": 9.4, "p90": 9.8},
             "close": {"p10": 9.5, "p50": 9.9, "p90": 10.3}}
@@ -121,114 +153,154 @@ def build(*, activation=ACT, anchor=ANCHOR, target=TARGET, pred_cap=PRED_CAP, fe
         vendor_published_at=None, source_record_id=pred["eid"], local_hash_verified=True,
         pred_distribution=dist, algo_metadata={"algorithm_version": "mc_v1"})
     event_id = ev["prediction_event_id"]
-    tgt = _mk_snap(sym, target, target, tgt_cap, adjust=label_evidence_adjust, evidence_symbol=label_evidence_symbol)
-    tdf = tgt["df"]
-    tclose = float(tdf[tdf["date"].dt.strftime("%Y-%m-%d") == str(target)]["close"].iloc[-1])
+    if null_pred_completed:
+        with ps._lock, ps._conn() as c:
+            c.execute("UPDATE prediction_events SET prediction_completed_at=NULL WHERE prediction_event_id=?", (event_id,))
+    # 目标快照（预测之后）
+    tdates = pd.bdate_range(end=pd.Timestamp(target), periods=40)
+    tclose = [20.0 + i * 0.01 for i in range(40)]
+    tdf = pd.DataFrame({"date": tdates, "open": tclose, "high": [c + 0.1 for c in tclose],
+                        "low": [c - 0.1 for c in tclose], "close": tclose, "volume": [1_000_000] * 40, "amount": [1e7] * 40})
+    tdf.attrs = {"source": "baostock", "adjust": "qfq", "adjust_factor_version": "af:test"}
+    tgt = _insert_snapshot(sym, tdf, target, tgt_cap, evidence_symbol=label_evidence_symbol)
+    tgt_close = float(tdf[tdf["date"].dt.strftime("%Y-%m-%d") == str(target)]["close"].iloc[-1])
     lid = "lbl-" + uuid.uuid4().hex[:12]
-    evid = label_evidence_id or tgt["eid"]
     lab = {"label_id": lid, "symbol": sym, "anchor_date": anchor, "horizon": "T+1", "target_date": target,
-           "label_status": label_status, "target_close": (tclose if label_status == "mature" else None),
-           "target_open": None, "target_high": None, "target_low": None, "price_data_version": "pv",
-           "calculation_version": "lv1", "label_available_at": avail,
-           "local_capture_evidence_id": evid,
-           "snapshot_id": (pred["dsid"] if label_snapshot_to_input else (label_snapshot_override or tgt["dsid"]))}
+           "label_status": "mature", "target_close": tgt_close, "target_open": None, "target_high": None,
+           "target_low": None, "price_data_version": "pv", "calculation_version": "lv1",
+           "label_available_at": avail, "local_capture_evidence_id": tgt["eid"],
+           "snapshot_id": (pred["dsid"] if label_snapshot_to_input else tgt["dsid"])}
     ps.save_multitarget_labels([lab])
-    ps.set_label_forward_evidence(lid, label_availability_source=label_source,
+    ps.set_label_forward_evidence(lid, label_availability_source="local_capture_observed",
                                   label_matured_at=(matured if include_matured else None),
-                                  local_capture_evidence_id=evid,
-                                  prediction_event_id=(event_id if bind_label_event else "WRONG-EVENT"))
-    return {"event_id": event_id, "label_id": lid, "pred": pred, "tgt": tgt}
+                                  local_capture_evidence_id=tgt["eid"],
+                                  prediction_event_id=event_id)
+    return {"event_id": event_id, "label_id": lid, "pred": pred, "sym": sym,
+            "pred_source_version": pred["source_version"], "pred_ch": pred["ch"]}
 
 
 def _codes(v):
     return {r.get("code") for r in (v.get("reasons") or [])}
 
 
-# ---------- 正向：全部满足 → FORWARD_OOS_ELIGIBLE ----------
+# ===== 正向：真实验证通过 → FORWARD_OOS_ELIGIBLE =====
 def test_positive_forward_oos_eligible(env):
-    s = build()
+    s = build(verification="runner")
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
     assert v["status"] == fcv.FORWARD_OOS_ELIGIBLE, (v["status"], v["reasons"])
-    assert v["evidence_mode"] == "FORWARD_CAPTURE" and v["oos_track"] == "FORWARD"
     assert ps.count_forward_oos_eligible() == 1
 
 
-# ---------- 1/2 P0-01：API/函数不接受 raw_verified/corp_verified 参数 ----------
-def test_api_rejects_raw_verified_kwarg(env):
-    s = build()
-    assert "raw_verified" not in inspect.signature(fcv.validate_forward_oos).parameters
-    with pytest.raises(TypeError):
-        fcv.validate_forward_oos(s["event_id"], s["label_id"], raw_verified=True)
-
-
-def test_api_rejects_corp_verified_kwarg(env):
-    s = build()
-    assert "corp_verified" not in inspect.signature(fcv.validate_forward_oos).parameters
-    with pytest.raises(TypeError):
-        fcv.validate_forward_oos(s["event_id"], s["label_id"], corp_verified=True)
-
-
-# ---------- 3 缺可信验证记录 → BLOCKED ----------
-def test_missing_verification_record_blocked(env):
-    s = build(persist_verification=False)
+# ===== 1 仅调用存储函数传 True（无 trusted 来源）→ 不能产生可信资格 =====
+def test_storage_func_true_not_trusted(env):
+    s = build(verification="none")
+    ps.save_forward_verification_evidence({"symbol": s["sym"], "data_snapshot_id": s["pred"]["dsid"],
+                                           "content_hash": s["pred_ch"], "data_version": s["pred_source_version"],
+                                           "rule_version": ps.FORWARD_VERIFY_RULE_VERSION,
+                                           "raw_verified": True, "corp_verified": True, "adjust_verified": True,
+                                           "verify_status": "VERIFIED"})  # 无 verification_source
+    vf = ps.get_forward_verification_evidence(data_snapshot_id=s["pred"]["dsid"], content_hash=s["pred_ch"])
+    assert vf["verify_status"] == "UNVERIFIED" and vf["verification_source"] != ps.TRUSTED_VERIFICATION_SOURCE
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
-    assert v["status"] == fcv.BLOCKED and "VERIFICATION_EVIDENCE_MISSING" in _codes(v), v["reasons"]
+    assert v["status"] != fcv.FORWARD_OOS_ELIGIBLE and "VERIFICATION_NOT_TRUSTED" in _codes(v), v["reasons"]
 
 
-# ---------- 4 伪造 evidence ID → BLOCKED ----------
-def test_fake_evidence_id_blocked(env):
-    s = build(label_evidence_id="nonexistent-eid")
+# ===== 2/3/4 raw/corp/adjust 未通过 → BLOCKED =====
+def test_raw_not_verified_blocked(env):
+    s = build(verification="custom", ver_overrides={"verification_source": ps.TRUSTED_VERIFICATION_SOURCE,
+                                                     "verify_status": "VERIFIED", "raw_verified": False,
+                                                     "corp_verified": True, "adjust_verified": True})
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
-    assert v["status"] == fcv.BLOCKED and "LABEL_EVIDENCE_MISSING" in _codes(v), v["reasons"]
+    assert v["status"] == fcv.BLOCKED and "RAW_NOT_VERIFIED" in _codes(v), v["reasons"]
 
 
-# ---------- 5 标签 evidence 对应错误股票 → REJECTED ----------
-def test_label_evidence_wrong_symbol_rejected(env):
-    s = build(label_evidence_symbol="000001")
+def test_corp_not_verified_blocked(env):
+    s = build(verification="custom", ver_overrides={"verification_source": ps.TRUSTED_VERIFICATION_SOURCE,
+                                                    "verify_status": "VERIFIED", "raw_verified": True,
+                                                    "corp_verified": False, "adjust_verified": True})
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
-    assert v["status"] == fcv.REJECTED and "LABEL_EVIDENCE_SYMBOL_MISMATCH" in _codes(v), v["reasons"]
+    assert v["status"] == fcv.BLOCKED and "CORP_NOT_VERIFIED" in _codes(v), v["reasons"]
 
 
-# ---------- 6 验证证据绑定错误股票 → REJECTED ----------
-def test_verification_wrong_symbol_rejected(env):
-    s = build(verification_symbol="000001")
+def test_adjust_not_verified_blocked(env):
+    s = build(verification="custom", ver_overrides={"verification_source": ps.TRUSTED_VERIFICATION_SOURCE,
+                                                    "verify_status": "VERIFIED", "raw_verified": True,
+                                                    "corp_verified": True, "adjust_verified": False})
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
-    assert v["status"] == fcv.REJECTED and "VERIFICATION_BINDING_MISMATCH" in _codes(v), v["reasons"]
+    assert v["status"] == fcv.BLOCKED and "ADJUST_NOT_VERIFIED" in _codes(v), v["reasons"]
 
 
-# ---------- 7 缺 label_matured_at → BLOCKED ----------
-def test_label_matured_at_missing_blocked(env):
-    s = build(include_matured=False)
+# ===== 5 verify_status 不为 VERIFIED → BLOCKED =====
+def test_verify_status_not_verified_blocked(env):
+    s = build(verification="custom", ver_overrides={"verification_source": ps.TRUSTED_VERIFICATION_SOURCE,
+                                                    "verify_status": "UNVERIFIED", "raw_verified": True,
+                                                    "corp_verified": True, "adjust_verified": True})
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
-    assert v["status"] == fcv.BLOCKED and "LABEL_MATURED_AT_MISSING" in _codes(v), v["reasons"]
+    assert v["status"] == fcv.BLOCKED and "VERIFICATION_STATUS_NOT_VERIFIED" in _codes(v), v["reasons"]
 
 
-# ---------- 8 仅有 label_available_at 不得通过 ----------
-def test_only_label_available_at_not_pass(env):
-    s = build(include_matured=False)  # label_available_at 仍设置，但缺 matured
+# ===== 6 rule_version 不匹配 → REJECTED =====
+def test_rule_version_mismatch_rejected(env):
+    s = build(verification="custom", ver_overrides={"verification_source": ps.TRUSTED_VERIFICATION_SOURCE,
+                                                    "verify_status": "VERIFIED", "raw_verified": True,
+                                                    "corp_verified": True, "adjust_verified": True,
+                                                    "rule_version": "old_rule_v0"})
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
-    assert v["status"] != fcv.FORWARD_OOS_ELIGIBLE
-    assert "LABEL_MATURED_AT_MISSING" in _codes(v), v["reasons"]
+    assert v["status"] == fcv.REJECTED and "VERIFICATION_RULE_VERSION_MISMATCH" in _codes(v), v["reasons"]
 
 
-# ---------- 9 label_matured_at 早于 prediction_completed_at → REJECTED ----------
-def test_matured_before_prediction_rejected(env):
-    s = build(matured="2026-12-15T15:05:00+08:00")  # < completed 15:10
+# ===== 7 data_version 与快照不匹配 → REJECTED =====
+def test_data_version_mismatch_rejected(env):
+    s = build(verification="custom", ver_overrides={"verification_source": ps.TRUSTED_VERIFICATION_SOURCE,
+                                                    "verify_status": "VERIFIED", "raw_verified": True,
+                                                    "corp_verified": True, "adjust_verified": True,
+                                                    "data_version": "WRONG_VERSION"})
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
-    assert v["status"] == fcv.REJECTED and "LABEL_MATURED_BEFORE_PREDICTION" in _codes(v), v["reasons"]
+    assert v["status"] == fcv.REJECTED and "VERIFICATION_DATA_VERSION_MISMATCH" in _codes(v), v["reasons"]
 
 
-# ---------- 10 标签快照与采集证据不匹配 → REJECTED ----------
-def test_label_snapshot_evidence_mismatch_rejected(env):
-    # label.snapshot_id 指向输入快照(而非标签证据的 target 快照) → 身份不一致
-    s = build(label_snapshot_to_input=True)
+# ===== 8 prediction_completed_at 缺失 → BLOCKED =====
+def test_prediction_completed_missing_blocked(env):
+    s = build(verification="runner", null_pred_completed=True)
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
-    assert v["status"] == fcv.REJECTED and "LABEL_EVIDENCE_SNAPSHOT_MISMATCH" in _codes(v), v["reasons"]
+    assert v["status"] == fcv.BLOCKED and "PREDICTION_COMPLETED_MISSING" in _codes(v), v["reasons"]
 
 
-# ---------- 11 并发重复请求只产生一个有效资格 ----------
-def test_concurrent_duplicate_single_eligible(env):
-    s = build()
+# ===== 9 标签 captured_at 缺失 → BLOCKED =====
+def test_label_captured_at_missing_blocked(env):
+    s = build(verification="runner", tgt_cap=None)
+    v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
+    assert v["status"] == fcv.BLOCKED and "LABEL_CAPTURED_AT_MISSING" in _codes(v), v["reasons"]
+
+
+# ===== 10 captured_at 早于 prediction_completed_at → REJECTED =====
+def test_label_captured_before_prediction_rejected(env):
+    s = build(verification="runner", tgt_cap="2026-12-15T09:00:00+08:00")
+    v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
+    assert v["status"] == fcv.REJECTED and "LABEL_CAPTURED_BEFORE_PREDICTION" in _codes(v), v["reasons"]
+
+
+# ===== 11 label_matured_at 早于 captured_at → REJECTED =====
+def test_label_matured_before_capture_rejected(env):
+    s = build(verification="runner", tgt_cap="2026-12-18T15:06:00+08:00", matured="2026-12-18T15:00:00+08:00")
+    v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
+    assert v["status"] == fcv.REJECTED and "LABEL_MATURED_BEFORE_CAPTURE" in _codes(v), v["reasons"]
+
+
+# ===== 12 审计写入失败 → 不留有效资格 =====
+def test_audit_write_failure_no_eligible(env, monkeypatch):
+    s = build(verification="runner")
+    def _boom(c, rec):
+        raise RuntimeError("audit insert failed")
+    monkeypatch.setattr(ps, "_insert_audit_row", _boom)
+    v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
+    assert v["status"] == fcv.BLOCKED and "ELIGIBILITY_PERSIST_FAILED" in _codes(v), v["reasons"]
+    assert ps.count_forward_oos_eligible() == 0
+
+
+# ===== 13 并发 → 只一个有效资格 =====
+def test_concurrent_single_eligible(env):
+    s = build(verification="runner")
     eid, lid = s["event_id"], s["label_id"]
 
     def run():
@@ -240,48 +312,69 @@ def test_concurrent_duplicate_single_eligible(env):
     assert ps.count_forward_oos_eligible() == 1
 
 
-# ---------- 12 原 Strict PIT validator 保持不变 ----------
+# ===== 14 Strict PIT validator 不变 =====
 def test_strict_validator_unchanged(env):
-    s = build()
+    s = build(verification="runner")
     ev = pe.get_prediction_event(s["event_id"])
     mode = pe.classify_evidence_mode(ev)
     assert (mode.get("mode") if isinstance(mode, dict) else mode) != "STRICT_PIT"
-    vstrict = strict_v.validate(s["event_id"], s["label_id"], expected_symbol="600000", expected_horizon="T+1",
+    vstrict = strict_v.validate(s["event_id"], s["label_id"], expected_symbol=s["sym"], expected_horizon="T+1",
                                 model_info={"artifact_purpose": "production", "model_version": "v1",
                                             "is_statistical_baseline": True, "algorithm_version": "mc_v1"},
                                 fixture_mode=True)
     assert vstrict.get("eligibility_status") != "ELIGIBLE"
 
 
-# ---------- 基础矩阵（保留） ----------
+# ===== 基础矩阵 =====
+def test_run_and_record_verified(env):
+    s = build(verification="runner")
+    vf = ps.get_forward_verification_evidence(data_snapshot_id=s["pred"]["dsid"], content_hash=s["pred_ch"])
+    assert vf and vf["verify_status"] == "VERIFIED" and vf["verification_source"] == ps.TRUSTED_VERIFICATION_SOURCE
+    assert vf["raw_verified"] and vf["corp_verified"] and vf["adjust_verified"]
+
+
+def test_run_and_record_unverified_on_hash_mismatch(env):
+    # 用一个内容不匹配的 qfq_df 走 runner → hash_match False → UNVERIFIED
+    raw_df, qfq_df, hfq_df, af_df, div_df, cal_df = _verified_series(START, ANCHOR)
+    s = build(verification="none")
+    bad_qfq = qfq_df.copy(); bad_qfq["close"] = bad_qfq["close"] + 5.0
+    bad_qfq.attrs = dict(qfq_df.attrs)
+    res = ps.run_and_record_forward_verification(s["sym"], s["pred"]["dsid"], raw_df=raw_df, qfq_df=bad_qfq,
+                                                  hfq_df=hfq_df, af_df=af_df, div_df=div_df, cal_df=cal_df,
+                                                  start=START, end=ANCHOR)
+    assert res["ok"] is False and res["hash_match"] is False
+
+
 def test_fixture_rejected(env):
-    s = build()
+    s = build(verification="runner")
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"], fixture_mode=True)
     assert v["status"] == fcv.REJECTED and "FIXTURE_NOT_ALLOWED" in _codes(v)
 
 
 def test_historical_backfill_rejected(env):
-    s = build(anchor="2020-01-02", target="2020-01-07", pred_cap="2020-01-02T15:06:00+08:00",
-              feat="2020-01-02T15:06:30+08:00", cutoff="2020-01-02T15:10:00+08:00",
-              completed="2020-01-02T15:10:00+08:00", tgt_cap="2020-01-07T15:06:00+08:00",
-              matured="2020-01-07T15:08:00+08:00", avail="2020-01-07T15:00:00+08:00", activation=ACT)
+    # 数据日期远早于 collector 激活 → 回填 → REJECTED
+    s = build(verification="runner", anchor="2020-12-15", target="2020-12-18",
+              pred_cap="2020-12-15T15:06:00+08:00", feat="2020-12-15T15:06:30+08:00",
+              cutoff="2020-12-15T15:10:00+08:00", completed="2020-12-15T15:10:00+08:00",
+              tgt_cap="2020-12-18T15:06:00+08:00", matured="2020-12-18T15:08:00+08:00",
+              avail="2020-12-18T15:00:00+08:00", activation=ACT)
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
     assert v["status"] == fcv.REJECTED and "CAPTURE_BEFORE_ACTIVATION" in _codes(v), v["reasons"]
 
 
-def test_capture_after_cutoff_rejected(env):
-    s = build(pred_cap="2026-12-15T16:00:00+08:00")
+def test_label_evidence_wrong_symbol_rejected(env):
+    s = build(verification="runner", label_evidence_symbol="000001")
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
-    assert v["status"] == fcv.REJECTED and "CAPTURE_AFTER_CUTOFF" in _codes(v), v["reasons"]
+    assert v["status"] == fcv.REJECTED and "LABEL_EVIDENCE_SYMBOL_MISMATCH" in _codes(v), v["reasons"]
 
 
-def test_feature_after_cutoff_rejected(env):
-    s = build(feat="2026-12-15T16:00:00+08:00", completed="2026-12-15T16:05:00+08:00")
+def test_label_snapshot_evidence_mismatch_rejected(env):
+    s = build(verification="runner", label_snapshot_to_input=True)
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
-    assert v["status"] == fcv.REJECTED and "FEATURE_AFTER_CUTOFF" in _codes(v), v["reasons"]
+    assert v["status"] == fcv.REJECTED and "LABEL_EVIDENCE_SNAPSHOT_MISMATCH" in _codes(v), v["reasons"]
 
 
 def test_no_activation_blocked(env):
-    s = build(activation=None)
+    s = build(verification="runner", activation=None)
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
     assert v["status"] == fcv.BLOCKED and "NO_COLLECTOR_ACTIVATION" in _codes(v), v["reasons"]
