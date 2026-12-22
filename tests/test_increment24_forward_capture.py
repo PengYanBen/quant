@@ -120,6 +120,21 @@ def _verified_series(start, end):
     return raw_df, qfq_df, hfq_df, af_df, div_df, cal_df
 
 
+def _direct_insert_verification(symbol, dsid, content_hash, data_version, raw, corp, adjust,
+                                verify_status, rule_version, source=None):
+    """[测试夹具] 直接写 forward_verification_evidence，仅用于 F8 读取分支覆盖（模拟已存在记录/损坏记录）。
+    不经过公开 save 路径；不改变生产可信写入逻辑（生产只能由 run_and_record 持私有 capability 写 VERIFIED）。"""
+    import uuid as _u
+    if source is None:
+        source = ps.TRUSTED_VERIFICATION_SOURCE
+    with ps._lock, ps._conn() as c:
+        c.execute("INSERT OR IGNORE INTO forward_verification_evidence(verification_id,symbol,data_snapshot_id,"
+                  "content_hash,data_version,rule_version,raw_verified,corp_verified,adjust_verified,verify_status,"
+                  "verification_source,verification_at,detail_json,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  ("fv-" + _u.uuid4().hex[:16], symbol, dsid, content_hash, data_version, rule_version,
+                   int(bool(raw)), int(bool(corp)), int(bool(adjust)), verify_status, source, None, "{}", time.time()))
+
+
 def build(*, activation=ACT, anchor=ANCHOR, target=TARGET, pred_cap=PRED_CAP, feat=FEAT, cutoff=CUTOFF,
           completed=COMPLETED, tgt_cap=TGT_CAP, matured=MATURED, avail=AVAIL, include_matured=True,
           verification="runner", ver_overrides=None, null_pred_completed=False,
@@ -137,10 +152,14 @@ def build(*, activation=ACT, anchor=ANCHOR, target=TARGET, pred_cap=PRED_CAP, fe
         ps.run_and_record_forward_verification(sym, pred["dsid"], raw_df=raw_df, qfq_df=qfq_df, hfq_df=hfq_df,
                                                af_df=af_df, div_df=div_df, cal_df=cal_df, start=START, end=anchor)
     elif verification == "custom":
-        base = {"symbol": sym, "data_snapshot_id": pred["dsid"], "content_hash": pred["ch"],
-                "data_version": pred["source_version"], "rule_version": ps.FORWARD_VERIFY_RULE_VERSION}
-        base.update(ver_overrides or {})
-        ps.save_forward_verification_evidence(base)
+        # 直接写库夹具：仅用于既有记录的 F8 读取分支覆盖（不走公开 save，不改可信写入路径）
+        o = ver_overrides or {}
+        _direct_insert_verification(sym, pred["dsid"], pred["ch"],
+                                    o.get("data_version", pred["source_version"]),
+                                    o.get("raw_verified", True), o.get("corp_verified", True),
+                                    o.get("adjust_verified", True), o.get("verify_status", "VERIFIED"),
+                                    o.get("rule_version", ps.FORWARD_VERIFY_RULE_VERSION),
+                                    o.get("verification_source", ps.TRUSTED_VERIFICATION_SOURCE))
     # feature
     fsid = _mk_feature(sym, pred["dsid"], anchor, feat, pred["source_version"])
     dist = {"high": {"p10": 10.0, "p50": 10.4, "p90": 10.8}, "low": {"p10": 9.0, "p50": 9.4, "p90": 9.8},
@@ -378,3 +397,88 @@ def test_no_activation_blocked(env):
     s = build(verification="runner", activation=None)
     v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
     assert v["status"] == fcv.BLOCKED and "NO_COLLECTOR_ACTIVATION" in _codes(v), v["reasons"]
+
+
+# ================= Increment 24.3：可信来源不可伪造 回归 =================
+def test_save_trusted_source_all_true_unverified(env):
+    # 4-1 直接调公开 save，传 trusted_verifier_run + 全 True → 必须 UNVERIFIED（不能伪造可信资格）
+    s = build(verification="none")
+    ps.save_forward_verification_evidence({"symbol": s["sym"], "data_snapshot_id": s["pred"]["dsid"],
+        "content_hash": s["pred_ch"], "data_version": s["pred_source_version"],
+        "rule_version": ps.FORWARD_VERIFY_RULE_VERSION, "raw_verified": True, "corp_verified": True,
+        "adjust_verified": True, "verify_status": "VERIFIED",
+        "verification_source": ps.TRUSTED_VERIFICATION_SOURCE})
+    vf = ps.get_forward_verification_evidence(data_snapshot_id=s["pred"]["dsid"], content_hash=s["pred_ch"])
+    assert vf["verify_status"] == "UNVERIFIED"
+    assert vf["verification_source"] != ps.TRUSTED_VERIFICATION_SOURCE
+    assert not (vf["raw_verified"] or vf["corp_verified"] or vf["adjust_verified"])
+    v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
+    assert v["status"] != fcv.FORWARD_OOS_ELIGIBLE and "VERIFICATION_NOT_TRUSTED" in _codes(v), v["reasons"]
+
+
+def test_save_other_source_value_unverified(env):
+    # 4-2 伪造 verification_source 的其他值 → 必须 UNVERIFIED
+    s = build(verification="none")
+    ps.save_forward_verification_evidence({"symbol": s["sym"], "data_snapshot_id": s["pred"]["dsid"],
+        "content_hash": s["pred_ch"], "data_version": s["pred_source_version"],
+        "rule_version": ps.FORWARD_VERIFY_RULE_VERSION, "raw_verified": True, "corp_verified": True,
+        "adjust_verified": True, "verify_status": "VERIFIED", "verification_source": "attacker_supplied"})
+    vf = ps.get_forward_verification_evidence(data_snapshot_id=s["pred"]["dsid"], content_hash=s["pred_ch"])
+    assert vf["verify_status"] == "UNVERIFIED"
+
+
+def test_save_cannot_construct_verified(env):
+    # 4-3 直接构造 VERIFIED 状态 → 无法绕过真实验证
+    s = build(verification="none")
+    ps.save_forward_verification_evidence({"symbol": s["sym"], "data_snapshot_id": s["pred"]["dsid"],
+        "content_hash": s["pred_ch"], "data_version": s["pred_source_version"],
+        "rule_version": ps.FORWARD_VERIFY_RULE_VERSION, "raw_verified": True, "corp_verified": True,
+        "adjust_verified": True, "verify_status": "VERIFIED", "verification_source": ps.TRUSTED_VERIFICATION_SOURCE})
+    vf = ps.get_forward_verification_evidence(data_snapshot_id=s["pred"]["dsid"], content_hash=s["pred_ch"])
+    assert vf["verify_status"] != "VERIFIED"
+
+
+def test_real_runner_produces_verified(env):
+    # 4-4 真实 runner 全部验证通过 → VERIFIED
+    s = build(verification="runner")
+    vf = ps.get_forward_verification_evidence(data_snapshot_id=s["pred"]["dsid"], content_hash=s["pred_ch"])
+    assert vf["verify_status"] == "VERIFIED" and vf["verification_source"] == ps.TRUSTED_VERIFICATION_SOURCE
+    assert vf["raw_verified"] and vf["corp_verified"] and vf["adjust_verified"]
+
+
+def test_runner_fail_unverified(env):
+    # 4-5 真实 runner 任一验证失败（此处公司行为失败）→ UNVERIFIED
+    raw_df, qfq_df, hfq_df, af_df, div_df, cal_df = _verified_series(START, ANCHOR)
+    s = build(verification="none")
+    empty_div = pd.DataFrame({"code": [], "dividOperateDate": []})
+    res = ps.run_and_record_forward_verification(s["sym"], s["pred"]["dsid"], raw_df=raw_df, qfq_df=qfq_df,
+        hfq_df=hfq_df, af_df=af_df, div_df=empty_div, cal_df=cal_df, start=START, end=ANCHOR)
+    assert res["ok"] is False and res["verify_status"] == "UNVERIFIED" and res["corp_verified"] is False
+
+
+def test_hash_mismatch_unverified(env):
+    # 4-6 hash 不一致 → UNVERIFIED
+    raw_df, qfq_df, hfq_df, af_df, div_df, cal_df = _verified_series(START, ANCHOR)
+    s = build(verification="none")
+    bad = qfq_df.copy(); bad["close"] = bad["close"] + 5.0; bad.attrs = dict(qfq_df.attrs)
+    res = ps.run_and_record_forward_verification(s["sym"], s["pred"]["dsid"], raw_df=raw_df, qfq_df=bad,
+        hfq_df=hfq_df, af_df=af_df, div_df=div_df, cal_df=cal_df, start=START, end=ANCHOR)
+    assert res["ok"] is False and res["hash_match"] is False
+
+
+def test_forged_record_f8_blocked(env):
+    # 4-7 F8 对伪造记录必须 BLOCKED（伪造后 verify_status=UNVERIFIED）
+    s = build(verification="none")
+    ps.save_forward_verification_evidence({"symbol": s["sym"], "data_snapshot_id": s["pred"]["dsid"],
+        "content_hash": s["pred_ch"], "data_version": s["pred_source_version"],
+        "rule_version": ps.FORWARD_VERIFY_RULE_VERSION, "raw_verified": True, "corp_verified": True,
+        "adjust_verified": True, "verify_status": "VERIFIED", "verification_source": ps.TRUSTED_VERIFICATION_SOURCE})
+    v = fcv.validate_forward_oos(s["event_id"], s["label_id"])
+    assert v["status"] == fcv.BLOCKED, v["reasons"]
+    assert ps.count_forward_oos_eligible() == 0
+
+
+def test_public_save_has_no_capability_param(env):
+    # 凭据/能力不能经公开函数参数授予
+    import inspect as _inspect
+    assert "capability" not in _inspect.signature(ps.save_forward_verification_evidence).parameters
