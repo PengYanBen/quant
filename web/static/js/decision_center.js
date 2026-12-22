@@ -51,9 +51,11 @@
       '<span class="muted tiny">　' + esc(ev.not_live_ready_reason || "") + '</span></div>';
 
     let h = "";
+    h += renderCredibility(p);
     h += renderOverview(p);
     h += renderModels(p);
     h += renderHorizons(p);
+    h += renderComparison(p);
     h += '<div class="dc-charts grid-3">' +
          '<div class="dc-mod"><div class="dc-mod-h">C. 价格走势图（K线+买区+止盈止损+预测终点区间）</div><div id="dcPriceChart" style="height:340px"></div><div class="pc-note">预测区间为<b>终点价格分布</b>（P10–P90），非必然路径；止盈止损为参考价，不保证成交。</div></div>' +
          '<div class="dc-mod"><div class="dc-mod-h">D. 收益风险（Bearish / Base / Bullish）</div><div id="dcScenarioChart" style="height:340px"></div><div id="dcScenarioNote" class="pc-note"></div></div>' +
@@ -88,6 +90,53 @@
     return h;
   }
   function statusCls(s) { if (!s) return "b-mut"; if (s === "READY") return "b-ok"; if (s === "ESTIMATE_ONLY" || s === "NA") return "b-warn"; return "b-err"; }
+
+  // ---------- Module 0: 可信等级（verification_grade + detail） ----------
+  var GRADE_CN = {
+    VERIFIED_OOS: "已验证前向 OOS（真实合格样本≥阈值且校准验证通过）",
+    WALK_FORWARD: "仅研究级 Walk-forward 回测证据（非正式前向 OOS）",
+    UNCALIBRATED_NOMINAL: "未校准名义估算（有有效分布，但无真实 OOS/校准）",
+    CANNOT_VERIFY: "无可验证证据（含缺失/fixture/无效分布）"
+  };
+  var GRADE_CLS = { VERIFIED_OOS: "b-ok", WALK_FORWARD: "b-warn", UNCALIBRATED_NOMINAL: "b-warn", CANNOT_VERIFY: "b-err" };
+  function renderCredibility(p) {
+    var g = p.verification_grade || "CANNOT_VERIFY";
+    var d = p.verification_grade_detail || {};
+    var usable = (g === "VERIFIED_OOS");
+    var reasons = (d.reasons || []).map(esc).join("；") || "-";
+    var adopted = d.adopted_model ? ((d.adopted_model.model_name || "") + " " + (d.adopted_model.model_version || "")) : "无采纳模型（统计基线 / 无有效模型）";
+    var h = '<div class="dc-mod"><div class="dc-mod-h">0. 当前预测可信等级　' + badge(g, GRADE_CLS[g] || "b-mut") + '</div>';
+    h += '<div class="dc-banner"><b>等级：' + badge(g, GRADE_CLS[g] || "b-mut") + '</b>　' + esc(GRADE_CN[g] || g) +
+         '<br>降级原因：<span class="tiny">' + esc(reasons) + '</span>' +
+         '<br>对应模型：<b>' + esc(adopted) + '</b>　对应周期：<b>' + esc(d.horizon || "-") + '</b>' +
+         '<br>是否可作为历史验证结论：<b class="' + (usable ? "p-up" : "p-down") + '">' + (usable ? "是（已验证前向 OOS）" : "否（不得当作已通过历史验证的收益结论）") + '</b></div>';
+    h += '<div class="pc-note">四状态：VERIFIED_OOS=已验证前向OOS；WALK_FORWARD=仅研究回测；UNCALIBRATED_NOMINAL=未校准名义估算；CANNOT_VERIFY=不可验证。当前无真实前向 OOS 样本时绝不显示 VERIFIED_OOS。' + esc(d.note || "") + '</div></div>';
+    return h;
+  }
+
+  // ---------- Module B-3: 模型×周期对比（消费后端 model_horizon_comparison） ----------
+  function renderComparison(p) {
+    var rows = p.model_horizon_comparison || [];
+    if (!rows.length) return "";
+    function perfTxt(ap) {
+      if (!ap) return '<span class="muted tiny">暂无真实 OOS 表现</span>';
+      return 'MAE ' + pct(ap.mae) + ' / MFE ' + pct(ap.mfe) + ' <span class="muted tiny">(样本' + esc(ap.sample_count) + ')</span>';
+    }
+    function gBadge(g) { return badge(g || "CANNOT_VERIFY", GRADE_CLS[g] || "b-mut"); }
+    var h = '<div class="dc-mod"><div class="dc-mod-h">B·模型×周期对比（后端 model_horizon_comparison 直出；无事件→NO_PREDICTION；无 OOS→暂无真实 OOS 表现；不平均冒充 Ensemble）</div><div class="pc-matrix-wrap"><table class="pc-table"><thead><tr>' +
+      '<th>模型</th><th>版本</th><th>周期</th><th>状态</th><th class="num">P10</th><th class="num">P50</th><th class="num">P90</th><th class="num">最高买</th><th class="num">目标卖</th><th class="num">净收益</th><th class="num">净RR</th><th>实际历史(MAE/MFE)</th><th>可信等级</th></tr></thead><tbody>';
+    rows.forEach(function (r) {
+      var noPred = (r.status === "NO_PREDICTION");
+      var stBadge = badge(r.status || "-", noPred ? "b-mut" : (r.status === "OK" ? "b-ok" : "b-warn"));
+      h += '<tr' + (noPred ? ' class="muted"' : '') + '><td>' + esc(r.model_name) + '</td><td class="tiny">' + esc(r.model_version || "-") + '</td><td>' + esc(r.horizon) + '</td><td>' + stBadge + '</td>' +
+        '<td class="num">' + fm(r.p10) + '</td><td class="num">' + fm(r.p50) + '</td><td class="num">' + fm(r.p90) + '</td>' +
+        '<td class="num">' + fm(r.max_acceptable_buy_price) + '</td><td class="num">' + fm(r.expected_sell_price) + '</td>' +
+        '<td class="num ' + signCls(r.net_return) + '">' + pct(r.net_return) + '</td><td class="num">' + fm(r.net_rr, 2) + '</td>' +
+        '<td class="tiny">' + perfTxt(r.actual_performance) + '</td><td>' + gBadge(r.verification_grade) + '</td></tr>';
+    });
+    h += '</tbody></table></div><div class="pc-note">各模型×周期独立；NO_PREDICTION=无真实预测事件；「暂无真实 OOS 表现」=无合格前向 OOS 样本（绝不伪造）。不同模型预测不平均、不冒充 Ensemble。</div></div>';
+    return h;
+  }
 
   // ---------- Module B ----------
   function renderHorizons(p) {
@@ -159,6 +208,7 @@
     if (rb.max_acceptable_buy_price != null) markLines.push({ yAxis: rb.max_acceptable_buy_price, name: "买入上限", lineStyle: { color: "#3b82f6", type: "dashed" }, label: { formatter: "买≤" + fm(rb.max_acceptable_buy_price), color: "#3b82f6" } });
     if (rs.take_profit_1 != null) markLines.push({ yAxis: rs.take_profit_1, name: "止盈", lineStyle: { color: "#22c55e", type: "dashed" }, label: { formatter: "止盈 " + fm(rs.take_profit_1), color: "#22c55e" } });
     if (rs.stop_loss_price != null) markLines.push({ yAxis: rs.stop_loss_price, name: "止损", lineStyle: { color: "#ef4444", type: "dashed" }, label: { formatter: "止损 " + fm(rs.stop_loss_price), color: "#ef4444" } });
+    if (rs.preferred_sell_price != null) markLines.push({ yAxis: rs.preferred_sell_price, name: "目标卖", lineStyle: { color: "#38bdf8", type: "dotted" }, label: { formatter: "目标卖 " + fm(rs.preferred_sell_price), color: "#38bdf8" } });
     if (!el._c) el._c = echarts.init(el, "dark");
     el._c.setOption({
       backgroundColor: "transparent",

@@ -186,8 +186,10 @@ def _model_oos(symbol, horizon, model_name, model_version, feature_version=None,
         if res.get("status") == "OK":
             m = res.get("metrics") or {}
             return {"status": "OK", "sample_count": res.get("sample_count"),
+                    "sample_period": res.get("sample_period"),
                     "mae": m.get("path_mae"), "mfe": m.get("path_mfe")}
-        return {"status": res.get("status"), "sample_count": res.get("sample_count")}
+        return {"status": res.get("status"), "sample_count": res.get("sample_count"),
+                "sample_period": res.get("sample_period")}
     except Exception:
         return {"status": "BLOCKED", "sample_count": 0}
 
@@ -498,6 +500,14 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
         hd["evidence_mode"] = emode
         hd["pit_strict"] = bool(pit_strict)
         hd["calibration_version"] = ev.get("calibration_version")
+        # P0-01(26.2)：附真实前向 OOS 聚合来源证明（供 decision_card 校验 actual_performance 真实性）
+        hd["oos_provenance"] = {
+            "source": "oos_aggregation", "status": oos.get("status"),
+            "sample_count": oos.get("sample_count"), "sample_period": oos.get("sample_period"),
+            "eligibility": "ELIGIBLE", "include_fixtures": False,
+            "identity": {"symbol": symbol, "horizon": label, "model_name": model_name,
+                         "model_version": model_version, "artifact_id": aid, "feature_version": fv},
+        }
         horizons[label] = hd
         any_pred = True
         if (hd.get("buy") or {}).get("feasible"):
@@ -553,9 +563,33 @@ def _adoption_key(m):
     return (mae_key, -(rr if rr is not None else -9e9), -(nr if nr is not None else -9e9))
 
 
+def _model_has_valid_oos(m):
+    """P1-01(26.2)：模型是否具备**真实前向 OOS 验证资格**（至少一个周期有合格 OOS 聚合证明）。"""
+    try:
+        from .evidence_grade import MIN_OOS_SAMPLES as _MIN
+    except Exception:
+        _MIN = 20
+    for l, _ in HORIZONS:
+        hd = (m.get("horizons") or {}).get(l) or {}
+        prov = hd.get("oos_provenance") or {}
+        sc = prov.get("sample_count")
+        try:
+            sc = int(sc)
+        except (TypeError, ValueError):
+            continue
+        if (prov.get("source") == "oos_aggregation" and prov.get("status") == "OK"
+                and sc >= _MIN and prov.get("sample_period")
+                and prov.get("eligibility") == "ELIGIBLE" and prov.get("include_fixtures") is False):
+            return True
+    return False
+
+
 def select_adopted_model(models):
-    """P1-03：从 source=prediction_event 且 status=OK 的真实模型里按多准则字典序选择；无→None（不伪造）。"""
-    real_ok = [m for m in models if m.get("source") == "prediction_event" and m.get("status") == "OK"]
+    """P1-01/P1-03(26.2)：仅从「有真实预测事件 + status=OK + 有真实前向 OOS MAE + 有合格 OOS 来源证明」的模型里
+    按多准则字典序选择；无→None（保留统计基线，不伪造排名，不把无 OOS 的模型宣传为已验证最优）。"""
+    real_ok = [m for m in models
+               if m.get("source") == "prediction_event" and m.get("status") == "OK"
+               and _model_min_oos_mae(m) is not None and _model_has_valid_oos(m)]
     if not real_ok:
         return None
     return min(real_ok, key=_adoption_key)

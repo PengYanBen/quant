@@ -147,6 +147,11 @@ def test_card_actual_performance_populated_when_oos_present():
     p = _stub_payload()
     # Increment 26.1 P1-02：实际表现来自该周期自身真实前向 OOS（risk.mae_source=="oos"），不再跨周期复用 model_reliability
     p["models"][0]["horizons"]["T+1"]["risk"] = {"mae": 0.012, "mfe": 0.02, "mae_source": "oos"}
+    # Increment 26.2 P0-01：actual_performance 需真实前向 OOS 聚合来源证明，而非仅 mae_source 字符串
+    p["models"][0]["horizons"]["T+1"]["oos_provenance"] = {
+        "source": "oos_aggregation", "status": "OK", "sample_count": 25, "sample_period": "2024-01~2024-12",
+        "eligibility": "ELIGIBLE", "include_fixtures": False,
+        "identity": {"symbol": "600000", "horizon": "T+1", "model_name": "statistical_mc", "model_version": "v1", "artifact_id": "art-1"}}
     card = DC.build_decision_card(p, grade_resolver=lambda s, h, mn, mv: {"grade": EG.UNCALIBRATED_NOMINAL, "reasons": []})
     r1 = [r for r in card["model_horizon_comparison"] if r["horizon"] == "T+1"][0]
     assert r1["actual_performance"] is not None

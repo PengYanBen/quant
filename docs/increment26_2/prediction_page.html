@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>预测中心 · InStock</title>
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script src="/static/js/echarts.min.js"></script>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="logo">📈</span>
+      <div>
+        <div class="brand-name">InStock</div>
+        <div class="brand-sub">A股智能分析</div>
+      </div>
+    </div>
+    <nav class="nav">
+      
+      <a href="/" class="nav-item ">
+        <span class="nav-icon">📊</span><span>仪表盘</span>
+      </a>
+      
+      <a href="/kline" class="nav-item ">
+        <span class="nav-icon">📈</span><span>K线分析</span>
+      </a>
+      
+      <a href="/screen" class="nav-item ">
+        <span class="nav-icon">🔍</span><span>智能选股</span>
+      </a>
+      
+      <a href="/strategies" class="nav-item ">
+        <span class="nav-icon">🧠</span><span>策略回测</span>
+      </a>
+      
+      <a href="/data" class="nav-item ">
+        <span class="nav-icon">🗂️</span><span>每日数据</span>
+      </a>
+      
+      <a href="/trade" class="nav-item ">
+        <span class="nav-icon">💰</span><span>模拟交易</span>
+      </a>
+      
+      <a href="/agent" class="nav-item ">
+        <span class="nav-icon">🤖</span><span>AI选股</span>
+      </a>
+      
+      <a href="/prediction" class="nav-item active">
+        <span class="nav-icon">🔮</span><span>次日预测</span>
+      </a>
+      
+    </nav>
+    <div class="sidebar-foot">
+      <div class="muted tiny">数据来源：东方财富 · akshare</div>
+      <div class="muted tiny">仅供学习研究，投资需谨慎</div>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <button class="menu-btn" onclick="document.body.classList.toggle('nav-open')">☰</button>
+      <div class="top-title">预测中心 · 多周期价格概率预测</div>
+      <div class="top-search">
+        <input id="globalSearch" placeholder="搜索股票代码 / 名称，回车跳转…" autocomplete="off">
+      </div>
+    </header>
+    <div class="content">
+      
+<style>
+  .pc-step{margin-bottom:14px}
+  .pc-step-title{font-weight:600;margin-bottom:8px;font-size:14px;color:var(--txt)}
+  .pc-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .pc-chips{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;min-height:8px}
+  .pc-chip{display:inline-flex;align-items:center;gap:6px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:3px 8px;font-size:12px}
+  .pc-chip a{color:#ef4444;text-decoration:none;cursor:pointer}
+  .pc-hz label{margin-right:14px;font-size:13px;color:var(--txt)}
+  .pc-tabs{display:flex;gap:6px;border-bottom:1px solid var(--line);margin-bottom:4px;flex-wrap:wrap}
+  .pc-tab{background:transparent;border:0;padding:8px 14px;cursor:pointer;color:var(--muted,#8b97a8);border-bottom:2px solid transparent;font-size:14px}
+  .pc-tab.active{color:var(--txt);border-bottom-color:#3b82f6;font-weight:600}
+  .pc-badge{display:inline-block;padding:2px 7px;border-radius:6px;font-size:11px;font-weight:600;white-space:nowrap}
+  .b-ok{background:rgba(34,197,94,.14);color:#22c55e}
+  .b-warn{background:rgba(245,158,11,.16);color:#f59e0b}
+  .b-err{background:rgba(239,68,68,.16);color:#ef4444}
+  .b-mut{background:rgba(148,163,184,.18);color:#94a3b8}
+  .b-blue{background:rgba(59,130,246,.16);color:#3b82f6}
+  .pc-stock{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:14px}
+  .pc-stock-h{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+  .pc-stock-h .nm{font-weight:700;font-size:15px;color:var(--txt)}
+  .pc-table{width:100%;border-collapse:collapse;font-size:12px}
+  .pc-table th,.pc-table td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;color:var(--txt)}
+  .pc-table th{color:var(--muted,#8b97a8);font-weight:500}
+  .pc-table td.num,.pc-table th.num{text-align:right}
+  .pc-matrix-wrap{overflow-x:auto}
+  .pc-extra{display:none}
+  .pc-note{font-size:11px;color:var(--muted,#8b97a8);margin-top:8px;line-height:1.7}
+  .grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+  @media(max-width:900px){.grid-3{grid-template-columns:1fr}}
+  .p-up{color:#22c55e}.p-down{color:#ef4444}
+
+  .dc-banner{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35);border-radius:10px;padding:8px 12px;font-size:13px;margin-bottom:10px;color:var(--txt)}
+  .dc-mod{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:12px}
+  .dc-mod-h{font-weight:600;font-size:14px;margin-bottom:8px;color:var(--txt)}
+  .dc-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  @media(max-width:900px){.dc-grid{grid-template-columns:1fr 1fr}}
+  .dc-kv{background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:8px 10px}
+  .dc-k{font-size:11px;color:var(--muted,#8b97a8)}
+  .dc-v{font-size:15px;font-weight:600;color:var(--txt);margin-top:2px}
+  .dc-hz-wrap{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  @media(max-width:1000px){.dc-hz-wrap{grid-template-columns:1fr}}
+  .dc-hz-card{border:1px solid var(--line);border-radius:10px;padding:10px}
+  .dc-hz-title{font-weight:600;font-size:13px;margin-bottom:6px;color:var(--txt)}
+  .dc-charts{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:1000px){.dc-charts{grid-template-columns:1fr}}
+  .dc-link{color:#3b82f6;cursor:pointer}
+  .dc-modal{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9999;display:flex;align-items:center;justify-content:center}
+  .dc-modal-inner{background:var(--card,#0f1620);border:1px solid var(--line);border-radius:12px;max-width:900px;width:92%;max-height:82vh;overflow:auto;padding:16px}
+  .dc-modal-h{font-weight:700;font-size:15px;margin-bottom:10px;color:var(--txt)}
+  .dc-x{float:right;cursor:pointer;color:#ef4444}
+  .dc-trace h4{margin:12px 0 4px;font-size:13px;color:var(--txt)}
+  .dc-trace pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;font-size:11px;white-space:pre-wrap;word-break:break-all;color:var(--txt);max-height:220px;overflow:auto}
+</style>
+
+<!-- 统一预测入口 -->
+<div class="card">
+  <div class="pc-step">
+    <div class="pc-step-title">① 选择标的（手动输入 / 核心自选池 / 涨幅榜）</div>
+    <div class="pc-row">
+      <input id="pcCodesInput" placeholder="输入代码，逗号或空格分隔，如 600519 000858"
+             style="padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);width:320px">
+      <button class="btn" onclick="pcAddCodes()">添加</button>
+      <button class="btn" onclick="pcLoadPool()">载入核心自选池</button>
+      <button class="btn" onclick="pcLoadGainers()">载入涨幅榜Top10</button>
+      <span class="muted tiny" id="pcLimitHint"></span>
+    </div>
+    <div id="pcSelected" class="pc-chips"></div>
+  </div>
+  <div class="pc-step">
+    <div class="pc-step-title">② 基准日期（默认今天；最近交易日/昨日/自定义）</div>
+    <div class="pc-row">
+      <button class="btn" onclick="pcSetDate('latest')">最近交易日</button>
+      <button class="btn" onclick="pcSetDate('yesterday')">昨日</button>
+      <input id="pcDate" type="date" style="padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt)">
+      <span class="muted tiny" id="pcDateNote"></span>
+    </div>
+  </div>
+  <div class="pc-step">
+    <div class="pc-step-title">③ 预测模式</div>
+    <select id="pcMode" onchange="pcModeNote()" style="padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);min-width:400px">
+      <option value="current_model_replay">当前模型回看（非严格 · 分布含基准日之后数据）</option>
+      <option value="strict_point_in_time">严格历史模拟（Point-in-Time · 仅用基准日前已成熟样本）</option>
+    </select>
+    <div class="pc-note" id="pcModeNote"></div>
+  </div>
+  <div class="pc-step">
+    <div class="pc-step-title">④ 预测周期 <span class="muted tiny">（默认 T+1/T+3/T+5；周期来自后端 /horizons 配置）</span></div>
+    <div id="pcHorizons" class="pc-hz"></div>
+  </div>
+  <div class="pc-row" style="margin-top:6px">
+    <button class="btn primary" id="pcRunBtn" onclick="pcRun()">开始预测</button>
+    <span id="pcStatus" class="muted tiny"></span>
+  </div>
+  <div id="pcProgressWrap" style="margin-top:10px">
+    <div style="height:8px;border-radius:6px;background:var(--line);overflow:hidden">
+      <div id="pcProgressBar" style="height:100%;width:0%;background:linear-gradient(90deg,#3b82f6,#22c55e);transition:width .3s"></div>
+    </div>
+    <div id="pcProgressText" class="muted tiny" style="margin-top:4px">就绪</div>
+  </div>
+  <div id="pcSummary" style="margin-top:10px"></div>
+</div>
+
+<!-- 结果区 -->
+<div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 6px">预测结果 <span class="muted tiny" id="pcResultMeta"></span></h3>
+  <div id="pcResults"><div class="muted tiny">填写上方信息后点击「开始预测」。结果按「股票卡片 + 六周期矩阵」展示，默认突出 T+1/T+3/T+5，可展开全部周期。</div></div>
+  <div id="pcCharts" style="margin-top:16px;display:none">
+    <div class="pc-row" style="margin-bottom:10px">
+      <span class="tiny muted">图表标的：</span>
+      <select id="pcChartStock" onchange="pcRenderCharts()" style="padding:6px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--txt)"></select>
+      <span class="tiny muted">（图表为真实预测数据，展示所选股票六个周期）</span>
+    </div>
+    <div class="grid-3">
+      <div id="pcChartRet" style="height:260px"></div>
+      <div id="pcChartProb" style="height:260px"></div>
+      <div id="pcChartRange" style="height:260px"></div>
+    </div>
+  </div>
+</div>
+
+<!-- 交易决策中心（Section 7） -->
+<div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 4px">交易决策中心 <span class="muted tiny">Section 7 · 真实行情 + 实时报价 + 用户确认成本 · 后端全算 · ESTIMATE 级（非可执行建议）</span></h3>
+  <div class="pc-row" style="margin:8px 0 10px">
+    <input id="dcSymbol" placeholder="股票代码，如 600000" value="600000" style="padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt);width:150px">
+    <select id="dcCapital" style="padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt)">
+      <option value="10000">资金 1万</option>
+      <option value="30000" selected>资金 3万</option>
+      <option value="50000">资金 5万</option>
+    </select>
+    <button class="btn primary" id="dcRunBtn" onclick="dcRun()">生成决策</button>
+    <span id="dcStatus" class="muted tiny"></span>
+  </div>
+  <div id="dcEvidence"></div>
+  <div id="dcBody"><div class="muted tiny">输入代码后点击「生成决策」。全部数值由后端基于真实行情/报价/成本计算，ESTIMATE 级，非可执行建议。</div></div>
+</div>
+
+<!-- 历史追踪三标签页 -->
+<div class="card" style="margin-top:14px">
+  <div class="pc-tabs">
+    <button class="pc-tab active" data-tab="records" onclick="pcTab('records')">预测记录</button>
+    <button class="pc-tab" data-tab="outcomes" onclick="pcTab('outcomes')">实际兑现</button>
+    <button class="pc-tab" data-tab="eval" onclick="pcTab('eval')">周期评估</button>
+  </div>
+  <div class="pc-row" style="margin:10px 0">
+    <input id="pcFilterSymbol" placeholder="代码(可选)" style="padding:7px 9px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--txt);width:120px">
+    <select id="pcFilterMode" style="padding:7px 9px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--txt)">
+      <option value="">全部模式</option>
+      <option value="current_model_replay">当前模型回看</option>
+      <option value="strict_point_in_time">严格历史模拟</option>
+    </select>
+    <button class="btn" onclick="pcSettle()">结算已到期 → 兑现</button>
+    <button class="btn" onclick="pcLoadTab()">刷新</button>
+    <span id="pcTabStatus" class="muted tiny"></span>
+  </div>
+  <div id="pcTabBody"><div class="muted tiny">切换标签页加载数据。</div></div>
+</div>
+
+    </div>
+  </main>
+</div>
+<div id="toast" class="toast"></div>
+<script src="/static/js/app.js"></script>
+<script src="/static/js/prediction.js"></script>
+<script src="/static/js/decision_center.js"></script>
+</body>
+</html>

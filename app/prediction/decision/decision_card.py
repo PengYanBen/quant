@@ -29,22 +29,40 @@ def _plrate(loss_amt, capital):
 
 
 def _horizon_perf(hd):
-    """P1-02：仅返回**该预测周期自身**的真实前向 OOS 指标；非 OOS（路径模拟/研究）或缺失 → None。
+    """P0-01(26.2)：actual_performance 仅在**有真实前向 OOS 聚合来源证明**时返回，否则 None。
 
-    绝不用 T+1 的 MAE 顶替 T+3/T+5，也绝不把研究回测/路径模拟伪装成真实前向 OOS。
+    不再仅凭 risk.mae_source=='oos' 字符串；要求 hd['oos_provenance']：source=='oos_aggregation'、
+    status=='OK'、sample_count>=MIN_OOS_SAMPLES、sample_period 非空、eligibility=='ELIGIBLE'、
+    include_fixtures is False、identity 含 symbol/horizon/model_name/model_version。
+    fixture / 历史研究 / path simulation / 样本不足 → None。绝不伪造。
     """
     if not isinstance(hd, dict):
         return None
     risk = hd.get("risk") or {}
-    src = risk.get("mae_source")
-    mae = risk.get("mae")
-    mfe = risk.get("mfe")
-    if src != "oos":          # 只有前向 OOS 才算“实际表现”；path_simulation 等为名义估算 → None
+    prov = hd.get("oos_provenance") or {}
+    if prov.get("source") != "oos_aggregation" or prov.get("status") != "OK":
         return None
+    try:
+        sc = int(prov.get("sample_count"))
+    except (TypeError, ValueError):
+        return None
+    if sc < EG.MIN_OOS_SAMPLES:
+        return None
+    if not prov.get("sample_period"):
+        return None
+    if prov.get("eligibility") != "ELIGIBLE" or prov.get("include_fixtures") is not False:
+        return None
+    ident = prov.get("identity") or {}
+    for k in ("symbol", "horizon", "model_name", "model_version"):
+        if ident.get(k) in (None, ""):
+            return None
+    mae = risk.get("mae"); mfe = risk.get("mfe")
     if mae is None and mfe is None:
         return None
-    return {"mae": mae, "mfe": mfe, "mae_source": src,
-            "status": hd.get("status"), "target_date": hd.get("target_date"),
+    return {"mae": mae, "mfe": mfe, "mae_source": "oos",
+            "sample_count": sc, "sample_period": prov.get("sample_period"),
+            "eligibility": "ELIGIBLE", "source": "oos_aggregation", "identity": ident,
+            "status": prov.get("status"), "target_date": hd.get("target_date"),
             "horizon_days": hd.get("horizon_days")}
 
 
@@ -98,6 +116,7 @@ def build_decision_card(center_payload, grade_resolver=None):
             hd = (m.get("horizons") or {}).get(label) or {}
             buy = hd.get("buy") or {}
             sell = hd.get("sell") or {}
+            cq = (hd.get("quantiles") or {}).get("close") or {}
             identity = _identity_for(m, hd)
             identity_map[label] = identity
             if mn:
@@ -111,6 +130,8 @@ def build_decision_card(center_payload, grade_resolver=None):
             comp.append({
                 "model_name": mn, "model_version": mv, "source": m.get("source"),
                 "horizon": label, "horizon_days": hd.get("horizon_days"), "status": hd.get("status"),
+                "p10": cq.get("p10"), "p25": cq.get("p25"), "p50": cq.get("p50"),
+                "p75": cq.get("p75"), "p90": cq.get("p90"),
                 "buy_range_low": buy.get("reasonable_buy_low"),
                 "buy_range_high": buy.get("reasonable_buy_high"),
                 "max_acceptable_buy_price": buy.get("max_acceptable_buy_price"),

@@ -151,13 +151,18 @@ def test_p1_default_has_nominal_dist_false(monkeypatch):
 def _card_payload_per_horizon():
     valid = {"p10": 9.0, "p25": 9.5, "p50": 10.0, "p75": 10.5, "p90": 11.0}
 
-    def hz(days, mae=None, src=None, quants=None):
+    def hz(days, mae=None, src=None, quants=None, label="T+1"):
         d = {"status": "ESTIMATE", "horizon_days": days,
              "buy": {"reasonable_buy_high": 10.5, "max_acceptable_buy_price": 10.5,
                      "net_return": 0.03, "net_rr": 1.6, "loss_amt": -2400},
              "sell": {"preferred_sell_price": 10.8, "take_profit_1": 10.9, "stop_loss_price": 9.6}}
         if mae is not None:
             d["risk"] = {"mae": mae, "mfe": 0.02, "mae_source": src}
+            if src == "oos":
+                d["oos_provenance"] = {"source": "oos_aggregation", "status": "OK", "sample_count": 25,
+                    "sample_period": "2024-01~2024-12", "eligibility": "ELIGIBLE", "include_fixtures": False,
+                    "identity": {"symbol": "600000", "horizon": label, "model_name": "statistical_mc",
+                                 "model_version": "v1", "artifact_id": "art-1"}}
         if quants is not None:
             d["quantiles"] = {"close": quants}
         return d
@@ -167,9 +172,9 @@ def _card_payload_per_horizon():
                          "estimated_best_horizon": "T+1"},
             "models": [{"model_name": "statistical_mc", "model_version": "v1",
                         "source": "computed_estimate_on_real_kline", "status": "ESTIMATE",
-                        "horizons": {"T+1": hz(1, mae=0.01, src="oos", quants=valid),
-                                     "T+3": hz(3, mae=0.05, src="oos", quants=valid),
-                                     "T+5": hz(5, mae=0.02, src="path_simulation", quants=valid)}}],
+                        "horizons": {"T+1": hz(1, mae=0.01, src="oos", quants=valid, label="T+1"),
+                                     "T+3": hz(3, mae=0.05, src="oos", quants=valid, label="T+3"),
+                                     "T+5": hz(5, mae=0.02, src="path_simulation", quants=valid, label="T+5")}}],
             "model_reliability": {"status": "BLOCKED", "models": []}}
 
 
@@ -213,10 +218,15 @@ def test_card_no_valid_distribution_cannot_verify_default_resolver():
 
 # ============================ P1-03 多准则采纳 ============================
 def _mk_model(name, mae, rr, nr, ok=True):
+    def _hz(l):
+        return {"buy": {"net_return": nr, "net_rr": rr}, "risk": {"mae": mae},
+                "oos_provenance": {"source": "oos_aggregation", "status": "OK", "sample_count": 25,
+                    "sample_period": "2024-01~2024-12", "eligibility": "ELIGIBLE", "include_fixtures": False,
+                    "identity": {"symbol": "600000", "horizon": l, "model_name": name,
+                                 "model_version": "v1", "artifact_id": "art-" + name}}}
     return {"model_name": name, "model_version": "v1",
             "source": "prediction_event", "status": "OK" if ok else "INSUFFICIENT",
-            "horizons": {l: {"buy": {"net_return": nr, "net_rr": rr}, "risk": {"mae": mae}}
-                         for l, _ in (("T+1", 1), ("T+3", 3), ("T+5", 5))}}
+            "horizons": {l: _hz(l) for l, _ in (("T+1", 1), ("T+3", 3), ("T+5", 5))}}
 
 
 def test_p1_3_select_prefers_lower_oos_mae_over_higher_return():
