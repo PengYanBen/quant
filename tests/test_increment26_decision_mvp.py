@@ -107,6 +107,7 @@ def _stub_payload(decision_basis="statistical_baseline_only", adopted=True):
                      "estimated_best_horizon": "T+1"},
         "models": [{
             "model_name": "statistical_mc", "model_version": "v1",
+            "artifact_id": "art-1", "feature_version": "fv",
             "source": "computed_estimate_on_real_kline", "status": "ESTIMATE",
             "horizons": {"T+1": hz("T+1", 1), "T+3": hz("T+3", 3), "T+5": hz("T+5", 5)},
         }],
@@ -151,6 +152,7 @@ def test_card_actual_performance_populated_when_oos_present():
     p["models"][0]["horizons"]["T+1"]["oos_provenance"] = {
         "source": "oos_aggregation", "status": "OK", "sample_count": 25, "sample_period": "2024-01~2024-12",
         "eligibility": "ELIGIBLE", "include_fixtures": False,
+        "agg_model_versions": ["v1"], "agg_feature_versions": ["fv"],
         "identity": {"symbol": "600000", "horizon": "T+1", "model_name": "statistical_mc", "model_version": "v1", "artifact_id": "art-1", "feature_version": "fv"}}
     card = DC.build_decision_card(p, grade_resolver=lambda s, h, mn, mv: {"grade": EG.UNCALIBRATED_NOMINAL, "reasons": []})
     r1 = [r for r in card["model_horizon_comparison"] if r["horizon"] == "T+1"][0]

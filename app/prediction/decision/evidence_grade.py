@@ -217,20 +217,23 @@ def validate_oos_provenance(prov) -> bool:
     for k in ("symbol", "horizon", "model_name", "model_version", "artifact_id", "feature_version"):
         if ident.get(k) in (None, ""):
             return False
+    # P1-01(26.3.1)：聚合证据必须存在、非空、且与身份精确对应（None 不再视为可选证据）
     mv = prov.get("agg_model_versions")
-    if mv is not None:
-        try:
-            _mvs = [str(x) for x in mv]
-        except TypeError:
-            return False
-        if str(ident.get("model_version")) not in _mvs:
-            return False
+    if not isinstance(mv, (list, tuple)) or len(mv) == 0:
+        return False
+    try:
+        _mvs = [str(x) for x in mv]
+    except TypeError:
+        return False
+    if str(ident.get("model_version")) not in _mvs:
+        return False
     fvv = prov.get("agg_feature_versions")
-    if fvv is not None:
-        try:
-            _fvs = [str(x) for x in fvv]
-        except TypeError:
-            return False
-        if str(ident.get("feature_version")) not in _fvs:
-            return False
+    if not isinstance(fvv, (list, tuple)) or len(fvv) == 0:
+        return False
+    try:
+        _fvs = [str(x) for x in fvv]
+    except TypeError:
+        return False
+    if str(ident.get("feature_version")) not in _fvs:
+        return False
     return True

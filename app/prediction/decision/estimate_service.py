@@ -580,6 +580,11 @@ def _horizon_qualified(m, label):
         return False
     if str(ident.get("model_version")) != str(m.get("model_version")):
         return False
+    # P1-02(26.3.1)：交叉核验制品/特征版本与当前模型一致，禁止跨制品/跨 feature_version 复用 OOS
+    if str(ident.get("artifact_id")) != str(m.get("artifact_id")):
+        return False
+    if str(ident.get("feature_version")) != str(m.get("feature_version")):
+        return False
     return True
 
 

@@ -50,6 +50,11 @@ def _horizon_perf(hd, expected_symbol=None, expected_horizon=None, expected_mode
             return None
         if str(ident.get("model_version")) != str(expected_model.get("model_version")):
             return None
+        # P1-02(26.3.1)：交叉核验制品/特征版本与当前模型一致（缺失或不匹配即拒绝）
+        if str(ident.get("artifact_id")) != str(expected_model.get("artifact_id")):
+            return None
+        if str(ident.get("feature_version")) != str(expected_model.get("feature_version")):
+            return None
     risk = hd.get("risk") or {}
     mae = risk.get("mae"); mfe = risk.get("mfe")
     if mae is None and mfe is None:

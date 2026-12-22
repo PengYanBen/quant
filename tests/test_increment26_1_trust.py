@@ -161,6 +161,7 @@ def _card_payload_per_horizon():
             if src == "oos":
                 d["oos_provenance"] = {"source": "oos_aggregation", "status": "OK", "sample_count": 25,
                     "sample_period": "2024-01~2024-12", "eligibility": "ELIGIBLE", "include_fixtures": False,
+                    "agg_model_versions": ["v1"], "agg_feature_versions": ["fv"],
                     "identity": {"symbol": "600000", "horizon": label, "model_name": "statistical_mc",
                                  "model_version": "v1", "artifact_id": "art-1", "feature_version": "fv"}}
         if quants is not None:
@@ -171,6 +172,7 @@ def _card_payload_per_horizon():
                          "adopted_model": {"model_name": "statistical_mc", "model_version": "v1"},
                          "estimated_best_horizon": "T+1"},
             "models": [{"model_name": "statistical_mc", "model_version": "v1",
+                        "artifact_id": "art-1", "feature_version": "fv",
                         "source": "computed_estimate_on_real_kline", "status": "ESTIMATE",
                         "horizons": {"T+1": hz(1, mae=0.01, src="oos", quants=valid, label="T+1"),
                                      "T+3": hz(3, mae=0.05, src="oos", quants=valid, label="T+3"),
@@ -222,9 +224,11 @@ def _mk_model(name, mae, rr, nr, ok=True):
         return {"buy": {"net_return": nr, "net_rr": rr}, "risk": {"mae": mae},
                 "oos_provenance": {"source": "oos_aggregation", "status": "OK", "sample_count": 25,
                     "sample_period": "2024-01~2024-12", "eligibility": "ELIGIBLE", "include_fixtures": False,
+                    "agg_model_versions": ["v1"], "agg_feature_versions": ["fv"],
                     "identity": {"symbol": "600000", "horizon": l, "model_name": name,
                                  "model_version": "v1", "artifact_id": "art-" + name, "feature_version": "fv"}}}
     return {"model_name": name, "model_version": "v1",
+            "artifact_id": "art-" + name, "feature_version": "fv",
             "source": "prediction_event", "status": "OK" if ok else "INSUFFICIENT",
             "horizons": {l: _hz(l) for l, _ in (("T+1", 1), ("T+3", 3), ("T+5", 5))}}
 

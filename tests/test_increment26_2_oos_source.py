@@ -10,6 +10,7 @@ from app.prediction.decision import estimate_service as ES
 
 _PROV_OK = {"source": "oos_aggregation", "status": "OK", "sample_count": 25,
             "sample_period": "2024-01~2024-12", "eligibility": "ELIGIBLE", "include_fixtures": False,
+            "agg_model_versions": ["v1"], "agg_feature_versions": ["fv"],
             "identity": {"symbol": "600000", "horizon": "T+1", "model_name": "lightgbm",
                          "model_version": "v1", "artifact_id": "art-1", "feature_version": "fv"}}
 
@@ -78,9 +79,11 @@ def _model(name, mae, prov_sample=25, status="OK", source="prediction_event"):
         hz[l] = {"buy": {"net_return": 0.05, "net_rr": 1.5}, "risk": {"mae": mae},
                  "oos_provenance": {"source": "oos_aggregation", "status": "OK", "sample_count": prov_sample,
                                     "sample_period": "2024", "eligibility": "ELIGIBLE", "include_fixtures": False,
+                                    "agg_model_versions": ["v1"], "agg_feature_versions": ["fv"],
                                     "identity": {"symbol": "600000", "horizon": l, "model_name": name,
                                                  "model_version": "v1", "artifact_id": "art-" + name, "feature_version": "fv"}}}
-    return {"model_name": name, "model_version": "v1", "source": source, "status": status, "horizons": hz}
+    return {"model_name": name, "model_version": "v1", "artifact_id": "art-" + name, "feature_version": "fv",
+            "source": source, "status": status, "horizons": hz}
 
 
 def test_select_excludes_model_without_oos_provenance():
