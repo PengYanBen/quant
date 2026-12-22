@@ -28,42 +28,37 @@ def _plrate(loss_amt, capital):
         return None
 
 
-def _horizon_perf(hd):
-    """P0-01(26.2)：actual_performance 仅在**有真实前向 OOS 聚合来源证明**时返回，否则 None。
+def _horizon_perf(hd, expected_symbol=None, expected_horizon=None, expected_model=None):
+    """P0-01/P1-02(26.2/26.3)：actual_performance 仅在有**完整身份的真实前向 OOS 聚合来源证明**时返回，否则 None。
 
-    不再仅凭 risk.mae_source=='oos' 字符串；要求 hd['oos_provenance']：source=='oos_aggregation'、
-    status=='OK'、sample_count>=MIN_OOS_SAMPLES、sample_period 非空、eligibility=='ELIGIBLE'、
-    include_fixtures is False、identity 含 symbol/horizon/model_name/model_version。
-    fixture / 历史研究 / path simulation / 样本不足 → None。绝不伪造。
+    身份必须含 symbol/horizon/model_name/model_version/**artifact_id/feature_version**，由
+    ``EG.validate_oos_provenance`` 统一 fail-closed 校验（含真实聚合证据链 + 样本量 + 非 fixture）。
+    并交叉校验 provenance.identity 的 symbol/horizon/model 与当前记录一致；错配 → None。
     """
     if not isinstance(hd, dict):
         return None
-    risk = hd.get("risk") or {}
     prov = hd.get("oos_provenance") or {}
-    if prov.get("source") != "oos_aggregation" or prov.get("status") != "OK":
-        return None
-    try:
-        sc = int(prov.get("sample_count"))
-    except (TypeError, ValueError):
-        return None
-    if sc < EG.MIN_OOS_SAMPLES:
-        return None
-    if not prov.get("sample_period"):
-        return None
-    if prov.get("eligibility") != "ELIGIBLE" or prov.get("include_fixtures") is not False:
+    if not EG.validate_oos_provenance(prov):
         return None
     ident = prov.get("identity") or {}
-    for k in ("symbol", "horizon", "model_name", "model_version"):
-        if ident.get(k) in (None, ""):
+    if expected_horizon is not None and str(ident.get("horizon")) != str(expected_horizon):
+        return None
+    if expected_symbol is not None and str(ident.get("symbol")) != str(expected_symbol):
+        return None
+    if expected_model is not None:
+        if str(ident.get("model_name")) != str(expected_model.get("model_name")):
             return None
+        if str(ident.get("model_version")) != str(expected_model.get("model_version")):
+            return None
+    risk = hd.get("risk") or {}
     mae = risk.get("mae"); mfe = risk.get("mfe")
     if mae is None and mfe is None:
         return None
     return {"mae": mae, "mfe": mfe, "mae_source": "oos",
-            "sample_count": sc, "sample_period": prov.get("sample_period"),
-            "eligibility": "ELIGIBLE", "source": "oos_aggregation", "identity": ident,
-            "status": prov.get("status"), "target_date": hd.get("target_date"),
-            "horizon_days": hd.get("horizon_days")}
+            "sample_count": int(prov.get("sample_count")),
+            "sample_period": prov.get("sample_period"), "eligibility": "ELIGIBLE",
+            "source": "oos_aggregation", "identity": ident, "status": prov.get("status"),
+            "target_date": hd.get("target_date"), "horizon_days": hd.get("horizon_days")}
 
 
 def _identity_for(m, hd):
@@ -145,7 +140,7 @@ def build_decision_card(center_payload, grade_resolver=None):
                 "net_return": buy.get("net_return"), "net_rr": buy.get("net_rr"),
                 "loss_amt": buy.get("loss_amt"),
                 "potential_loss_rate": _plrate(buy.get("loss_amt"), capital),
-                "actual_performance": _horizon_perf(hd),   # P1-02：严格按本周期真实 OOS
+                "actual_performance": _horizon_perf(hd, expected_symbol=symbol, expected_horizon=label, expected_model=m),   # P1-02：严格按本周期真实 OOS
                 "verification_grade": g.get("grade"), "grade_reasons": g.get("reasons"),
             })
         m["verification_grade"] = EG.strongest_grade(grades)

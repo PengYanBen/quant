@@ -189,3 +189,48 @@ def grade_for_model(symbol, horizon, model_name, model_version, feature_version=
         forward_oos=forward_oos, walk_forward=walk_forward, calibration=calibration,
         has_nominal_dist=has_nominal_dist, is_fixture=is_fixture,
         identity_complete=identity_complete(ident))
+
+
+def validate_oos_provenance(prov) -> bool:
+    """P1-02(26.3)：校验 OOS 来源证明是否**真实且身份完整**（fail-closed）。
+
+    要求：source=='oos_aggregation'、status=='OK'、sample_count>=MIN_OOS_SAMPLES、sample_period 非空、
+    eligibility=='ELIGIBLE'、include_fixtures is False；
+    identity 含非空 symbol/horizon/model_name/model_version/**artifact_id/feature_version**（完整身份）；
+    若携带真实聚合证据 agg_model_versions/agg_feature_versions，则必须与身份 model_version/feature_version 对应。
+    """
+    if not isinstance(prov, dict):
+        return False
+    if prov.get("source") != "oos_aggregation" or prov.get("status") != "OK":
+        return False
+    try:
+        sc = int(prov.get("sample_count"))
+    except (TypeError, ValueError):
+        return False
+    if sc < MIN_OOS_SAMPLES:
+        return False
+    if not prov.get("sample_period"):
+        return False
+    if prov.get("eligibility") != "ELIGIBLE" or prov.get("include_fixtures") is not False:
+        return False
+    ident = prov.get("identity") or {}
+    for k in ("symbol", "horizon", "model_name", "model_version", "artifact_id", "feature_version"):
+        if ident.get(k) in (None, ""):
+            return False
+    mv = prov.get("agg_model_versions")
+    if mv is not None:
+        try:
+            _mvs = [str(x) for x in mv]
+        except TypeError:
+            return False
+        if str(ident.get("model_version")) not in _mvs:
+            return False
+    fvv = prov.get("agg_feature_versions")
+    if fvv is not None:
+        try:
+            _fvs = [str(x) for x in fvv]
+        except TypeError:
+            return False
+        if str(ident.get("feature_version")) not in _fvs:
+            return False
+    return True

@@ -162,7 +162,7 @@ def _card_payload_per_horizon():
                 d["oos_provenance"] = {"source": "oos_aggregation", "status": "OK", "sample_count": 25,
                     "sample_period": "2024-01~2024-12", "eligibility": "ELIGIBLE", "include_fixtures": False,
                     "identity": {"symbol": "600000", "horizon": label, "model_name": "statistical_mc",
-                                 "model_version": "v1", "artifact_id": "art-1"}}
+                                 "model_version": "v1", "artifact_id": "art-1", "feature_version": "fv"}}
         if quants is not None:
             d["quantiles"] = {"close": quants}
         return d
@@ -223,7 +223,7 @@ def _mk_model(name, mae, rr, nr, ok=True):
                 "oos_provenance": {"source": "oos_aggregation", "status": "OK", "sample_count": 25,
                     "sample_period": "2024-01~2024-12", "eligibility": "ELIGIBLE", "include_fixtures": False,
                     "identity": {"symbol": "600000", "horizon": l, "model_name": name,
-                                 "model_version": "v1", "artifact_id": "art-" + name}}}
+                                 "model_version": "v1", "artifact_id": "art-" + name, "feature_version": "fv"}}}
     return {"model_name": name, "model_version": "v1",
             "source": "prediction_event", "status": "OK" if ok else "INSUFFICIENT",
             "horizons": {l: _hz(l) for l, _ in (("T+1", 1), ("T+3", 3), ("T+5", 5))}}

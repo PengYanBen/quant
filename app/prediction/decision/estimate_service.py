@@ -187,9 +187,11 @@ def _model_oos(symbol, horizon, model_name, model_version, feature_version=None,
             m = res.get("metrics") or {}
             return {"status": "OK", "sample_count": res.get("sample_count"),
                     "sample_period": res.get("sample_period"),
+                    "model_versions": res.get("model_versions"), "feature_versions": res.get("feature_versions"),
                     "mae": m.get("path_mae"), "mfe": m.get("path_mfe")}
         return {"status": res.get("status"), "sample_count": res.get("sample_count"),
-                "sample_period": res.get("sample_period")}
+                "sample_period": res.get("sample_period"),
+                "model_versions": res.get("model_versions"), "feature_versions": res.get("feature_versions")}
     except Exception:
         return {"status": "BLOCKED", "sample_count": 0}
 
@@ -505,6 +507,7 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
             "source": "oos_aggregation", "status": oos.get("status"),
             "sample_count": oos.get("sample_count"), "sample_period": oos.get("sample_period"),
             "eligibility": "ELIGIBLE", "include_fixtures": False,
+            "agg_model_versions": oos.get("model_versions"), "agg_feature_versions": oos.get("feature_versions"),
             "identity": {"symbol": symbol, "horizon": label, "model_name": model_name,
                          "model_version": model_version, "artifact_id": aid, "feature_version": fv},
         }
@@ -534,65 +537,79 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
             "pit_qualification": pit_qual, "decision_basis": "real_model"}
 
 
-def _model_min_oos_mae(m):
-    vals = []
-    for l, _ in HORIZONS:
-        r = (((m.get("horizons") or {}).get(l) or {}).get("risk") or {}).get("mae")
-        if r is not None:
-            vals.append(float(r))
-    return min(vals) if vals else None
+def _horizon_oos_mae(m, label):
+    r = (((m.get("horizons") or {}).get(label) or {}).get("risk") or {}).get("mae")
+    return None if r is None else float(r)
 
 
-def _model_max_buy_attr(m, key):
-    vals = []
-    for l, _ in HORIZONS:
-        b = ((m.get("horizons") or {}).get(l) or {}).get("buy") or {}
-        v = b.get(key)
-        if v is not None:
-            vals.append(float(v))
-    return max(vals) if vals else None
+def _horizon_buy_attr(m, label, key):
+    v = (((m.get("horizons") or {}).get(label) or {}).get("buy") or {}).get(key)
+    return None if v is None else float(v)
 
 
-def _adoption_key(m):
-    """P1-03：字典序（无任意权重/阈值）—— OOS MAE 越低越好（缺→最差）=> net_rr 越高越好 => net_return（末位裁决）。
-    避免选中"预测乐观但实际误差大"的模型；无足够 OOS 的模型不会进入真实 OK 集合。"""
-    mae = _model_min_oos_mae(m)
+def _horizon_adoption_key(m, label):
+    """P1-01(26.3)：**单周期**评价键——只用该 horizon 自身的 [OOS MAE, net_rr, net_return]，
+    绝不把不同周期指标拼接为同一模型评分。MAE 越低越好（缺→最差）=> net_rr 越高 => net_return（末位裁决）。"""
+    mae = _horizon_oos_mae(m, label)
     mae_key = (mae is None, mae if mae is not None else 9e9)
-    rr = _model_max_buy_attr(m, "net_rr")
-    nr = _model_max_buy_attr(m, "net_return")
+    rr = _horizon_buy_attr(m, label, "net_rr")
+    nr = _horizon_buy_attr(m, label, "net_return")
     return (mae_key, -(rr if rr is not None else -9e9), -(nr if nr is not None else -9e9))
 
 
-def _model_has_valid_oos(m):
-    """P1-01(26.2)：模型是否具备**真实前向 OOS 验证资格**（至少一个周期有合格 OOS 聚合证明）。"""
+def _horizon_qualified(m, label):
+    """P1-01/P1-02(26.2/26.3)：该模型在该周期是否具备**真实前向 OOS 资格**——source=prediction_event、
+    model 级 status=OK、该周期有 OOS MAE、且该周期 oos_provenance 通过**完整身份**校验（含 artifact_id/feature_version）；
+    并交叉校验 identity.horizon/model_name/model_version 与该周期/模型一致，错配→不通过。"""
+    if m.get("source") != "prediction_event" or m.get("status") != "OK":
+        return False
+    hd = (m.get("horizons") or {}).get(label) or {}
+    if (hd.get("risk") or {}).get("mae") is None:
+        return False
+    prov = hd.get("oos_provenance") or {}
     try:
-        from .evidence_grade import MIN_OOS_SAMPLES as _MIN
+        from .evidence_grade import validate_oos_provenance as _v
     except Exception:
-        _MIN = 20
-    for l, _ in HORIZONS:
-        hd = (m.get("horizons") or {}).get(l) or {}
-        prov = hd.get("oos_provenance") or {}
-        sc = prov.get("sample_count")
-        try:
-            sc = int(sc)
-        except (TypeError, ValueError):
-            continue
-        if (prov.get("source") == "oos_aggregation" and prov.get("status") == "OK"
-                and sc >= _MIN and prov.get("sample_period")
-                and prov.get("eligibility") == "ELIGIBLE" and prov.get("include_fixtures") is False):
-            return True
-    return False
+        return False
+    if not _v(prov):
+        return False
+    ident = prov.get("identity") or {}
+    if str(ident.get("horizon")) != str(label):
+        return False
+    if str(ident.get("model_name")) != str(m.get("model_name")):
+        return False
+    if str(ident.get("model_version")) != str(m.get("model_version")):
+        return False
+    return True
+
+
+def _model_has_valid_oos(m):
+    """P1-01(26.2)/P1-02(26.3)：模型是否具备真实前向 OOS 验证资格（任一周期完整身份 OOS 证明）。"""
+    return any(_horizon_qualified(m, l) for l, _ in HORIZONS)
+
+
+def select_adopted_by_horizon(models):
+    """P1-01(26.3)：按 horizon 独立采纳——每个周期只在该周期合格模型里按同周期 MAE/net_rr/net_return 择优；
+    不同周期互相隔离，绝不混用跨周期指标。返回 {label: model|None}。"""
+    out = {}
+    for label, _ in HORIZONS:
+        cands = [m for m in models if _horizon_qualified(m, label)]
+        out[label] = min(cands, key=lambda m: _horizon_adoption_key(m, label)) if cands else None
+    return out
 
 
 def select_adopted_model(models):
-    """P1-01/P1-03(26.2)：仅从「有真实预测事件 + status=OK + 有真实前向 OOS MAE + 有合格 OOS 来源证明」的模型里
-    按多准则字典序选择；无→None（保留统计基线，不伪造排名，不把无 OOS 的模型宣传为已验证最优）。"""
-    real_ok = [m for m in models
-               if m.get("source") == "prediction_event" and m.get("status") == "OK"
-               and _model_min_oos_mae(m) is not None and _model_has_valid_oos(m)]
-    if not real_ok:
+    """向后兼容：返回按 horizon 采纳后的“最佳周期”模型（可追溯到具体 horizon）；无合格→None（不伪造排名）。"""
+    by_h = select_adopted_by_horizon(models)
+    winners = [(label, m) for label, m in by_h.items() if m is not None]
+    if not winners:
         return None
-    return min(real_ok, key=_adoption_key)
+
+    def _nr(label, m):
+        v = _horizon_buy_attr(m, label, "net_return")
+        return v if v is not None else -9e9
+    winners.sort(key=lambda lm: _nr(lm[0], lm[1]), reverse=True)
+    return winners[0][1]
 
 
 def build_center_payload(symbol="600000", capital=30000, history_days=120):
@@ -647,23 +664,32 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
                            "oos": {"status": "NO_PREDICTION", "sample_count": 0},
                            "calibration": {"status": "nominal_uncalibrated"}, "decision_basis": "none"})
 
-    # P1-03：多准则字典序选择被采纳模型（非仅最高净收益；无合格模型→统计基线，绝不伪造排名）
-    adopted = select_adopted_model(models)
-    if adopted is not None:
-        horizons = adopted["horizons"]
+    # P1-01(26.3)：按 horizon 独立采纳模型（每个周期只与同周期指标比较，绝不跨周期混合指标）
+    adopted_by_h = select_adopted_by_horizon(models)
+    horizons = {}
+    adopted_detail = {}
+    real_any = False
+    for label, _ in HORIZONS:
+        _m = adopted_by_h.get(label)
+        if _m is not None:
+            horizons[label] = (_m.get("horizons") or {}).get(label) or (stat_block["horizons"].get(label))
+            adopted_detail[label] = {"model_name": _m.get("model_name"), "model_version": _m.get("model_version"),
+                                     "artifact_id": _m.get("artifact_id"), "feature_version": _m.get("feature_version"),
+                                     "source": "prediction_event"}
+            real_any = True
+        else:
+            horizons[label] = stat_block["horizons"].get(label)
+            adopted_detail[label] = {"model_name": "statistical_mc", "model_version": stat_block["model_version"],
+                                     "artifact_id": None, "feature_version": None,
+                                     "source": "computed_estimate_on_real_kline"}
+    stat_feasible = any(((stat_block["horizons"].get(l) or {}).get("buy") or {}).get("feasible") for l, _ in HORIZONS)
+    if real_any:
         decision_basis = "real_model"
-        adopted_model = {"model_name": adopted["model_name"], "model_version": adopted["model_version"],
-                         "artifact_id": adopted["artifact_id"], "feature_version": adopted.get("feature_version"),
-                         "source": "prediction_event"}
-    elif any(((stat_block["horizons"].get(l) or {}).get("buy") or {}).get("feasible") for l, _ in HORIZONS):
-        horizons = stat_block["horizons"]
+    elif stat_feasible:
         decision_basis = "statistical_baseline_only"
-        adopted_model = {"model_name": "statistical_mc", "model_version": stat_block["model_version"],
-                         "artifact_id": None, "source": "computed_estimate_on_real_kline"}
     else:
-        horizons = stat_block["horizons"]
         decision_basis = "none"
-        adopted_model = None
+    adopted_model = None  # est_best 确定后按具体 horizon 追溯设置
 
     ranking = []
     for label, h in HORIZONS:
@@ -672,6 +698,8 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
             ranking.append({"horizon": label, "net_return": b.get("net_return")})
     ranking.sort(key=lambda x: x["net_return"], reverse=True)
     est_best = ranking[0]["horizon"] if ranking else None
+    if decision_basis != "none" and est_best:
+        adopted_model = adopted_detail.get(est_best)
     rec = horizons.get(est_best) or {}
     rbuy = rec.get("buy") or {}
     rsell = rec.get("sell") or {}
@@ -687,6 +715,7 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
     overview = {
         "decision_basis": decision_basis,
         "adopted_model": adopted_model,
+        "adopted_per_horizon": adopted_detail,
         "estimated_horizon_ranking": ranking,
         "estimated_best_horizon": est_best,
         "decision_status": decision_status,

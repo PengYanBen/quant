@@ -79,7 +79,7 @@ def _model(name, mae, prov_sample=25, status="OK", source="prediction_event"):
                  "oos_provenance": {"source": "oos_aggregation", "status": "OK", "sample_count": prov_sample,
                                     "sample_period": "2024", "eligibility": "ELIGIBLE", "include_fixtures": False,
                                     "identity": {"symbol": "600000", "horizon": l, "model_name": name,
-                                                 "model_version": "v1", "artifact_id": "art-" + name}}}
+                                                 "model_version": "v1", "artifact_id": "art-" + name, "feature_version": "fv"}}}
     return {"model_name": name, "model_version": "v1", "source": source, "status": status, "horizons": hz}
 
 
