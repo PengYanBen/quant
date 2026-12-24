@@ -58,18 +58,21 @@ def _buy_price_plan(r):
                 "preferred_entry_price_reason": "no_feasible_price",
                 "reasonable_buy_low_reason": "no_feasible_price", "basis": r.get("reason")}
     bh = r.get("buy_high")
+    _entry_ok = bool(r.get("entry_range_status") == "ok" and r.get("buy_low") is not None)
     return {
         "legal_price_limit_low": legal_low, "legal_price_limit_high": legal_high,
-        "reasonable_buy_low": None,
-        "reasonable_buy_low_reason": "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，"
-                                     "不以涨跌停下沿或其它价格冒充合理买入下限",
+        "reasonable_buy_low": (r.get("buy_low") if _entry_ok else None),
+        "reasonable_buy_low_reason": (None if _entry_ok else
+                                      "no_entry_value_model: 缺经验证的价格路径/成交概率/入场价值模型，"
+                                      "不以涨跌停下沿或其它价格冒充合理买入下限"),
         "reasonable_buy_high": bh,
-        "preferred_entry_price": None,
-        "preferred_entry_price_reason": "no_validated_entry_model: 缺经验证的入场价值/成交概率模型，"
-                                        "首选挂单价返回 null，不以最高可接受价或区间中点冒充",
+        "preferred_entry_price": (r.get("buy_low") if _entry_ok else None),
+        "preferred_entry_price_reason": (None if _entry_ok else
+                                         "no_validated_entry_model: 缺经验证的入场价值/成交概率模型，"
+                                         "首选挂单价返回 null，不以最高可接受价或区间中点冒充"),
         "max_acceptable_buy_price": bh,
         "no_buy_above_price": bh,
-        "status": "max_acceptable_only",
+        "status": ("entry_range_ready" if _entry_ok else "max_acceptable_only"),
         "basis": "反向求解满足 净收益率≥r_min、最大亏损≤dd_max、净RR≥rr_min、止损可执行(含真实MAE)、"
                  "整手/资金 的最高买入价 = 最高可接受买入价 = 超过此价不再买入；合理区间下限/首选挂单价需价值/入场模型依据，缺失则 null。",
         "note": "涨跌停是交易合法边界(legal_price_limit_low/high)，不是买入价值判断。",
@@ -110,10 +113,16 @@ def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
                 "p10_risk": {"result": "INSUFFICIENT_EVIDENCE", "check": "risk_evidence_missing"},
                 "buy_price_plan": _buy_price_plan({"feasible": False, "reason": "risk_evidence_missing"}),
                 "buy_reason": "风险证据不足（持有期 MAE 缺失），不假装无不利波动"}
-    _ref = prev_close if (prev_close is not None and not F._bad_number(prev_close) and float(prev_close) > 0) else current_price
-    _limit = F._limit_pct(board, is_st, cost_cfg, cost_cfg.security_type)
-    _floor = F.align_tick(max(float(_ref) * (1 - _limit), cost_cfg.tick_size), cost_cfg.tick_size)
-    _entry_rule = {"entry_lower_bound": _floor, "evidence": "limit_band_floor"}
+    # P0-02（本轮）：涨跌停合法下沿(legal_price_limit_low)只是交易合法边界，**不是**合理入场价值依据。
+    # 禁止把它当作 entry_lower_bound（否则"仅有合法下沿"就会满足 executable/READY，与 reasonable_buy_low=null 矛盾）。
+    # 仅当存在"经验证的入场模型给出 validated_entry_low"时才建立 entry_rule；否则 buy_low=None，不进入可执行/READY。
+    _validated_entry_low = hpred.get("validated_entry_low")
+    if (_validated_entry_low is not None and not F._bad_number(_validated_entry_low)
+            and float(_validated_entry_low) > 0):
+        _entry_rule = {"entry_lower_bound": float(_validated_entry_low),
+                       "evidence": "validated_entry_model"}
+    else:
+        _entry_rule = None
     r = F.solve_buy_range(
         p0=current_price, p50=hpred.get("p50"), p10=hpred.get("p10"),
         p25=hpred.get("p25"), p75=hpred.get("p75"), p90=hpred.get("p90"),

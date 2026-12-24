@@ -723,14 +723,17 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
         _exe_reasons.append("entry_lower_bound_not_established")
     if not verified:
         _exe_reasons.append("solver_verification_failed")
-    executable = bool(
+    # P0-02（本轮）：分离「正式可推荐(decision_ready)」与「实时执行资格(executable/LIVE)」。
+    # 涨跌停合法下沿不再充当 entry；无经验证入场模型(validated_entry_low)时 buy_low=None → executable=False（不 LIVE_READY）；
+    # 但成本/规则/规模/复算等正式证据齐备时，仍可作为 MAX_ACCEPTABLE_ONLY 的正式推荐参与周期选择与决策。
+    _formal_ready = bool(
         calc_mode == "executable"
         and order_size_status in ("provided_shares", "provided_capital")
         and cost_status in _VERIFIED_COST_STATUS
         and price_limit_confirmed
         and _market_rule_ok and _cost_evidence_confirmed and _cost_binding_ok
-        and buy_low is not None
         and verified)
+    executable = bool(_formal_ready and buy_low is not None)
     sell = order_sell_proceeds(n, p50, cfg)
     return {
         "feasible": True, "buy_high": buy_high, "buy_low": buy_low,
@@ -738,7 +741,8 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
         "stop_ref": st2["stop_ref"], "net_return": round(nr2, 5),
         "net_rr": (round(rr2, 4) if rr2 is not None else None), "loss_amt": st2.get("loss_amt"),
         "calculation_mode": calc_mode, "executable": executable,
-        "decision_ready": executable,
+        "decision_ready": _formal_ready,
+        "execution_ready": executable,
         "market_rule_confirmed": _market_rule_confirmed,
         "cost_evidence_confirmed": _cost_evidence_confirmed,
         "executable_reasons": _exe_reasons,
@@ -757,5 +761,5 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
         "scenarios": scenarios, "solve_trace": trace, "reason": entry_reason,
         "exit_plan": build_exit_plan(buy_high, {"p50": p50, "p75": p75, "p90": p90}, n, cfg, st2["stop_ref"],
                                     horizon_days=horizon_days, time_exit_date=time_exit_date),
-        "decision_status": ("READY" if executable else "ESTIMATE_ONLY"),
+        "decision_status": ("READY" if _formal_ready else "ESTIMATE_ONLY"),
     }

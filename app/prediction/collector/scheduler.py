@@ -73,10 +73,33 @@ def _release_lock():
     run_task_store.finish(_LEGACY_LOCK_TASK, "completed", timeutil.now_iso())
 
 
+def _production_models():
+    return [x.strip() for x in os.getenv("PREDICTION_PRODUCTION_MODELS", "statistical_mc").split(",") if x.strip()]
+
+
+def _production_horizons():
+    return [x.strip() for x in os.getenv("PREDICTION_PRODUCTION_HORIZONS", "T+1,T+3,T+5").split(",") if x.strip()]
+
+
 def run_cycle(symbols, trade_date=None, days=None):
+    # 阶段1：真实行情采集 + 不可变快照 + 特征快照（复用 collector；写 collection_state 供幂等/重试/状态）
     col = collector_service.run_daily_collection(symbols, trade_date=trade_date, days=days)
+    # 阶段2：标签成熟（基于 collection_state 的 data snapshot）
     mat = maturity_service.process_maturity(symbols=symbols)
-    return {"collection": col, "maturity": mat}
+    # 阶段3（本轮 P0-01）：正式预测生产闭环 —— 复用既有 production.scheduler.run_daily：
+    #   produce_events（多模型预测→prediction_event 持久化，复用内容幂等快照）→ run_oos（真实成熟标签评价）。
+    #   不新建调度器；生产阶段失败/阻断如实记录（不静默）。标签沿用上面 collector 成熟结果(do_maturity=False)。
+    prod = None
+    try:
+        from ..production import scheduler as _prod_sched
+        prod = _prod_sched.run_daily(symbols, trade_date=trade_date,
+                                     horizons=_production_horizons(), models=_production_models(),
+                                     force=True, do_maturity=False, do_oos=True)
+    except Exception as e:  # noqa
+        _log.exception("production run_daily failed in run_cycle")
+        prod = {"status": "failed", "error": "%s: %s" % (type(e).__name__, str(e)[:300]),
+                "phases": {"production": "failed", "maturity": "skipped", "oos": "skipped"}}
+    return {"collection": col, "maturity": mat, "production": prod}
 
 
 def _already_done_today(trade_date):
@@ -281,6 +304,7 @@ class Scheduler:
 
     def health(self):
         last_col = (self.last_run or {}).get("collection", {})
+        _prod = (self.last_run or {}).get("production") or {}
         try:
             actives = run_task_store.active_tasks(host_id=run_task_store.host(), stale_after=_stale_after())
             active_ids = [a["task_id"] for a in actives]
@@ -290,6 +314,8 @@ class Scheduler:
         return {"enabled": True, "running": bool(self._thread and self._thread.is_alive()),
                 "timezone": TZ, "started_at": self.started_at, "last_tick": self.last_tick,
                 "last_run_status": last_col.get("status"), "last_run_trade_date": last_col.get("trade_date"),
+                "last_production_status": _prod.get("status"),
+                "last_production_phases": _prod.get("phases"),
                 "last_error": self.last_error, "lock_held": lock_held, "active_tasks": active_ids,
                 "now": _now_tz().isoformat()}
 
