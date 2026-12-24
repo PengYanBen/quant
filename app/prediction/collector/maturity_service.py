@@ -89,5 +89,12 @@ def process_maturity(symbols=None, today=None, horizon_ids=None):
                     pass
             results.append({"symbol": sym, "anchor_date": anchor, "status": "error",
                             "reason": "%s: %s" % (type(e).__name__, str(e)[:200])})
+    failed_reasons = []
+    for r in results:
+        if r.get("status") in ("error", "no_snapshot", "no_data_snapshot"):
+            tag = "%s%s" % (r.get("symbol", ""),
+                            ("/" + str(r.get("horizon"))) if r.get("horizon") else "")
+            failed_reasons.append("%s:%s" % (tag, r.get("reason") or r.get("status")))
     return {"matured": matured, "pending": pending, "failed": failed,
+            "failed_reasons": failed_reasons[:50],
             "per_horizon": crepo.maturity_by_horizon(), "results": results}

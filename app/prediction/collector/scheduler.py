@@ -160,7 +160,14 @@ def should_run(now=None):
 
 
 def _maturity_status(mat):
-    """成熟阶段状态：failed / pending（仍有未成熟标签，属正常前向等待）/ ok / skipped。"""
+    """成熟阶段状态：completed / pending / partial / failed / skipped。
+
+    - completed：全部应处理记录成功（或无可处理记录）。
+    - pending  ：仅正常等待未来交易日成熟，无任何处理失败。
+    - partial  ：部分成功、部分失败（failed>0 且 matured>0 或 pending>0）。
+    - failed   ：全部失败或阶段无法执行/无法解析。
+    只要 failed>0，绝不返回 completed/ok（不得把部分失败标记为成功）。
+    """
     if mat is None:
         return "skipped"
     if isinstance(mat, dict) and mat.get("error"):
@@ -170,12 +177,40 @@ def _maturity_status(mat):
         matured = int(mat.get("matured") or 0)
         pending = int(mat.get("pending") or 0)
     except Exception:
-        return "ok"
-    if failed > 0 and matured == 0 and pending == 0:
+        return "failed"
+    if failed > 0:
+        if matured > 0 or pending > 0:
+            return "partial"
         return "failed"
     if pending > 0:
         return "pending"
-    return "ok"
+    return "completed"
+
+
+def _maturity_detail(mat):
+    """成熟阶段明细：matured/pending/failed 计数 + 失败原因，供 health/status 展示。
+    区分「正常等待未来交易日成熟(pending)」与「标签计算/持久化失败(failed)」。"""
+    if not isinstance(mat, dict):
+        return None
+    try:
+        matured = int(mat.get("matured") or 0)
+        pending = int(mat.get("pending") or 0)
+        failed = int(mat.get("failed") or 0)
+    except Exception:
+        return None
+    reasons = list(mat.get("failed_reasons") or [])
+    if not reasons:
+        for r in (mat.get("results") or []):
+            if r.get("status") in ("error", "no_snapshot", "no_data_snapshot"):
+                tag = "%s%s" % (r.get("symbol", ""),
+                                ("/" + str(r.get("horizon"))) if r.get("horizon") else "")
+                reasons.append("%s:%s" % (tag, r.get("reason") or r.get("status")))
+    seen = []
+    for x in reasons:
+        if x not in seen:
+            seen.append(x)
+    return {"matured": matured, "pending": pending, "failed": failed,
+            "failed_reasons": seen[:50]}
 
 
 def _combine_overall(col_status, prod_phase, mat_status, oos_status, persist_errors,
@@ -187,7 +222,8 @@ def _combine_overall(col_status, prod_phase, mat_status, oos_status, persist_err
         return "failed"
     if prod_phase == "blocked" or prod_overall == "blocked":
         return "blocked"
-    if prod_phase == "partial" or col_status == "partial" or prod_overall == "partial":
+    if (prod_phase == "partial" or col_status == "partial"
+            or prod_overall == "partial" or mat_status == "partial"):
         return "partial"
     if (prod_phase in (None, "skipped")) and (prod_overall in (None, "skipped")):
         return "partial"
@@ -203,7 +239,7 @@ def _phase_summary(res, error=None):
     """
     res = res or {}
     out = {"collection": "skipped", "production": "skipped", "maturity": "skipped",
-           "oos": "skipped", "overall": "failed", "error": error,
+           "maturity_detail": None, "oos": "skipped", "overall": "failed", "error": error,
            "persist_errors": [], "last_run_trade_date": None}
     if error:
         return out
@@ -211,6 +247,7 @@ def _phase_summary(res, error=None):
     col_status = col.get("status") or "complete"
     out["collection"] = col_status
     out["maturity"] = _maturity_status(res.get("maturity"))
+    out["maturity_detail"] = _maturity_detail(res.get("maturity"))
     prod = res.get("production")
     if prod is None:
         out["production"] = "skipped"
