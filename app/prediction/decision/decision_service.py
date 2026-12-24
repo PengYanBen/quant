@@ -113,6 +113,7 @@ def _load_mae_mfe_provenance_from_oos(symbol, horizon, model_name=None, model_ve
         "mae_pit_qualification": "strict_pit", "pit_qualification": "strict_pit",
         "mae_calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
         "calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
+        "mae_risk_stats": agg.get("path_mae_risk"),
         "oos_evaluation_ids": res.get("evaluation_ids", []),
         "model_versions": mvs,
         "feature_versions": res.get("feature_versions", []),

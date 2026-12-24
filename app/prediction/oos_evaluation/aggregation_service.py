@@ -47,10 +47,22 @@ def _percentile(vals, p):
 def _mae_risk_stats(recs):
     """§四：在真实 OOS ELIGIBLE 样本上，除平均 MAE 外提供 P75/P90/P95 风险分位；
     每个统计值带样本量/时间范围/计算版本；样本不足(<MIN)不提供分位（不用小样本冒充风险分位）。
-    只消费真实 evaluation 记录的 path_mae（不新建 MAE 库）。止损采用哪个分位由风险参数显式指定。"""
+    只消费真实 evaluation 记录的 path_mae（不新建 MAE 库）。止损采用哪个分位由风险参数显式指定。
+
+    P0（本轮）：增加计算版本一致性校验——跨计算版本样本一律拒绝合并（风险分位置空），
+    避免把不同计算版本的 MAE 混在一起冒充单一分位。"""
     vals = [r.get("path_mae") for r in recs if r.get("path_mae") is not None]
     n = len(vals)
-    reliable = n >= MIN_SAMPLES_FOR_RISK_QUANTILE
+    versions = sorted({str(r.get("calculation_version")) for r in recs
+                       if r.get("calculation_version") not in (None, "")})
+    version_consistent = len(versions) <= 1
+    calc_version = (versions[0] if len(versions) == 1 else None)
+    reliable = (n >= MIN_SAMPLES_FOR_RISK_QUANTILE) and version_consistent
+    note = ("平均 MAE 与风险分位 MAE；样本不足(%d<%d)时风险分位为 null，避免用小样本冒充风险分位"
+            % (n, MIN_SAMPLES_FOR_RISK_QUANTILE))
+    if not version_consistent:
+        note = ("跨计算版本样本%s拒绝合并：风险分位置空，避免跨版本混算"
+                % (versions,))
     return {
         "mean": _mean(vals),
         "p75": (_percentile(vals, 75) if reliable else None),
@@ -58,13 +70,14 @@ def _mae_risk_stats(recs):
         "p95": (_percentile(vals, 95) if reliable else None),
         "sample_count": n,
         "sample_period": _period(recs),
-        "calculation_version": (recs[0].get("calculation_version") if recs else None),
+        "calculation_version": calc_version,
+        "calculation_versions": versions,
+        "version_consistent": version_consistent,
         "quantile_reliable": reliable,
         "min_samples_for_quantile": MIN_SAMPLES_FOR_RISK_QUANTILE,
         "quantile_mapping": {"p75": 75, "p90": 90, "p95": 95},
         "source": "real_oos_eligible_path_mae",
-        "note": ("平均 MAE 与风险分位 MAE；样本不足(%d<%d)时风险分位为 null，避免用小样本冒充风险分位"
-                 % (n, MIN_SAMPLES_FOR_RISK_QUANTILE)),
+        "note": note,
     }
 
 

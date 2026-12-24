@@ -68,7 +68,35 @@ def analyze(hpred: dict, risk_params: dict | None = None, require_provenance: bo
     p10 = hpred.get("p10"); p50 = hpred.get("p50"); p90 = hpred.get("p90")
     horizon = hpred.get("horizon")
 
-    if mae is None or _bad_number(mae):
+    # P0（本轮）：把真实 OOS MAE 风险分位真正接入止损/买入求解。
+    # 仅当 risk_params 显式指定 mae_quantile(p75/p90/p95) 时使用风险分位；否则沿用平均 MAE(legacy，标记非分位)。
+    # 指定了分位但样本不足/计算版本不一致/分位缺失 → 不退回平均 MAE，而是 INSUFFICIENT（fail-closed）。
+    _qre = hpred.get("mae_risk_stats")
+    _q_req = rp.get("mae_quantile")
+    _q = str(_q_req).strip().lower() if _q_req is not None else None
+    mae_quantile_used = None
+    mae_quantile_value = None
+    if _q in ("p75", "p90", "p95"):
+        if not isinstance(_qre, dict) or not _qre:
+            reasons.append("mae_risk_quantile_unavailable")
+            mae = None
+        elif _qre.get("version_consistent") is False:
+            reasons.append("mae_calculation_version_inconsistent")
+            mae = None
+        elif not _qre.get("quantile_reliable"):
+            reasons.append("mae_quantile_insufficient_samples")
+            mae = None
+        elif _qre.get(_q) is None or _bad_number(_qre.get(_q)):
+            reasons.append("mae_quantile_missing(%s)" % _q)
+            mae = None
+        else:
+            mae_quantile_used = _q
+            mae_quantile_value = float(_qre.get(_q))
+            mae = mae_quantile_value
+    elif _q_req is not None:
+        reasons.append("mae_quantile_invalid(%s)" % _q_req)
+
+    if (mae is None or _bad_number(mae)) and not reasons:
         reasons.append("mae_evidence_missing")
 
     prov_ok, prov_issues, provenance = _provenance_check(hpred, horizon)
@@ -95,6 +123,17 @@ def analyze(hpred: dict, risk_params: dict | None = None, require_provenance: bo
         "status": status, "reasons": reasons,
         "mae": (None if _bad_number(mae) else float(mae)),
         "mfe": (None if _bad_number(mfe) else float(mfe)),
+        "mae_quantile_used": mae_quantile_used,
+        "mae_quantile_value": mae_quantile_value,
+        "mae_is_risk_quantile": mae_quantile_used is not None,
+        "mae_sample_count": (int(_qre.get("sample_count"))
+                             if (mae_quantile_used and isinstance(_qre, dict)
+                                 and _qre.get("sample_count") is not None)
+                             else provenance.get("sample_count")),
+        "mae_sample_period": ((_qre.get("sample_period") if isinstance(_qre, dict) else None)
+                              if mae_quantile_used else provenance.get("sample_period")),
+        "mae_calculation_version": ((_qre.get("calculation_version") if isinstance(_qre, dict) else None)
+                                    if mae_quantile_used else provenance.get("calculation_version")),
         "volatility": vol, "volatility_source": vol_source,
         "risk_reward_ratio": rr,
         "max_adverse_change": (None if _bad_number(mae) else -abs(float(mae))),

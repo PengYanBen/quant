@@ -145,6 +145,18 @@ def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
             "prediction_status": hpred.get("pit_status"),
         })
 
+    # P0（本轮）：把所选 MAE 风险分位来源与计算轨迹透传到买入结果（供报告追溯 P75/P90 如何影响止损/买入）
+    r["mae_risk_provenance"] = {
+        "mae_is_risk_quantile": risk.get("mae_is_risk_quantile"),
+        "mae_quantile_used": risk.get("mae_quantile_used"),
+        "mae_quantile_value": risk.get("mae_quantile_value"),
+        "mae_sample_count": risk.get("mae_sample_count"),
+        "mae_sample_period": risk.get("mae_sample_period"),
+        "mae_calculation_version": risk.get("mae_calculation_version"),
+        "mae_oos_status": (risk.get("provenance") or {}).get("oos_status"),
+        "mae_pit_qualification": (risk.get("provenance") or {}).get("pit_qualification"),
+        "mae_pctl_used": r.get("mae_pctl_used"),
+    }
     # Section 3：价格拆分 + 敏感度（可加，供前端/契约使用）
     r["buy_price_plan"] = _buy_price_plan(r)
     if r.get("feasible"):
