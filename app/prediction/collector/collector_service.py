@@ -74,6 +74,13 @@ def run_daily_collection(symbols, trade_date=None, days=None, _provider=None,
         phase1_store.record_collector_activation(host=_socket.gethostname())
     except Exception:  # noqa
         pass
+    # 增量29 P0-02：采集时持久化真实权威交易日历版本(akshare_sina)，供标签/严格 PIT 溯源引用
+    calendar_version_id = None
+    try:
+        _cal = tcal.calendar_info()
+        calendar_version_id = phase1_store.save_calendar_version(_cal)
+    except Exception:  # noqa
+        calendar_version_id = None
     fetch = _provider or provider_adapter.fetch_history
     run_id = _run_id(trade_date, retry_count)
     started = timeutil.now().timestamp()
