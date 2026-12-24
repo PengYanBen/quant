@@ -318,3 +318,10 @@ def models_artifacts(code: str = ""):
         items = []
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, e), "artifacts": items}
     return {"ok": True, "count": len(items), "artifacts": items}
+
+
+@router.get("/production/multi-model-status")
+def production_multi_model_status(symbol: str = None):
+    """§六 P1：逐模型生产状态矩阵（只读，真实 SQLite 查询，缺失如实标注）。"""
+    from ..production import status as _prod_status
+    return _prod_status.multi_model_status(symbol=symbol)
