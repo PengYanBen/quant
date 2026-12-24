@@ -127,6 +127,67 @@ _TARGET_MODELS = ("statistical_mc", "lightgbm", "xgboost", "arima", "garch", "hm
 _MODEL_HAS_TRAINING = {"lightgbm": True, "xgboost": True, "ensemble": True}
 
 
+def _calibration_validated(symbol, horizon, model_name, model_version, feature_version,
+                           calibration_version):
+    """复用 decision_service._resolve_calibration 判定校准是否「已验证且未过期」（与正式门禁一致）。"""
+    try:
+        from ..decision import decision_service as _ds
+        ev = {"symbol": symbol, "horizon": horizon, "model_name": model_name,
+              "model_version": model_version, "feature_version": feature_version,
+              "calibration_version": calibration_version}
+        r = _ds._resolve_calibration(ev, horizon) or {}
+        st = r.get("calibration_status")
+        return bool(st in ("split_conformal_oos_validated", "conformal_validated", "validated")
+                    and not r.get("calibration_expired"))
+    except Exception:  # noqa
+        return False
+
+
+def _model_eligibility(symbol, m, events, oos_recs, ar):
+    """P1（本轮）：资格判定必须绑定完整一致身份——symbol+model_name+model_version+feature_version+
+    calibration_version+horizon+model_artifact_id + 匹配的 strict-PIT 事件 + 对应 OOS ELIGIBLE + 校准通过。
+    绝不把「同模型任意 PIT 事件」+「同模型任意 OOS 样本」拼接成资格（不得跨版本/跨周期/跨特征/跨制品借用）。"""
+    reasons = []
+    strict_events = [e for e in events
+                     if e.get("model_name") == m and str(e.get("pit_status") or "") == "strict_pit_pass"]
+    if not oos_recs:
+        return {"eligible": False, "verdict": None, "reason": "no_oos_eligible",
+                "bound": None, "reasons": ["no_oos_eligible_sample"]}
+    for rec in oos_recs:
+        sym = rec.get("symbol"); h = rec.get("horizon"); mv = rec.get("model_version")
+        fv = rec.get("feature_version"); cv = rec.get("calibration_version"); aid = rec.get("model_artifact_id")
+        try:
+            art = ar.resolve_artifact_identity(model_name=m, model_version=mv,
+                                               purpose="production", feature_version=fv)
+        except Exception as e:  # noqa
+            reasons.append("artifact_resolve_error(mv=%s:%s)" % (mv, type(e).__name__)); continue
+        if art.get("status") == "AMBIGUOUS_ARTIFACT":
+            reasons.append("artifact_ambiguous(mv=%s,fv=%s)" % (mv, fv)); continue
+        if art.get("status") != "OK":
+            reasons.append("artifact_%s(mv=%s,fv=%s)" % (art.get("status"), mv, fv)); continue
+        resolved_aid = art.get("artifact_id")
+        if not aid or str(aid) != str(resolved_aid):
+            reasons.append("oos_artifact_mismatch(mv=%s)" % mv); continue
+        match = None
+        for e in strict_events:
+            if (str(e.get("symbol")) == str(sym) and str(e.get("horizon")) == str(h)
+                    and str(e.get("model_version")) == str(mv)
+                    and str(e.get("feature_version")) == str(fv)
+                    and str(e.get("calibration_version")) == str(cv)
+                    and str(e.get("model_artifact_id")) == str(aid)):
+                match = e; break
+        if match is None:
+            reasons.append("no_matching_strict_pit_event(mv=%s,h=%s)" % (mv, h)); continue
+        if not _calibration_validated(sym, h, m, mv, fv, cv):
+            reasons.append("calibration_not_validated(mv=%s,cv=%s)" % (mv, cv)); continue
+        return {"eligible": True, "verdict": "PRODUCTION_ELIGIBLE", "reason": None,
+                "bound": {"symbol": sym, "horizon": h, "model_version": mv, "feature_version": fv,
+                          "calibration_version": cv, "model_artifact_id": aid,
+                          "pit_event_id": match.get("prediction_event_id")}, "reasons": []}
+    return {"eligible": False, "verdict": "INSUFFICIENT",
+            "reason": (reasons[0] if reasons else "unbound"), "bound": None, "reasons": reasons[:20]}
+
+
 def multi_model_status(symbol=None, include_fixtures=False):
     """§六 P1：逐模型真实生产状态矩阵。所有数值来自真实 SQLite 查询；缺失如实标注，绝不虚构。
 
@@ -174,20 +235,33 @@ def multi_model_status(symbol=None, include_fixtures=False):
         art_status = (art or {}).get("status") if isinstance(art, dict) else "unavailable"
         has_artifact = bool(isinstance(art, dict) and art.get("status") == "OK" and art.get("artifact_id"))
 
-        oos_el = _safe(errors, "oos:%s" % m,
-                       lambda m=m: len(oos_repo.list_evaluations(
-                           symbol=symbol, model_name=m, eligibility_status=oos.ELIGIBLE,
-                           include_fixtures=include_fixtures)), default="unavailable")
+        mos = _safe(errors, "oos:%s" % m,
+                    lambda m=m: oos_repo.list_evaluations(
+                        symbol=symbol, model_name=m, eligibility_status=oos.ELIGIBLE,
+                        include_fixtures=include_fixtures), default=[])
+        if not isinstance(mos, list):
+            mos = []
+        oos_el = len(mos)
 
         research_impl = bool(info) and (m in _TARGET_MODELS)
+        # P1（本轮）：资格必须绑定完整一致证据，不得用「任意 PIT 事件 + 任意 OOS 样本」拼接
+        try:
+            elig = _model_eligibility(symbol, m, events, mos, _ar)
+        except Exception as e:  # noqa
+            errors.append("elig:%s:%s" % (m, type(e).__name__))
+            elig = {"eligible": False, "verdict": "BLOCKED", "reason": "elig_error",
+                    "bound": None, "reasons": ["elig_error"]}
         if not has_artifact:
-            verdict = "NO_PRODUCTION_ARTIFACT"
-        elif isinstance(oos_el, int) and oos_el > 0 and pit_pass:
-            verdict = "PRODUCTION_ELIGIBLE"
-        elif isinstance(oos_el, int) and oos_el > 0:
-            verdict = "INSUFFICIENT"
+            if art_status == "AMBIGUOUS_ARTIFACT":
+                verdict, vreason = "BLOCKED", "artifact_ambiguous"
+            else:
+                verdict, vreason = "NO_PRODUCTION_ARTIFACT", "artifact_not_found"
+        elif elig.get("eligible"):
+            verdict, vreason = "PRODUCTION_ELIGIBLE", None
+        elif oos_el > 0:
+            verdict, vreason = "INSUFFICIENT", elig.get("reason")
         else:
-            verdict = "BLOCKED"
+            verdict, vreason = "BLOCKED", (elig.get("reason") or "no_oos_eligible")
 
         out["models"][m] = {
             "research_implemented": research_impl,
@@ -200,8 +274,11 @@ def multi_model_status(symbol=None, include_fixtures=False):
                             else ("NONE" if real_events == 0 else "no_strict_pit_pass")),
             "mature_labels": "n/a(标签为真值,非按模型统计)",
             "oos_eligible": oos_el,
-            "calibration": "uncalibrated",
+            "calibration": ("validated" if elig.get("eligible") else "unvalidated_or_unknown"),
             "horizons": horizons,
             "verdict": verdict,
+            "verdict_reason": vreason,
+            "eligibility_reasons": (elig.get("reasons") or []),
+            "eligible_binding": elig.get("bound"),
         }
     return out
