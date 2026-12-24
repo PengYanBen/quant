@@ -769,27 +769,47 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
 def build_exit_tranches(buy_price, shares, tranches, cfg: TradingCostConfig | None = None, *,
                         buy_date=None, sell_dates=None, board=None, is_st=False,
                         prev_close=None, limit_pct=None, gap_ratio=0.0):
-    """P1 · 分批卖出计算：每档价格/股数/剩余股数/毛利润/成本/净利润 + 总计净收益/收益率。
+    """P1 · 分批卖出计算：每档价格/股数/剩余/毛利润/成本/净利润 + 已实现收益 + 剩余持仓未实现状态。
 
-    tranches: 有序列表 [{"price": p, "ratio": r}, ...]；ratio∈(0,1] 为占总股数比例，末档吃剩余(含零股)。
-    真实 A 股规则：
-      - 整手取整（非末档 round_lot；末档含零股卖出）；
-      - T+1：buy_date 与 sell_dates[i] 给定且卖出日 <= 买入日 → 该档 t1_blocked（不成交）；
-      - 涨跌停：prev_close+limit_pct 给定且价格越界 → 该档 unfillable（不成交）；
-      - 跳空(gap_ratio)仅记录，不虚构成交；
-      - 成交概率不伪造：fill_assumption 标注"触价即成交假设，未建模概率(需真实 OOS 路径回放)"。
-    成本：买入成本按总股数一次计（commission_min 不重复），卖出成本逐档按 order_sell_proceeds，
-    买入成本按股数比例分摊到各档；各档净利润之和 == 总计净收益（按比例分摊，精确闭合）。
+    收益口径（明确，不得混淆）：
+      - realized_net_profit：仅「已成交档位」净利润之和，不含剩余持仓。
+      - realized_net_return_on_invested_cost = realized_net_profit / buy_total_cost
+        —— 相对【整笔初始投入成本】的已实现收益率；remaining>0 时**不是**整笔持仓最终收益率。
+      - remaining：remaining_shares / remaining_cost_basis / unrealized_pnl(None, 需当前市价) / unrealized_status。
+    成交假设：档位价被「触及即按该价成交」的估算假设，**非真实成交**；fill_probability 未建模（None）。
+    不得伪造成交概率或推荐分批比例（推荐比例见 research_exit_split_status，无真实 OOS 即 BLOCKED）。
+    A 股规则：整手取整（末档含零股）；T+1（卖出日≤买入日→该档 t1_blocked）；涨跌停越界→unfillable；跳空仅记录。
+    输入校验：空 tranches / ratio 非数/≤0/>1 / 非末档 ratio 之和>1 → status=invalid_input，不生成易误解数量。
     """
     cfg = cfg or TradingCostConfig()
-    out = {"buy_price": round(float(buy_price), 4) if not _bad_number(buy_price) else None,
-           "total_shares": int(shares) if not _bad_number(shares) else None,
+    out = {"buy_price": (round(float(buy_price), 4) if not _bad_number(buy_price) else None),
+           "total_shares": (int(shares) if not _bad_number(shares) else None),
            "tranches": [], "status": "ok", "reasons": [],
-           "fill_assumption": "触价即成交假设；未建模成交概率(需真实 OOS 路径回放)",
+           "fill_assumption": "档位价被触及即按该价成交的估算假设（非真实成交）；fill_probability 未建模",
+           "fill_probability": None,
            "board": board, "is_st": is_st, "gap_ratio": gap_ratio}
     if (_bad_number(buy_price) or float(buy_price) <= 0
             or _bad_number(shares) or int(shares) <= 0):
         out["status"] = "invalid_input"; out["reasons"] = ["invalid_input"]; return out
+    tier_list = tranches or []
+    if not isinstance(tier_list, list) or len(tier_list) == 0:
+        out["status"] = "invalid_input"; out["reasons"] = ["empty_tranches"]; return out
+    n = len(tier_list)
+    nonlast_sum = 0.0
+    for i, t in enumerate(tier_list):
+        if not isinstance(t, dict):
+            out["status"] = "invalid_input"; out["reasons"] = ["tranche_%d_not_object" % i]; return out
+        if i == n - 1:
+            continue
+        r = t.get("ratio")
+        if r is None or _bad_number(r) or float(r) <= 0 or float(r) > 1:
+            out["status"] = "invalid_input"
+            out["reasons"] = ["tranche_%d_invalid_ratio(%r)" % (i, r)]; return out
+        nonlast_sum += float(r)
+    if nonlast_sum > 1 + 1e-9:
+        out["status"] = "invalid_input"
+        out["reasons"] = ["nonlast_ratio_sum_exceeds_1(%.4f)" % nonlast_sum]; return out
+
     total = int(shares); buy_price = float(buy_price)
     bc = order_buy_cost(total, buy_price, cfg)
     if not bc.get("valid"):
@@ -807,8 +827,6 @@ def build_exit_tranches(buy_price, shares, tranches, cfg: TradingCostConfig | No
     lower = (float(prev_close) * (1 - lp)) if (prev_close is not None and not _bad_number(prev_close)) else None
 
     remaining = total
-    tier_list = tranches or []
-    n = len(tier_list)
     for i, t in enumerate(tier_list):
         price = t.get("price"); ratio = t.get("ratio")
         if _bad_number(price) or float(price) <= 0:
@@ -817,8 +835,7 @@ def build_exit_tranches(buy_price, shares, tranches, cfg: TradingCostConfig | No
         if i == n - 1:
             s = remaining
         else:
-            r = float(ratio) if (ratio is not None and not _bad_number(ratio)) else 0.0
-            s = min(remaining, round_lot(max(0.0, total * r), cfg.lot_size))
+            s = min(remaining, round_lot(max(0.0, total * float(ratio)), cfg.lot_size))
         s = int(s)
         if s <= 0:
             continue
@@ -858,11 +875,25 @@ def build_exit_tranches(buy_price, shares, tranches, cfg: TradingCostConfig | No
                           "fixed": sell["fixed"]}})
 
     filled_shares = sum(t["shares"] for t in out["tranches"] if t.get("filled"))
-    total_net = round(sum((t.get("net_profit") or 0.0) for t in out["tranches"] if t.get("filled")), 4)
+    realized_net = round(sum((t.get("net_profit") or 0.0) for t in out["tranches"] if t.get("filled")), 4)
+    remaining_cost_basis = round(buy_total * (remaining / float(total)), 4) if total else 0.0
     out["filled_shares"] = filled_shares
     out["remaining_shares"] = remaining
-    out["total_net_profit"] = total_net
-    out["total_net_return"] = round(total_net / buy_total, 6) if buy_total else None
+    out["realized_net_profit"] = realized_net
+    out["realized_net_return_on_invested_cost"] = (round(realized_net / buy_total, 6) if buy_total else None)
+    # 兼容字段（= 已实现部分；remaining>0 时非最终收益率，语义见 total_net_return_semantics）
+    out["total_net_profit"] = realized_net
+    out["total_net_return"] = out["realized_net_return_on_invested_cost"]
+    out["total_net_return_semantics"] = ("realized_net_profit / buy_total_cost；仅已成交部分，"
+                                         "remaining>0 时不是整笔持仓最终收益率")
+    out["remaining"] = {
+        "remaining_shares": remaining,
+        "remaining_cost_basis": remaining_cost_basis,
+        "unrealized_pnl": None,
+        "unrealized_status": ("not_evaluated_needs_current_price" if remaining > 0 else "no_remaining"),
+        "note": ("剩余持仓未实现盈亏需当前市价评估，本函数不并入已实现收益" if remaining > 0 else None),
+    }
+    out["final_position_status"] = ("fully_closed" if remaining == 0 else "partially_closed")
     out["max_adverse"] = None  # 需真实路径回放，未建模
     if filled_shares == 0:
         out["status"] = "blocked_unfilled"
