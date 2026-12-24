@@ -98,6 +98,9 @@ def _load_mae_mfe_provenance_from_oos(symbol, horizon, model_name=None, model_ve
     mvs = res.get("model_versions") or []
     if model_version is not None and mvs and set(mvs) != {str(model_version)}:
         return {}
+    # P0（本轮）：版本只取 path_mae_risk.calculation_version，禁止用外层/默认字符串冒充真实版本
+    _rv = agg.get("path_mae_risk") or {}
+    _rv_calc_version = (_rv.get("calculation_version") if isinstance(_rv, dict) else None)
     return {
         "expected_mae": abs(float(agg.get("path_mae"))),
         "expected_mfe": float(agg.get("path_mfe") or 0.0),
@@ -111,8 +114,8 @@ def _load_mae_mfe_provenance_from_oos(symbol, horizon, model_name=None, model_ve
         "mae_oos_status": "valid", "oos_status": "valid",
         "label_maturity_status": "mature",
         "mae_pit_qualification": "strict_pit", "pit_qualification": "strict_pit",
-        "mae_calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
-        "calculation_version": (agg.get("calculation_version") or "oos_calculation_v1"),
+        "mae_calculation_version": _rv_calc_version,
+        "calculation_version": _rv_calc_version,
         "mae_risk_stats": agg.get("path_mae_risk"),
         "oos_evaluation_ids": res.get("evaluation_ids", []),
         "model_versions": mvs,

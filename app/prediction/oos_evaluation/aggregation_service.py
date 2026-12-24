@@ -51,18 +51,23 @@ def _mae_risk_stats(recs):
 
     P0（本轮）：增加计算版本一致性校验——跨计算版本样本一律拒绝合并（风险分位置空），
     避免把不同计算版本的 MAE 混在一起冒充单一分位。"""
-    vals = [r.get("path_mae") for r in recs if r.get("path_mae") is not None]
+    mae_recs = [r for r in recs if r.get("path_mae") is not None]
+    vals = [r.get("path_mae") for r in mae_recs]
     n = len(vals)
-    versions = sorted({str(r.get("calculation_version")) for r in recs
+    versions = sorted({str(r.get("calculation_version")) for r in mae_recs
                        if r.get("calculation_version") not in (None, "")})
-    version_consistent = len(versions) <= 1
-    calc_version = (versions[0] if len(versions) == 1 else None)
+    # P0（本轮）：所有有效 MAE 样本必须具备非空 calculation_version；缺失/混合 → 不提供风险分位。
+    # 绝不用默认版本冒充真实版本；仍保留 MIN_SAMPLES_FOR_RISK_QUANTILE=20 门槛。
+    any_missing_version = any(r.get("calculation_version") in (None, "") for r in mae_recs)
+    version_consistent = (not any_missing_version) and (len(versions) == 1)
+    calc_version = (versions[0] if version_consistent else None)
     reliable = (n >= MIN_SAMPLES_FOR_RISK_QUANTILE) and version_consistent
     note = ("平均 MAE 与风险分位 MAE；样本不足(%d<%d)时风险分位为 null，避免用小样本冒充风险分位"
             % (n, MIN_SAMPLES_FOR_RISK_QUANTILE))
-    if not version_consistent:
-        note = ("跨计算版本样本%s拒绝合并：风险分位置空，避免跨版本混算"
-                % (versions,))
+    if any_missing_version and n > 0:
+        note = "存在缺失 calculation_version 的 MAE 样本：风险分位置空（不用默认版本冒充真实版本）"
+    elif len(versions) > 1:
+        note = ("跨计算版本样本%s拒绝合并：风险分位置空，避免跨版本混算" % (versions,))
     return {
         "mean": _mean(vals),
         "p75": (_percentile(vals, 75) if reliable else None),

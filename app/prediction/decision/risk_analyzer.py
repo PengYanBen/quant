@@ -103,6 +103,17 @@ def analyze(hpred: dict, risk_params: dict | None = None, require_provenance: bo
     if require_provenance and not prov_ok:
         reasons.extend(prov_issues)
 
+    # P0（本轮）：MAE 分位自身计算版本必须与正式来源证明版本完全一致；缺失/不一致 → INSUFFICIENT，
+    # 绝不退回平均 MAE 冒充分位。
+    if mae_quantile_used:
+        _qv = _qre.get("calculation_version") if isinstance(_qre, dict) else None
+        _pv = provenance.get("calculation_version")
+        if (not str(_qv or "").strip()) or (not str(_pv or "").strip()) or str(_qv) != str(_pv):
+            reasons.append("mae_quantile_version_mismatch(qv=%s,pv=%s)" % (_qv, _pv))
+            mae_quantile_used = None
+            mae_quantile_value = None
+            mae = None
+
     # 波动率（持有期）
     vol = rp.get("volatility")
     vol_source = "provided"
