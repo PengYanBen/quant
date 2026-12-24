@@ -763,3 +763,120 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
                                     horizon_days=horizon_days, time_exit_date=time_exit_date),
         "decision_status": ("READY" if _formal_ready else "ESTIMATE_ONLY"),
     }
+
+
+# ===================== 增量34 · 分批卖出数学 + 证据门槛（P1） =====================
+def build_exit_tranches(buy_price, shares, tranches, cfg: TradingCostConfig | None = None, *,
+                        buy_date=None, sell_dates=None, board=None, is_st=False,
+                        prev_close=None, limit_pct=None, gap_ratio=0.0):
+    """P1 · 分批卖出计算：每档价格/股数/剩余股数/毛利润/成本/净利润 + 总计净收益/收益率。
+
+    tranches: 有序列表 [{"price": p, "ratio": r}, ...]；ratio∈(0,1] 为占总股数比例，末档吃剩余(含零股)。
+    真实 A 股规则：
+      - 整手取整（非末档 round_lot；末档含零股卖出）；
+      - T+1：buy_date 与 sell_dates[i] 给定且卖出日 <= 买入日 → 该档 t1_blocked（不成交）；
+      - 涨跌停：prev_close+limit_pct 给定且价格越界 → 该档 unfillable（不成交）；
+      - 跳空(gap_ratio)仅记录，不虚构成交；
+      - 成交概率不伪造：fill_assumption 标注"触价即成交假设，未建模概率(需真实 OOS 路径回放)"。
+    成本：买入成本按总股数一次计（commission_min 不重复），卖出成本逐档按 order_sell_proceeds，
+    买入成本按股数比例分摊到各档；各档净利润之和 == 总计净收益（按比例分摊，精确闭合）。
+    """
+    cfg = cfg or TradingCostConfig()
+    out = {"buy_price": round(float(buy_price), 4) if not _bad_number(buy_price) else None,
+           "total_shares": int(shares) if not _bad_number(shares) else None,
+           "tranches": [], "status": "ok", "reasons": [],
+           "fill_assumption": "触价即成交假设；未建模成交概率(需真实 OOS 路径回放)",
+           "board": board, "is_st": is_st, "gap_ratio": gap_ratio}
+    if (_bad_number(buy_price) or float(buy_price) <= 0
+            or _bad_number(shares) or int(shares) <= 0):
+        out["status"] = "invalid_input"; out["reasons"] = ["invalid_input"]; return out
+    total = int(shares); buy_price = float(buy_price)
+    bc = order_buy_cost(total, buy_price, cfg)
+    if not bc.get("valid"):
+        out["status"] = "invalid_cost"; out["reasons"] = bc.get("errors", []); return out
+    buy_total = bc["total_cost"]
+    out["buy_total_cost"] = buy_total
+
+    try:
+        lp = _limit_pct(board, is_st, cfg, cfg.security_type)
+    except Exception:
+        lp = float(limit_pct) if (limit_pct is not None and not _bad_number(limit_pct)) else cfg.price_limit_pct
+    if limit_pct is not None and not _bad_number(limit_pct):
+        lp = float(limit_pct)
+    upper = (float(prev_close) * (1 + lp)) if (prev_close is not None and not _bad_number(prev_close)) else None
+    lower = (float(prev_close) * (1 - lp)) if (prev_close is not None and not _bad_number(prev_close)) else None
+
+    remaining = total
+    tier_list = tranches or []
+    n = len(tier_list)
+    for i, t in enumerate(tier_list):
+        price = t.get("price"); ratio = t.get("ratio")
+        if _bad_number(price) or float(price) <= 0:
+            out["reasons"].append("tranche_%d_invalid_price" % i); continue
+        price = align_tick(float(price), cfg.tick_size)
+        if i == n - 1:
+            s = remaining
+        else:
+            r = float(ratio) if (ratio is not None and not _bad_number(ratio)) else 0.0
+            s = min(remaining, round_lot(max(0.0, total * r), cfg.lot_size))
+        s = int(s)
+        if s <= 0:
+            continue
+        t1_blocked = False
+        if buy_date is not None and sell_dates is not None and i < len(sell_dates) and sell_dates[i]:
+            try:
+                t1_blocked = str(sell_dates[i]) <= str(buy_date)
+            except Exception:
+                t1_blocked = False
+        unfillable = bool(upper is not None and (price > upper + 1e-9 or price < lower - 1e-9))
+        gross = round((price - buy_price) * s, 4)
+        buy_cost_alloc = round(buy_total * (s / float(total)), 4) if total else 0.0
+        if t1_blocked or unfillable:
+            out["tranches"].append({
+                "tier": i, "sell_price": round(price, 4), "shares": s,
+                "remaining_after": remaining, "filled": False,
+                "blocked_reason": ("t1_blocked" if t1_blocked else "price_outside_limit_band"),
+                "gross_profit": None, "net_profit": None})
+            continue
+        sell = order_sell_proceeds(s, price, cfg)
+        if not sell.get("valid"):
+            out["tranches"].append({
+                "tier": i, "sell_price": round(price, 4), "shares": s,
+                "remaining_after": remaining, "filled": False,
+                "blocked_reason": "invalid_sell(%s)" % (sell.get("errors"),),
+                "gross_profit": None, "net_profit": None})
+            continue
+        net_tier = round(sell["net_proceeds"] - buy_cost_alloc, 4)
+        remaining -= s
+        out["tranches"].append({
+            "tier": i, "sell_price": round(price, 4), "shares": s,
+            "remaining_after": remaining, "filled": True,
+            "gross_profit": gross, "net_profit": net_tier,
+            "buy_cost_alloc": buy_cost_alloc, "net_proceeds": sell["net_proceeds"],
+            "sell_fees": {"commission": sell["commission"], "stamp_tax": sell["stamp_tax"],
+                          "transfer": sell["transfer"], "slippage": sell["slippage"],
+                          "fixed": sell["fixed"]}})
+
+    filled_shares = sum(t["shares"] for t in out["tranches"] if t.get("filled"))
+    total_net = round(sum((t.get("net_profit") or 0.0) for t in out["tranches"] if t.get("filled")), 4)
+    out["filled_shares"] = filled_shares
+    out["remaining_shares"] = remaining
+    out["total_net_profit"] = total_net
+    out["total_net_return"] = round(total_net / buy_total, 6) if buy_total else None
+    out["max_adverse"] = None  # 需真实路径回放，未建模
+    if filled_shares == 0:
+        out["status"] = "blocked_unfilled"
+    elif remaining > 0:
+        out["status"] = "partial_filled"
+    return out
+
+
+def research_exit_split_status(has_real_oos_evidence=False, oos_sample_count=0):
+    """P1 · 分批卖出比例的证据门槛：无足够真实 OOS 路径回放 → 不推荐具体比例（不伪造最优 50/50）。"""
+    if (not has_real_oos_evidence) or int(oos_sample_count or 0) <= 0:
+        return {"recommended_ratio": None, "status": "BLOCKED",
+                "reason": "无足够真实 OOS 路径回放证据，不得伪造最优分批比例",
+                "required_evidence": "真实前向 OOS『一次性 vs 分批』收益对比回放"}
+    return {"recommended_ratio": None, "status": "INSUFFICIENT",
+            "reason": "仅提供计算能力；正式推荐需专门 OOS 研究结论",
+            "oos_sample_count": int(oos_sample_count)}
