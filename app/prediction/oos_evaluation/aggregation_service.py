@@ -26,6 +26,48 @@ def _period(recs):
     return ("%s~%s" % (dates[0], dates[-1])) if dates else None
 
 
+MIN_SAMPLES_FOR_RISK_QUANTILE = 20  # §四：样本不足不提供 MAE 风险分位（不得以小样本冒充分位）
+
+
+def _percentile(vals, p):
+    """线性插值分位数（等价 numpy percentile method='linear'）；无样本→None。"""
+    import math
+    xs = sorted(float(v) for v in vals if v is not None)
+    if not xs:
+        return None
+    if len(xs) == 1:
+        return round(xs[0], 6)
+    k = (len(xs) - 1) * (float(p) / 100.0)
+    lo = int(math.floor(k)); hi = int(math.ceil(k))
+    if lo == hi:
+        return round(xs[lo], 6)
+    return round(xs[lo] + (xs[hi] - xs[lo]) * (k - lo), 6)
+
+
+def _mae_risk_stats(recs):
+    """§四：在真实 OOS ELIGIBLE 样本上，除平均 MAE 外提供 P75/P90/P95 风险分位；
+    每个统计值带样本量/时间范围/计算版本；样本不足(<MIN)不提供分位（不用小样本冒充风险分位）。
+    只消费真实 evaluation 记录的 path_mae（不新建 MAE 库）。止损采用哪个分位由风险参数显式指定。"""
+    vals = [r.get("path_mae") for r in recs if r.get("path_mae") is not None]
+    n = len(vals)
+    reliable = n >= MIN_SAMPLES_FOR_RISK_QUANTILE
+    return {
+        "mean": _mean(vals),
+        "p75": (_percentile(vals, 75) if reliable else None),
+        "p90": (_percentile(vals, 90) if reliable else None),
+        "p95": (_percentile(vals, 95) if reliable else None),
+        "sample_count": n,
+        "sample_period": _period(recs),
+        "calculation_version": (recs[0].get("calculation_version") if recs else None),
+        "quantile_reliable": reliable,
+        "min_samples_for_quantile": MIN_SAMPLES_FOR_RISK_QUANTILE,
+        "quantile_mapping": {"p75": 75, "p90": 90, "p95": 95},
+        "source": "real_oos_eligible_path_mae",
+        "note": ("平均 MAE 与风险分位 MAE；样本不足(%d<%d)时风险分位为 null，避免用小样本冒充风险分位"
+                 % (n, MIN_SAMPLES_FOR_RISK_QUANTILE)),
+    }
+
+
 _PINBALL_KEYS = ("p10", "p25", "p50", "p75", "p90")
 
 
@@ -67,6 +109,7 @@ def _summarize(recs):
     """P0-02：统一指标汇总（供 aggregate 与 aggregate_model_comparison 共用）。"""
     return {
         "path_mae": _mean([r.get("path_mae") for r in recs]),
+        "path_mae_risk": _mae_risk_stats(recs),
         "path_mfe": _mean([r.get("path_mfe") for r in recs]),
         "high_mae": _mean([r.get("high_mae") for r in recs]),
         "low_mae": _mean([r.get("low_mae") for r in recs]),
