@@ -334,3 +334,20 @@ def recover_orphans(stale_after=None, now_iso=None):
     finally:
         c.close()
     return {"recovered": recovered, "count": len(recovered)}
+
+
+def list_tasks(trade_date=None, limit=50):
+    """按 started_at 倒序列出任务（可按 trade_date 过滤）。用于阶段化完成判定/健康检查。"""
+    _ensure()
+    c = _ac_conn()
+    try:
+        if trade_date is not None:
+            rows = c.execute("SELECT %s FROM collector_tasks WHERE trade_date=? "
+                             "ORDER BY updated_at DESC LIMIT ?"
+                             % ",".join(_TASK_COLS), (str(trade_date), int(limit))).fetchall()
+        else:
+            rows = c.execute("SELECT %s FROM collector_tasks ORDER BY started_at DESC LIMIT ?"
+                             % ",".join(_TASK_COLS), (int(limit),)).fetchall()
+    finally:
+        c.close()
+    return [_row_to_task(r) for r in rows]

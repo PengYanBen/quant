@@ -103,6 +103,26 @@ def run_cycle(symbols, trade_date=None, days=None):
 
 
 def _already_done_today(trade_date):
+    """当天是否已完成（含生产/OOS 全阶段）。生产失败时返回 False → 允许自动重试。"""
+    try:
+        tasks = run_task_store.list_tasks(trade_date=str(trade_date), limit=30)
+    except Exception:  # noqa
+        tasks = []
+    for t in tasks:
+        if t.get("status") in ("running", "timeout", "timeout_running", "orphaned"):
+            continue
+        ps = None
+        try:
+            rj = t.get("result_json")
+            ps = json.loads(rj) if rj else None
+        except Exception:
+            ps = None
+        ov = None
+        if isinstance(ps, dict):
+            ov = (ps.get("phases") or {}).get("overall")
+        if ov:
+            return ov == "completed"
+    # 旧数据兜底：仅按采集 runs 判定（新流程总会写带 phases 的任务记录，故仅在无新记录时命中）
     for r in crepo.list_runs(limit=10):
         if r.get("trade_date") == str(trade_date) and r.get("status") in ("complete", "partial"):
             return True
@@ -139,13 +159,77 @@ def should_run(now=None):
     return info
 
 
-def _derive_task_status(box):
-    """worker 结束后，把「采集结果」映射为任务终态：completed / failed。"""
-    if "error" in box:
+def _maturity_status(mat):
+    """成熟阶段状态：failed / pending（仍有未成熟标签，属正常前向等待）/ ok / skipped。"""
+    if mat is None:
+        return "skipped"
+    if isinstance(mat, dict) and mat.get("error"):
         return "failed"
-    res = box.get("res") or {}
-    cstat = ((res.get("collection") or {}).get("status")) or res.get("status") or "complete"
-    return "completed" if cstat in ("complete", "partial") else "failed"
+    try:
+        failed = int(mat.get("failed") or 0)
+        matured = int(mat.get("matured") or 0)
+        pending = int(mat.get("pending") or 0)
+    except Exception:
+        return "ok"
+    if failed > 0 and matured == 0 and pending == 0:
+        return "failed"
+    if pending > 0:
+        return "pending"
+    return "ok"
+
+
+def _combine_overall(col_status, prod_phase, mat_status, oos_status, persist_errors,
+                     prod_overall=None):
+    """把四阶段结果汇总为任务终态：completed / partial / blocked / failed。"""
+    if col_status not in ("complete", "partial"):
+        return "failed"
+    if prod_phase == "failed" or mat_status == "failed" or oos_status == "failed" or persist_errors:
+        return "failed"
+    if prod_phase == "blocked" or prod_overall == "blocked":
+        return "blocked"
+    if prod_phase == "partial" or col_status == "partial" or prod_overall == "partial":
+        return "partial"
+    if (prod_phase in (None, "skipped")) and (prod_overall in (None, "skipped")):
+        return "partial"
+    return "completed"
+
+
+def _phase_summary(res, error=None):
+    """阶段化状态摘要：collection / production / maturity / oos 分别记录，overall 反映全部阶段。
+
+    修复 P0：此前 _derive_task_status 只看 collection.status，导致「行情成功、预测生产失败」
+    仍被标记 completed 且当天不再重试。本函数让生产/成熟/OOS 失败如实反映到 overall。
+    prod 缺失（旧调用/单测注入仅含 collection）时保持向后兼容：按 collection 判定。
+    """
+    res = res or {}
+    out = {"collection": "skipped", "production": "skipped", "maturity": "skipped",
+           "oos": "skipped", "overall": "failed", "error": error,
+           "persist_errors": [], "last_run_trade_date": None}
+    if error:
+        return out
+    col = res.get("collection") or {}
+    col_status = col.get("status") or "complete"
+    out["collection"] = col_status
+    out["maturity"] = _maturity_status(res.get("maturity"))
+    prod = res.get("production")
+    if prod is None:
+        out["production"] = "skipped"
+        out["oos"] = "skipped"
+        out["overall"] = "completed" if col_status in ("complete", "partial") else "failed"
+        return out
+    phases = prod.get("phases") or {}
+    out["production"] = phases.get("production") or prod.get("status") or "failed"
+    out["oos"] = phases.get("oos") or "skipped"
+    out["persist_errors"] = list(prod.get("persist_errors") or [])
+    out["last_run_trade_date"] = prod.get("trade_date")
+    out["overall"] = _combine_overall(col_status, out["production"], out["maturity"],
+                                      out["oos"], out["persist_errors"], prod.get("status"))
+    return out
+
+
+def _derive_task_status(box):
+    """worker 结束后，按全部阶段（采集/生产/成熟/OOS）映射任务终态。"""
+    return _phase_summary(box.get("res"), box.get("error"))["overall"]
 
 
 def run_once(symbols, trade_date=None, days=None, force=False, timeout_sec=None, task_id=None):
@@ -185,10 +269,11 @@ def run_once(symbols, trade_date=None, days=None, force=False, timeout_sec=None,
             hb_stop.set()
             dur = time.time() - started
             try:
-                tstatus = _derive_task_status(box)
+                _summary = _phase_summary(box.get("res"), box.get("error"))
+                tstatus = _summary["overall"]
                 try:
-                    rj = json.dumps({"duration": dur, "status": (box.get("res") or {}).get("status")},
-                                    default=str)[:2000]
+                    rj = json.dumps({"duration": dur, "phases": _summary,
+                                     "status": _summary["overall"]}, default=str)[:4000]
                 except Exception:
                     rj = None
                 # 锁只在任务真正结束时释放（且仅释放自己持有的锁）
@@ -316,6 +401,7 @@ class Scheduler:
                 "last_run_status": last_col.get("status"), "last_run_trade_date": last_col.get("trade_date"),
                 "last_production_status": _prod.get("status"),
                 "last_production_phases": _prod.get("phases"),
+                "last_run_phases": (_phase_summary(self.last_run) if self.last_run else None),
                 "last_error": self.last_error, "lock_held": lock_held, "active_tasks": active_ids,
                 "now": _now_tz().isoformat()}
 
