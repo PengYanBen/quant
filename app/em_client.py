@@ -5,6 +5,7 @@
 A global rate-limiter + retry/backoff protects against the push2 temporary throttling.
 All higher layers cache results into SQLite, so a throttled call degrades gracefully.
 """
+import os
 import time
 import threading
 import requests
@@ -156,6 +157,198 @@ def _tencent_kline_qfq(code: str, datalen: int = 1550) -> pd.DataFrame:
     return df
 
 
+# ===================== Tushare 前复权 K线数据源（daily + adj_factor） =====================
+# 说明：东财 push2his 在部分沙箱/网络环境被反爬重置(Empty reply)；Tushare 的 api.tushare.pro
+# 在本环境可达，用 daily(不复权) + adj_factor 计算前复权(qfq)，schema 对齐 em_client.kline。
+_ts_lock = threading.Lock()
+_ts_last = [0.0]
+_ts_pro_cache = [None]
+
+
+def _tushare_enabled():
+    # 测试期（pytest）不自动触发真实 Tushare 网络，避免拖慢/污染单测；由单测显式 mock。
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    return str(os.getenv("TUSHARE_ENABLED", "0")).lower() in ("1", "true", "yes", "on")
+
+
+def _tushare_token():
+    tok = os.getenv("TUSHARE_TOKEN")
+    if tok and tok.strip():
+        return tok.strip()
+    try:
+        from .prediction.research import tushare_source as _tss
+        return _tss.get_token()
+    except Exception:
+        return None
+
+
+def _ts_code(code):
+    c = "".join(ch for ch in str(code).strip() if ch.isdigit())
+    if len(c) != 6:
+        return None
+    if c[0] in ("6", "9"):
+        return c + ".SH"
+    if c[0] in ("0", "1", "2", "3"):
+        return c + ".SZ"
+    if c[0] in ("4", "5", "8"):
+        return c + ".BJ"
+    return None
+
+
+def _ts_interval():
+    try:
+        return max(0.0, float(os.getenv("TUSHARE_KLINE_MIN_INTERVAL", "0.8")))
+    except Exception:
+        return 0.8
+
+
+def _ts_throttle():
+    dt = time.time() - _ts_last[0]
+    iv = _ts_interval()
+    if dt < iv:
+        time.sleep(iv - dt)
+    _ts_last[0] = time.time()
+
+
+def _ts_pro():
+    if _ts_pro_cache[0] is None:
+        import tushare as ts
+        tok = _tushare_token()
+        if not tok:
+            raise RuntimeError("TUSHARE_TOKEN 未配置")
+        _ts_pro_cache[0] = ts.pro_api(tok)
+    return _ts_pro_cache[0]
+
+
+def _tushare_kline_qfq(code, datalen=1600):
+    """用 Tushare daily + adj_factor 计算前复权(qfq) 日线，返回与 kline() 同 schema 的 DataFrame。
+    不可用(未装/无token/无数据)返回空 DataFrame（fail-closed，交由上层兜底/拒绝）。"""
+    ts_code = _ts_code(code)
+    if not ts_code:
+        return pd.DataFrame()
+    import datetime as _dt
+    end = _dt.date.today().strftime("%Y%m%d")
+    start = (_dt.date.today() - _dt.timedelta(days=int(max(int(datalen), 300)) * 2 + 120)).strftime("%Y%m%d")
+    pro = _ts_pro()
+    _ts_throttle()
+    dly = pro.daily(ts_code=ts_code, start_date=start, end_date=end)
+    if dly is None or len(dly) == 0:
+        return pd.DataFrame()
+    _ts_throttle()
+    adj = pro.adj_factor(ts_code=ts_code, start_date=start, end_date=end)
+    if adj is None or len(adj) == 0:
+        return pd.DataFrame()
+    dly = dly.sort_values("trade_date").reset_index(drop=True)
+    adj = adj.sort_values("trade_date").reset_index(drop=True)
+    m = dly.merge(adj[["trade_date", "adj_factor"]], on="trade_date", how="left")
+    m["adj_factor"] = pd.to_numeric(m["adj_factor"], errors="coerce").ffill().bfill()
+    if m["adj_factor"].isna().all():
+        return pd.DataFrame()
+    af_latest = float(m["adj_factor"].iloc[-1])
+    if af_latest <= 0:
+        return pd.DataFrame()
+    rows = []
+    prev_adj_close = None
+    for _, r in m.iterrows():
+        af = float(r["adj_factor"]); ratio = af / af_latest
+        o = float(r["open"]) * ratio; c = float(r["close"]) * ratio
+        h = float(r["high"]) * ratio; l = float(r["low"]) * ratio
+        vol = float(r["vol"])                          # 手
+        amt = float(r.get("amount", 0.0)) * 1000.0     # 千元 -> 元
+        pc = prev_adj_close if prev_adj_close else o
+        pct = float(r["pct_chg"]) if r.get("pct_chg") is not None else ((c / pc - 1) * 100 if pc else 0.0)
+        d = str(r["trade_date"])
+        d = "%s-%s-%s" % (d[0:4], d[4:6], d[6:8]) if len(d) == 8 else d
+        rows.append({"date": d, "open": round(o, 4), "close": round(c, 4),
+                     "high": round(h, 4), "low": round(l, 4), "volume": vol,
+                     "amount": round(amt, 2),
+                     "amplitude": round((h - l) / pc * 100, 2) if pc else 0.0,
+                     "pct_chg": round(pct, 2),
+                     "change": round(c - pc, 3) if pc else 0.0,
+                     "turnover": float("nan")})
+        prev_adj_close = c
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    df["code"] = str(code); df["name"] = ""
+    df = df.tail(int(datalen)).reset_index(drop=True)
+    try:
+        df.attrs.update({"source": "tushare", "adjust": "qfq", "is_fallback": False,
+                         "trusted_qfq": True, "qfq_field": "adj_factor",
+                         "amount_is_estimated": False, "volume_unit": "lot",
+                         "fetched_at": time.time()})
+        df.attrs["data_asof"] = str(df["date"].iloc[-1])
+    except Exception:
+        pass
+    return df
+
+
+def _baostock_enabled():
+    # 测试期不自动触发真实网络；BAOSTOCK_ENABLED=0 可关闭；未安装 baostock 则不可用
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    if str(os.getenv("BAOSTOCK_ENABLED", "1")).lower() in ("0", "false", "no", "off"):
+        return False
+    try:
+        import baostock  # noqa
+        return True
+    except Exception:
+        return False
+
+
+def _baostock_kline_qfq(code, datalen=1600):
+    """baostock 免费前复权(qfq) 日线，归一化为 em_client.kline 同 schema。
+    baostock 内置前复权（无需 adj_factor），在本沙箱可达；不可用返回空 DataFrame。"""
+    import datetime as _dt
+    from .prediction.research import baostock_source as _bs
+    start = (_dt.date.today() - _dt.timedelta(days=int(max(int(datalen), 300)) * 2 + 120)).strftime("%Y-%m-%d")
+    end = _dt.date.today().strftime("%Y-%m-%d")
+    raw = _bs.fetch_kline(str(code), start, end, "qfq")
+    if raw is None or len(raw) == 0:
+        return pd.DataFrame()
+    df = raw.copy()
+    df = df.rename(columns={"pctChg": "pct_chg", "pctchg": "pct_chg"})
+    for c in ("open", "high", "low", "close"):
+        if c not in df:
+            return pd.DataFrame()
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    if "volume" in df:
+        df["volume"] = pd.to_numeric(df["volume"], errors="coerce") / 100.0   # 股 -> 手
+    else:
+        df["volume"] = float("nan")
+    if "amount" in df:
+        df["amount"] = pd.to_numeric(df["amount"], errors="coerce")
+    else:
+        df["amount"] = float("nan")
+    if "pct_chg" not in df:
+        df["pct_chg"] = df["close"].pct_change() * 100
+    else:
+        df["pct_chg"] = pd.to_numeric(df["pct_chg"], errors="coerce")
+    df["change"] = df["close"].diff().round(3)
+    prev = df["close"].shift(1)
+    df["amplitude"] = (((df["high"] - df["low"]) / prev) * 100).round(2)
+    df["turnover"] = float("nan")
+    df["code"] = str(code); df["name"] = ""
+    keep = ["date", "open", "close", "high", "low", "volume", "amount",
+            "amplitude", "pct_chg", "change", "turnover", "code", "name"]
+    for k in keep:
+        if k not in df:
+            df[k] = float("nan")
+    df = df[keep].dropna(subset=["open", "high", "low", "close"]).tail(int(datalen)).reset_index(drop=True)
+    if len(df) == 0:
+        return pd.DataFrame()
+    try:
+        df.attrs.update({"source": "baostock", "adjust": "qfq", "is_fallback": False,
+                         "trusted_qfq": True, "qfq_field": "baostock_qfq",
+                         "amount_is_estimated": False, "volume_unit": "lot",
+                         "fetched_at": time.time()})
+        df.attrs["data_asof"] = str(df["date"].iloc[-1])
+    except Exception:
+        pass
+    return df
+
+
 _KLT = {"daily": 101, "weekly": 102, "monthly": 103, "60m": 60, "30m": 30, "15m": 15, "5m": 5, "1m": 1}
 
 
@@ -199,6 +392,14 @@ def kline(code: str, period: str = "daily", adjust: str = "qfq", beg: str = "0",
         return df
     # 东财不可达/限流时的日线兜底：优先腾讯「前复权(qfq)」，其次新浪「未复权」(最后兜底)
     if period == "daily":
+        if adjust == "qfq" and _baostock_enabled():
+            # P1-01：东财不可达时，用 baostock 免费前复权(qfq) 可信真实数据源兜底
+            try:
+                bd = _baostock_kline_qfq(code)
+                if bd is not None and len(bd):
+                    return bd
+            except Exception:
+                pass
         if adjust == "qfq":   # P1-01：仅前复权请求才用腾讯 qfq 兜底，其他复权口径保持原语义
             try:
                 td = _tencent_kline_qfq(code)

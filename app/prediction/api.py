@@ -186,7 +186,7 @@ def actuals(limit: int = 20):
             if target_date is None:
                 rec.update(status="skipped", skip_reason="交易日历无法确定 T+1 目标交易日"); records.append(rec); continue
             # P1-01(5)：兑现行情也必须可信（东财前复权、非回退），否则拒绝写入
-            if config.PREDICTION_REQUIRE_QFQ and (src != "eastmoney" or adj != "qfq" or fb):
+            if config.PREDICTION_REQUIRE_QFQ and (src not in ("eastmoney", "tushare", "tencent", "baostock") or adj != "qfq" or fb):
                 rec.update(status="skipped",
                            skip_reason="实际行情来源不可信(%s/%s/fallback=%s)" % (src, adj, fb))
                 records.append(rec); continue

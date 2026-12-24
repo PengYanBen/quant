@@ -124,7 +124,7 @@ def load_history(code: str, days: int | None = None, strict: bool = True, check_
     if config.PREDICTION_REQUIRE_QFQ:
         # 白名单为「能提供前复权(qfq)」的可信源：东财为主，腾讯 qfq 为可信兜底（东财不可达时）。
         # 未复权(none)/未知(unknown)源一律拒绝；仅「非白名单来源」的回退才拒绝。
-        _allowed_sources = {"eastmoney", "tencent", "baostock"}
+        _allowed_sources = {"eastmoney", "tencent", "baostock", "tushare"}
         adj = str(q.adjust).lower()
         if q.source in (None, "", "unknown"):
             q.issues.append("行情来源未知(source=unknown)，严格模式拒绝预测")
