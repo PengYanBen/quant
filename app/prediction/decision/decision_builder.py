@@ -249,6 +249,26 @@ def build_sell(buy_price, hpred, shares, cost_cfg, stop_ref, trade_date=None):
         "touch_probability_unverified": "止盈价触及概率未经验证，P50/P75/P90 仅为情景价，非承诺成交价",
     }
     plan["conservative_fill_order"] = "stop_loss_before_take_profit_on_same_day"
+    # §四（本轮）：把现有分批卖出数学 build_exit_tranches 接入正式 sell 结果，不新增平行数学/引擎。
+    # 无真实 OOS 路径回放时 recommended_ratio 必须为 null；不硬编码 50/50、不编造成交概率。
+    _et_plan = hpred.get("exit_tranches_plan")
+    try:
+        if _et_plan:
+            plan["exit_tranches"] = F.build_exit_tranches(
+                buy_price, int(shares), _et_plan, cost_cfg, buy_date=trade_date)
+        else:
+            plan["exit_tranches"] = {
+                "status": "BLOCKED",
+                "recommended_ratio": None,
+                "reason": ("no_oos_path_replay：无真实 OOS 路径回放，不给出推荐分批比例；"
+                           "如需情景计算请显式提供 exit_tranches_plan=[{price,ratio},...]"),
+                "wired_via": "formulas.build_exit_tranches",
+                "fill_probability": None,
+                "fill_assumption": "触价即成交仅为估算情景，非真实成交；未建模成交概率",
+            }
+    except Exception as _e:
+        plan["exit_tranches"] = {"status": "error",
+                                  "reason": "%s:%s" % (type(_e).__name__, str(_e)[:160])}
     return plan
 
 
