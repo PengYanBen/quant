@@ -48,11 +48,25 @@ def test_baostock_adapter_normalizes(monkeypatch):
 
 
 def test_baostock_enabled_flag(monkeypatch):
+    """Baostock 是可选依赖：三种状态必须确定性可测，绝不依赖 Runner 是否恰好安装 baostock。
+
+    1) BAOSTOCK_ENABLED=0（禁用）        → 一律 False（与是否安装无关）
+    2) BAOSTOCK_ENABLED=1 且未安装 baostock → False（import 抛 ImportError）
+    3) BAOSTOCK_ENABLED=1 且 baostock 可导入 → True
+    """
+    import sys
+    import types
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    # 1) 显式禁用 → False
     monkeypatch.setenv("BAOSTOCK_ENABLED", "0")
     assert em._baostock_enabled() is False
+    # 2) 启用但未安装：sys.modules 置 None 使 `import baostock` 抛 ImportError → False
     monkeypatch.setenv("BAOSTOCK_ENABLED", "1")
-    assert em._baostock_enabled() is True     # baostock 已安装
+    monkeypatch.setitem(sys.modules, "baostock", None)
+    assert em._baostock_enabled() is False
+    # 3) 启用且可导入：用桩模块，避免真实安装/网络依赖 → True
+    monkeypatch.setitem(sys.modules, "baostock", types.ModuleType("baostock"))
+    assert em._baostock_enabled() is True
 
 
 def test_kline_uses_baostock_when_enabled(monkeypatch):
