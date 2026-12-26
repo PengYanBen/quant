@@ -13,17 +13,27 @@ from .pipeline import mature_events, run_oos
 
 
 def _mat_status(mat):
+    """§二（本轮）：与 collector 统一为 completed/pending/partial/failed。
+    只要 failed>0 绝不 completed；failed>0 且有成功/等待 → partial（允许重试）；
+    仅 pending → pending（正常前向等待，不阻断）；否则 completed。
+    """
     if mat is None:
         return "skipped"
     if isinstance(mat, dict) and mat.get("error"):
         return "failed"
     try:
-        if int(mat.get("failed") or 0) > 0 and int(mat.get("matured") or 0) == 0 \
-                and int(mat.get("pending") or 0) == 0:
-            return "failed"
+        matured = int(mat.get("matured") or 0)
+        pending = int(mat.get("pending") or 0)
+        failed = int(mat.get("failed") or 0)
     except Exception:
-        pass
-    return "ok"
+        return "failed"
+    if failed > 0:
+        if matured > 0 or pending > 0:
+            return "partial"
+        return "failed"
+    if pending > 0:
+        return "pending"
+    return "completed"
 
 
 def _oos_status(oos):
@@ -85,7 +95,8 @@ def run_daily(symbols, trade_date=None, horizons=None, models=None, *, force=Fal
         overall = "failed"
     elif prod_status == "blocked":
         overall = "blocked"
-    elif prod_status == "partial" or mat_status == "failed" or oos_status == "failed" or persist_errors:
+    elif (prod_status == "partial" or mat_status in ("failed", "partial")
+          or oos_status == "failed" or persist_errors):
         overall = "partial"
     else:
         overall = "complete"

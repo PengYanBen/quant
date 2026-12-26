@@ -77,29 +77,59 @@ def mature_events(symbols=None, horizon_ids=None, today=None, data_provider=None
                                 "reason": "%s: %s" % (type(e).__name__, str(e)[:160])})
                 continue
             if labels:
-                try:
-                    ps.save_multitarget_labels(labels)
-                except Exception as e:  # noqa
-                    results.append({"symbol": sym, "anchor_date": anchor, "status": "save_error",
-                                    "reason": str(e)[:160]})
-                    failed += 1
-                    continue
-            for lab in labels:
-                stt = lab.get("label_status")
-                try:
-                    crepo.upsert_label_maturity(sym, anchor, lab.get("horizon"), stt, lab.get("label_reason"))
-                except Exception:
-                    pass
-                if stt == "mature":
-                    matured += 1
-                elif stt == "pending":
-                    pending += 1
-                else:
-                    failed += 1
-                results.append({"symbol": sym, "anchor_date": anchor, "horizon": lab.get("horizon"),
-                                "status": stt, "reason": lab.get("label_reason"),
-                                "target_date": lab.get("target_date")})
-    return {"matured": matured, "pending": pending, "failed": failed, "results": results}
+                for lab in labels:
+                    _h = lab.get("horizon")
+                    try:
+                        _counts = ps.save_multitarget_labels([lab]) or {}
+                    except Exception as e:  # noqa
+                        try:
+                            crepo.upsert_label_maturity(sym, anchor, _h, "error", "save_error:%s" % str(e)[:120])
+                        except Exception:
+                            pass
+                        failed += 1
+                        results.append({"symbol": sym, "anchor_date": anchor, "horizon": _h,
+                                        "status": "error", "reason": "save_error:%s" % str(e)[:140]})
+                        continue
+                    _rej = int(_counts.get("rejected_count", 0) or 0)
+                    # P1-01/§二：数据库回查——被拒绝或回查不到 → 绝不标记 matured（每标签独立判定）
+                    try:
+                        _persisted = ps.get_multitarget_label(lab.get("label_id"))
+                    except Exception:
+                        _persisted = None
+                    if _rej > 0 or _persisted is None:
+                        try:
+                            crepo.upsert_label_maturity(sym, anchor, _h, "error",
+                                "save_failed(rejected=%d,persisted=%s)" % (_rej, _persisted is not None))
+                        except Exception:
+                            pass
+                        failed += 1
+                        results.append({"symbol": sym, "anchor_date": anchor, "horizon": _h,
+                                        "status": "error",
+                                        "reason": "save_failed(rejected=%d,persisted=%s)" % (_rej, _persisted is not None),
+                                        "target_date": lab.get("target_date")})
+                        continue
+                    stt = _persisted.get("label_status") or lab.get("label_status")
+                    try:
+                        crepo.upsert_label_maturity(sym, anchor, _h, stt, lab.get("label_reason"))
+                    except Exception:
+                        pass
+                    if stt == "mature":
+                        matured += 1
+                    elif stt == "pending":
+                        pending += 1
+                    else:
+                        failed += 1
+                    results.append({"symbol": sym, "anchor_date": anchor, "horizon": _h,
+                                    "status": stt, "reason": lab.get("label_reason"),
+                                    "target_date": lab.get("target_date")})
+    failed_reasons = []
+    for _r in results:
+        if _r.get("status") in ("error", "save_error", "no_current_data", "save_failed"):
+            _tag = "%s%s" % (_r.get("symbol", ""),
+                             ("/" + str(_r.get("horizon"))) if _r.get("horizon") else "")
+            failed_reasons.append("%s:%s" % (_tag, _r.get("reason") or _r.get("status")))
+    return {"matured": matured, "pending": pending, "failed": failed,
+            "failed_reasons": failed_reasons[:50], "results": results}
 
 
 def mature_labels(symbols=None, today=None, horizon_ids=None) -> dict:
