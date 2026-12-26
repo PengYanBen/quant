@@ -32,7 +32,8 @@
     $("dcRunBtn").disabled = true; $("dcStatus").textContent = "生成中…（真实行情+模型计算）";
     $("dcBody").innerHTML = '<div class="muted tiny">计算中…</div>';
     try {
-      const r = await pfetch(API + "/center?symbol=" + encodeURIComponent(sym) + "&capital=" + encodeURIComponent(cap)).then(x => x.json());
+      const mq = ($("dcMaeQuantile") && $("dcMaeQuantile").value) || "";
+      const r = await pfetch(API + "/center?symbol=" + encodeURIComponent(sym) + "&capital=" + encodeURIComponent(cap) + (mq ? ("&mae_quantile=" + encodeURIComponent(mq)) : "")).then(x => x.json());
       if (!r.ok) throw new Error(r.error || "生成失败");
       LAST = r;
       renderAll(r);
@@ -170,7 +171,8 @@
         h += row2("卖出计划", "首选 " + fm(s.preferred_sell_price) + " · 止盈 " + fm(s.take_profit_1) + "/" + fm(s.take_profit_2) + " · 止损 " + fm(s.stop_loss_price) + " · 时间退出 " + esc(s.time_exit_date || "-"));
       }
       h += row2("净收益(P50) / 净RR", '<span class="' + signCls(b.net_return) + '">' + pct(b.net_return) + '</span> / ' + fm(b.net_rr, 2));
-      h += row2("最大风险 MAE / MFE", pct(-Math.abs(r.mae || 0)) + " / " + pct(r.mfe || 0) + ' <span class="muted tiny">(' + esc(r.mae_source || "historical") + ')</span>');
+      var _mq = r.mae_is_risk_quantile ? (' ·风险分位' + String(r.mae_quantile_used || "").toUpperCase() + ' 样本' + esc(r.mae_sample_count) + ' 版本' + esc(r.mae_calculation_version || "-")) : ' ·均值MAE(未选分位)';
+      h += row2("最大风险 MAE / MFE", pct(-Math.abs(r.mae || 0)) + " / " + pct(r.mfe || 0) + ' <span class="muted tiny">(' + esc(r.mae_source || "historical") + _mq + ')</span>');
       if (v.capital_pnls && v.capital_pnls.length) {
         h += row2("指定资金净收益", v.capital_pnls.map(function (c) { return money(c.capital) + "→" + fm(c.net, 0) + "元(" + pct(c.net_return) + ")"; }).join("　"));
       }

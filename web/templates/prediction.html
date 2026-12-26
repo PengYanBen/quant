@@ -136,6 +136,12 @@
       <option value="500000">资金 50万</option>
       <option value="1000000">资金 100万</option>
     </select>
+    <select id="dcMaeQuantile" title="风险偏好：默认均值MAE；选择 P75/P90/P95 需真实 OOS 分位，否则返回 INSUFFICIENT" style="padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--txt)">
+      <option value="" selected>风险分位：均值MAE(默认)</option>
+      <option value="p75">风险分位：MAE P75</option>
+      <option value="p90">风险分位：MAE P90</option>
+      <option value="p95">风险分位：MAE P95</option>
+    </select>
     <button class="btn primary" id="dcRunBtn" onclick="dcRun()">生成决策</button>
     <span id="dcStatus" class="muted tiny"></span>
   </div>

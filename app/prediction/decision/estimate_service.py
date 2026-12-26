@@ -617,7 +617,7 @@ def select_adopted_model(models):
     return winners[0][1]
 
 
-def build_center_payload(symbol="600000", capital=30000, history_days=120):
+def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_quantile=None):
     symbol = str(symbol or "").strip()
     try:
         capital = float(capital)
@@ -641,6 +641,10 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120):
     rule, status_uncertain = _build_rule(symbol, last_date, current_price, board, is_st)
     risk_params = {"r_min": 0.005, "dd_max_ratio": 0.10, "rr_min": 1.0, "alpha": 1.5,
                    "gap_ratio": 0.01, "min_stop_dist": 0.005, "max_acceptable_loss_ratio": 0.08}
+    # §三（本轮）：风险偏好显式输入——只有显式选定 p75/p90/p95 才使用真实 OOS MAE 分位（否则沿用均值，明确标注）。
+    # 分位不可用/版本不一致/样本不足 → risk_analyzer 返回 INSUFFICIENT，绝不回退均值冒充分位。
+    if mae_quantile in ("p75", "p90", "p95"):
+        risk_params["mae_quantile"] = mae_quantile
 
     models = []
     stat_block = _statistical_block(df, symbol, current_price, prev_close, board, is_st, cfg,
