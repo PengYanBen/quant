@@ -115,61 +115,106 @@ def run_research(codes, horizons=core.HORIZONS, mc_sims: int = 800, pred_n_dates
 
 
 def build_summary(report: dict) -> dict:
-    """从 accuracy / strategies 生成对四个关键问题的诚实回答所需数据。"""
-    acc = report["accuracy"]; strat = report["strategies"]
-    horizons = report["horizons"]
-    out = {"mc_vs_naive": {}, "strategy_net": {}, "best_horizon": {}, "data_sufficiency": {}}
+    """Report each horizon separately; never manufacture a verified best-horizon rank.
 
-    # Q1: statistical_mc 是否比 naive 更有预测价值（准确性）
+    This is historical research, not forward OOS.  A composite of direction accuracy,
+    coverage and net return is not evidence that one holding period is best for trading.
+    """
+    acc = report["accuracy"]
+    strat = report["strategies"]
+    horizons = report["horizons"]
+    out = {"mc_vs_naive": {}, "strategy_net": {}, "horizon_metrics": {},
+           "best_horizon": {}, "data_sufficiency": {}}
+
     for h in horizons:
-        mc = acc.get(f"statistical_mc|T+{h}", {}); nv = acc.get(f"naive|T+{h}", {})
-        mc_mae = (mc.get("close") or {}).get("mae"); nv_mae = (nv.get("close") or {}).get("mae")
-        mc_dir = mc.get("direction_accuracy"); nv_dir = nv.get("direction_accuracy")
-        mc_cov = mc.get("coverage80"); nv_cov = nv.get("coverage80")
-        better_mae = (mc_mae is not None and nv_mae is not None and mc_mae < nv_mae)
-        better_dir = (mc_dir is not None and nv_dir is not None and mc_dir > nv_dir)
+        mc = acc.get(f"statistical_mc|T+{h}", {})
+        nv = acc.get(f"naive|T+{h}", {})
+        mc_mae = (mc.get("close") or {}).get("mae")
+        nv_mae = (nv.get("close") or {}).get("mae")
+        mc_dir = mc.get("direction_accuracy")
+        nv_dir = nv.get("direction_accuracy")
+        mc_cov = mc.get("coverage80")
+        nv_cov = nv.get("coverage80")
         out["mc_vs_naive"][f"T+{h}"] = {
-            "mc_close_mae": mc_mae, "naive_close_mae": nv_mae, "mc_lower_mae": better_mae,
-            "mc_direction": mc_dir, "naive_direction": nv_dir, "mc_better_direction": better_dir,
+            "mc_close_mae": mc_mae, "naive_close_mae": nv_mae,
+            "mc_lower_mae": (mc_mae is not None and nv_mae is not None and mc_mae < nv_mae),
+            "mc_direction": mc_dir, "naive_direction": nv_dir,
+            "mc_better_direction": (mc_dir is not None and nv_dir is not None and mc_dir > nv_dir),
             "mc_coverage80": mc_cov, "naive_coverage80": nv_cov,
         }
 
-    # Q2: 策略扣成本后是否有正收益
-    for h in horizons:
-        # 各策略取 cash=30000（整手代表性）；收益率与资金无关，绝对收益随资金
         for kind in ("statistical_mc", "naive", "buy_and_hold"):
-            key = f"{kind}|T+{h}|cash=30000"
-            a = strat.get(key, {})
+            a = strat.get(f"{kind}|T+{h}|cash=30000", {})
             out["strategy_net"][f"{kind}|T+{h}"] = {
                 "n_trades": a.get("n_trades"), "win_rate": a.get("win_rate"),
-                "avg_net_return": a.get("avg_net_return"), "profit_factor": a.get("profit_factor"),
+                "avg_net_return": a.get("avg_net_return"),
+                "profit_factor": a.get("profit_factor"),
                 "sum_net_return": a.get("sum_net_return"),
                 "positive": (a.get("sum_net_return") is not None and a.get("sum_net_return") > 0),
             }
 
-    # Q3: 哪个周期表现更好（按 mc 方向准确率 + 覆盖率接近 0.8 + 净收益）
-    best = None; best_score = -1e9
-    for h in horizons:
         a = strat.get(f"statistical_mc|T+{h}|cash=30000", {})
-        mc = acc.get(f"statistical_mc|T+{h}", {})
-        dir_acc = mc.get("direction_accuracy") or 0.0
-        cov = mc.get("coverage80"); cov_pen = abs((cov if cov is not None else 0) - 0.8)
-        nr = a.get("avg_net_return") or 0.0
-        score = dir_acc + nr - cov_pen
-        out["best_horizon"][f"T+{h}"] = {"direction_accuracy": dir_acc, "coverage80": cov,
-                                         "avg_net_return": a.get("avg_net_return"), "score": round(score, 4)}
-        if score > best_score:
-            best_score = score; best = f"T+{h}"
-    out["best_horizon"]["_selected"] = best
+        n_samples = int(mc.get("n") or 0)
+        n_trades = int(a.get("n_trades") or 0)
+        sufficient = n_samples >= 3000 and n_trades > 0
+        close = mc.get("close") or {}
+        high = mc.get("high") or {}
+        low = mc.get("low") or {}
+        metric = {
+            "status": "DESCRIPTIVE_ONLY" if sufficient else "INSUFFICIENT",
+            "reason": (None if sufficient else "samples_or_filled_trades_insufficient"),
+            "sample_count": n_samples,
+            "min_samples_for_research_sufficiency": 3000,
+            "filled_trade_count": n_trades,
+            "mae": close.get("mae"), "rmse": close.get("rmse"),
+            "close_mae": close.get("mae"), "close_rmse": close.get("rmse"),
+            "high_mae": high.get("mae"), "high_rmse": high.get("rmse"),
+            "low_mae": low.get("mae"), "low_rmse": low.get("rmse"),
+            "direction_accuracy": mc.get("direction_accuracy"),
+            "coverage80": mc.get("coverage80"),
+            "pinball_loss": mc.get("pinball_mean"),
+            "fill_rate": a.get("fill_rate"), "unfilled_rate": a.get("unfilled_rate"),
+            "unfilled_count": a.get("unfilled_count"),
+            "avg_net_return": a.get("avg_net_return"),
+            "sum_net_return": a.get("sum_net_return"),
+            "net_return_p10": a.get("net_return_p10"),
+            "net_return_p50": a.get("net_return_p50"),
+            "net_return_p90": a.get("net_return_p90"),
+            "net_pnl_p10": a.get("net_pnl_p10"),
+            "net_pnl_p50": a.get("net_pnl_p50"),
+            "net_pnl_p90": a.get("net_pnl_p90"),
+            "win_rate": a.get("win_rate"), "profit_factor": a.get("profit_factor"),
+            "max_drawdown": a.get("max_drawdown"),
+            "evidence_track": "RESEARCH_HISTORICAL_REPLAY",
+            "formal_forward_oos": False,
+        }
+        out["horizon_metrics"][f"T+{h}"] = metric
+        # Backward-compatible descriptive entry; deliberately no composite score/rank.
+        out["best_horizon"][f"T+{h}"] = {
+            "status": metric["status"], "sample_count": n_samples,
+            "filled_trade_count": n_trades, "net_return_p50": metric["net_return_p50"],
+            "rank_eligible": False,
+        }
 
-    # Q4: 数据是否足以支持真实交易结论
+    metrics = list(out["horizon_metrics"].values())
+    all_sufficient = bool(metrics) and all(m["status"] != "INSUFFICIENT" for m in metrics)
+    out["best_horizon"].update({
+        "_selected": None,
+        "selected": None,
+        "ranking": [],
+        "status": "NOT_RANKED_HISTORICAL_REPLAY" if all_sufficient else "INSUFFICIENT",
+        "reason": ("综合分未经验证，历史回放不得产生最佳周期结论；请查看 horizon_metrics 的分项指标。"
+                   if all_sufficient else "样本或成交不足，不产生最佳周期排名。"),
+    })
+
     n_samples = report["n_samples"]
     n_stocks = sum(1 for v in report["data_quality"].values() if v.get("ok"))
     out["data_sufficiency"] = {
         "n_stocks_ok": n_stocks, "n_stocks_total": len(report["universe"]),
         "n_samples": n_samples, "horizons": list(horizons), "mc_sims": report["mc_sims"],
         "verdict": ("INSUFFICIENT_FOR_REAL_TRADING" if n_samples < 3000 else "LIMITED_PRELIMINARY"),
-        "note": "本研究为历史回放(RESEARCH/HISTORICAL_REPLAY)，样本有限、区间有限，仅作初步统计验证；"
-                "不足以支持将结论直接用于真实交易决策。",
+        "formal_forward_oos": False,
+        "note": "本研究为历史回放(RESEARCH/HISTORICAL_REPLAY)，不是前向 OOS；只作初步统计验证，"
+                "不足以直接支持真实交易决策或最佳周期排名。",
     }
     return out

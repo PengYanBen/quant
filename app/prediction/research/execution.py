@@ -161,18 +161,37 @@ def simulate_trade(d, t: int, h: int, pred_targets: dict, cur: float, rule,
     }
 
 
+def _quantile(values, q):
+    xs = sorted(float(v) for v in values if v is not None)
+    if not xs:
+        return None
+    if len(xs) == 1:
+        return round(xs[0], 6)
+    pos = (len(xs) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(xs) - 1)
+    frac = pos - lo
+    return round(xs[lo] + (xs[hi] - xs[lo]) * frac, 6)
+
+
 def aggregate_trades(trades: list[dict], rejections: dict, cash: float) -> dict:
     """聚合净收益指标。trades: FILLED 列表；rejections: {reason:count}。"""
     filled = [x for x in trades if x.get("status") == "FILLED"]
     n = len(filled)
-    out = {"n_trades": n, "n_samples": len(trades),
+    attempted = len(trades)
+    out = {"n_trades": n, "n_samples": attempted,
+           "unfilled_count": max(0, attempted - n),
+           "fill_rate": (round(n / attempted, 4) if attempted else None),
+           "unfilled_rate": (round((attempted - n) / attempted, 4) if attempted else None),
            "no_trade_reasons": rejections,
            "cash_scenario": cash}
     if n == 0:
         out["status"] = "NO_TRADES"
         out.update({"win_rate": None, "total_net_pnl": 0.0, "sum_net_return": 0.0,
                     "avg_net_return": None, "profit_factor": None, "max_single_loss": None,
-                    "max_drawdown": None, "avg_hold_days": None, "capital_utilization": None})
+                    "max_drawdown": None, "avg_hold_days": None, "capital_utilization": None,
+                    "net_return_p10": None, "net_return_p50": None, "net_return_p90": None,
+                    "net_pnl_p10": None, "net_pnl_p50": None, "net_pnl_p90": None})
         return out
     pnls = [x["net_pnl"] for x in filled]
     rets = [x["net_return"] for x in filled]
@@ -193,6 +212,12 @@ def aggregate_trades(trades: list[dict], rejections: dict, cash: float) -> dict:
         "profit_factor": round(gross_win / gross_loss, 4) if gross_loss > 0 else None,
         "max_single_loss": round(min(pnls), 2),
         "max_drawdown": round(mdd, 2),
+        "net_return_p10": _quantile(rets, 0.10),
+        "net_return_p50": _quantile(rets, 0.50),
+        "net_return_p90": _quantile(rets, 0.90),
+        "net_pnl_p10": _quantile(pnls, 0.10),
+        "net_pnl_p50": _quantile(pnls, 0.50),
+        "net_pnl_p90": _quantile(pnls, 0.90),
         "avg_hold_days": round(sum(x["hold_days"] for x in filled) / n, 2),
         "capital_utilization": round(sum(x["entry_cost"] for x in filled) / (cash * n), 4),
         "avg_gross_return": round(sum(x["gross_return"] for x in filled) / n, 6),

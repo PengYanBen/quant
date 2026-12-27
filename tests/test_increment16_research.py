@@ -284,3 +284,43 @@ def test_same_eval_caliber():
     assert keys_mc == keys_nv
     for k in ("close", "high", "low", "direction_accuracy", "coverage80", "path"):
         assert k in keys_mc
+
+
+
+def test_summary_reports_metrics_but_never_ranks_best_horizon():
+    report = {
+        "accuracy": {
+            "statistical_mc|T+1": {
+                "n": 3000, "direction_accuracy": 0.56, "coverage80": 0.81,
+                "close": {"mae": 0.02, "rmse": 0.03},
+                "high": {"mae": 0.03, "rmse": 0.04},
+                "low": {"mae": 0.025, "rmse": 0.035},
+                "pinball_mean": {"close": 0.01},
+            },
+            "statistical_mc|T+3": {"n": 3000, "direction_accuracy": 0.52,
+                                    "close": {"mae": 0.04, "rmse": 0.05}},
+        },
+        "strategies": {
+            "statistical_mc|T+1|cash=30000": {
+                "n_trades": 100, "fill_rate": 0.8, "unfilled_rate": 0.2, "unfilled_count": 25,
+                "avg_net_return": 0.01, "sum_net_return": 1.0,
+                "net_return_p10": -0.03, "net_return_p50": 0.008, "net_return_p90": 0.05,
+                "net_pnl_p10": -900.0, "net_pnl_p50": 240.0, "net_pnl_p90": 1500.0,
+                "win_rate": 0.55, "profit_factor": 1.2, "max_drawdown": 0.08,
+            },
+            "statistical_mc|T+3|cash=30000": {"n_trades": 80, "sum_net_return": 2.0},
+        },
+        "horizons": [1, 3], "n_samples": 6000, "universe": ["600000"],
+        "data_quality": {"600000": {"ok": True}}, "mc_sims": 200,
+    }
+    summary = runner.build_summary(report)
+    assert summary["best_horizon"]["selected"] is None
+    assert summary["best_horizon"]["_selected"] is None
+    assert summary["best_horizon"]["ranking"] == []
+    assert summary["best_horizon"]["status"] == "NOT_RANKED_HISTORICAL_REPLAY"
+    t1 = summary["horizon_metrics"]["T+1"]
+    assert t1["status"] == "DESCRIPTIVE_ONLY"
+    assert t1["rmse"] == 0.03 and t1["pinball_loss"] == {"close": 0.01}
+    assert t1["fill_rate"] == 0.8 and t1["unfilled_rate"] == 0.2
+    assert t1["net_return_p10"] == -0.03 and t1["net_pnl_p90"] == 1500.0
+    assert t1["max_drawdown"] == 0.08 and t1["formal_forward_oos"] is False

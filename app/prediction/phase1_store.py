@@ -322,8 +322,12 @@ def save_labels(labels) -> dict:
                     counts["inserted_count"] += 1
                 else:
                     counts["reused_count"] += 1
-            except Exception:
+            except Exception as e:
                 counts["rejected_count"] += 1
+                counts["errors"].append({
+                    "label_id": lid,
+                    "error": "%s:%s" % (type(e).__name__, str(e)[:240]),
+                })
     return counts
 
 
@@ -873,14 +877,33 @@ MTL_COLS = ["label_id", "symbol", "anchor_date", "horizon", "target_date", "anch
 
 
 def save_multitarget_labels(labels) -> dict:
-    """幂等写入多目标标签（独立表，不覆盖旧 close-only 标签）。返回计数。"""
+    """幂等写入多目标标签（独立表，不覆盖旧 close-only 标签）。
+
+    Pending -> mature 是唯一允许的原地状态迁移：沿用原 label_id / created_at /
+    prediction_event_id / calendar_version_id，并写入包含目标日行情的新快照与采集证据。
+    已成熟/已失效标签不可被后续重算覆盖。返回计数。
+    """
     _ensure()
-    counts = {"input_count": 0, "inserted_count": 0, "reused_count": 0, "rejected_count": 0}
+    counts = {"input_count": 0, "inserted_count": 0, "reused_count": 0,
+              "matured_count": 0, "rejected_count": 0, "errors": []}
     cols_sql = ",".join(MTL_COLS)
     ph = ",".join(["?"] * len(MTL_COLS))
+    mature_cols = [
+        "target_date", "anchor_price", "target_open", "target_high", "target_low", "target_close",
+        "target_return", "path_max_high", "path_min_low", "path_max_date", "path_min_date",
+        "path_max_return", "path_min_return", "label_status", "label_reason", "label_available_at",
+        "price_data_version", "snapshot_id", "adjustment_version", "calculation_version",
+        "label_schema_version",
+        "provider", "dataset", "data_vintage_id", "vendor_evidence_id", "local_capture_evidence_id",
+        "reference_return_from_anchor_close", "executable_return_from_next_open",
+        "entry_price", "exit_price", "holding_days", "transaction_cost", "executable_return",
+        "stop_loss_triggered", "take_profit_triggered", "path_max_return_from_entry",
+        "path_min_return_from_entry", "calculation_rule_version",
+    ]
     with _lock, _conn() as c:
         for l in labels:
             counts["input_count"] += 1
+            lid = None
             try:
                 lid = l.get("label_id") or _det_id(
                     ["mtl", l["symbol"], l["anchor_date"], l["horizon"],
@@ -908,6 +931,31 @@ def save_multitarget_labels(labels) -> dict:
                 if cur.rowcount == 1:
                     counts["inserted_count"] += 1
                 else:
+                    old = c.execute(
+                        "SELECT symbol,anchor_date,horizon,target_date,label_status,calendar_version_id "
+                        "FROM multitarget_labels WHERE label_id=?", (lid,)).fetchone()
+                    if (old and str(old[4]) == "pending" and str(l.get("label_status")) == "mature"):
+                        for idx, col in enumerate(("symbol", "anchor_date", "horizon")):
+                            if str(old[idx] or "") != str(l.get(col) or ""):
+                                raise ValueError("pending_label_%s_mismatch:%s" % (col, lid))
+                        if str(old[3] or "") != str(l.get("target_date") or ""):
+                            raise ValueError("pending_label_target_mismatch:%s" % lid)
+                        old_cvid = str(old[5] or "")
+                        new_cvid = str(l.get("calendar_version_id") or "")
+                        if old_cvid and new_cvid and old_cvid != new_cvid:
+                            raise ValueError("pending_label_calendar_mismatch:%s" % lid)
+                        vals = []
+                        for col in mature_cols:
+                            value = l.get(col)
+                            if col in ("stop_loss_triggered", "take_profit_triggered") and value is not None:
+                                value = int(bool(value))
+                            vals.append(value)
+                        cur2 = c.execute(
+                            "UPDATE multitarget_labels SET %s WHERE label_id=? AND label_status='pending'"
+                            % ",".join("%s=?" % col for col in mature_cols),
+                            tuple(vals) + (lid,))
+                        if cur2.rowcount == 1:
+                            counts["matured_count"] += 1
                     counts["reused_count"] += 1
             except Exception:
                 counts["rejected_count"] += 1
@@ -1150,15 +1198,34 @@ def list_forward_oos_audit(prediction_event_id=None, label_id=None, limit=200) -
 
 
 def set_label_forward_evidence(label_id, *, label_availability_source, label_matured_at,
-                               local_capture_evidence_id=None, prediction_event_id=None) -> bool:
-    """为已存在的前向标签补写采集证据字段（只改这几列）。"""
+                               local_capture_evidence_id=None, prediction_event_id=None,
+                               snapshot_id=None) -> bool:
+    """为已存在的前向标签补写采集证据字段（只改这几列）。
+
+    已存在的 prediction_event_id 不允许改绑；matured_at 只保留首次真实成熟时间。
+    显式传入新的 snapshot/evidence 时必须替换旧值：Pending 初建时可能错误地沿用了
+    预测输入快照/证据，成熟时必须换成真正包含目标日行情的新采集。
+    """
     _ensure()
     with _lock, _conn() as c:
+        row = c.execute("SELECT prediction_event_id FROM multitarget_labels WHERE label_id=?",
+                        (label_id,)).fetchone()
+        if row is None:
+            return False
+        old_event = str(row[0] or "")
+        new_event = str(prediction_event_id or "")
+        if old_event and new_event and old_event != new_event:
+            raise ValueError("label_prediction_event_binding_mismatch:%s" % label_id)
         cur = c.execute(
-            "UPDATE multitarget_labels SET label_availability_source=?, label_matured_at=?, "
-            "local_capture_evidence_id=COALESCE(?, local_capture_evidence_id), "
-            "prediction_event_id=COALESCE(?, prediction_event_id) WHERE label_id=?",
-            (label_availability_source, label_matured_at, local_capture_evidence_id, prediction_event_id, label_id))
+            "UPDATE multitarget_labels SET label_availability_source=?, "
+            "label_matured_at=CASE WHEN label_status='pending' THEN ? "
+            "ELSE COALESCE(label_matured_at, ?) END, "
+            "local_capture_evidence_id=CASE WHEN ? IS NULL THEN local_capture_evidence_id ELSE ? END, "
+            "snapshot_id=CASE WHEN ? IS NULL THEN snapshot_id ELSE ? END, "
+            "prediction_event_id=COALESCE(prediction_event_id, ?) WHERE label_id=?",
+            (label_availability_source, label_matured_at, label_matured_at,
+             local_capture_evidence_id, local_capture_evidence_id,
+             snapshot_id, snapshot_id, prediction_event_id, label_id))
         return cur.rowcount > 0
 
 

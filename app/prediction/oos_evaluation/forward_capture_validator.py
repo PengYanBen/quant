@@ -78,6 +78,17 @@ def _label_target_from_snapshot(label):
         return False, "LABEL_SNAPSHOT_UNRECONSTRUCTABLE", type(e).__name__
     if len(row) == 0:
         return False, "LABEL_TARGET_NOT_FROM_SNAPSHOT", "target %s not in snapshot %s" % (tgt, snap_id)
+    # A genuine target-day bar must contain usable OHLC, not merely a matching close.
+    import math
+    for col in ("open", "high", "low", "close"):
+        if col not in row.columns:
+            return False, "LABEL_TARGET_NOT_FROM_SNAPSHOT", "target %s missing %s" % (tgt, col)
+        try:
+            value = float(row[col].iloc[-1])
+        except Exception:
+            return False, "LABEL_TARGET_NOT_FROM_SNAPSHOT", "target %s invalid %s" % (tgt, col)
+        if not math.isfinite(value) or value <= 0:
+            return False, "LABEL_TARGET_NOT_FROM_SNAPSHOT", "target %s invalid %s" % (tgt, col)
     if tclose is None:
         return False, "LABEL_TARGET_NOT_FROM_SNAPSHOT", "label.target_close is None"
     try:
@@ -285,7 +296,9 @@ def validate_forward_oos(prediction_event_id, label_id, *, expected_symbol=None,
         fail("LABEL_NOT_MATURED")
 
     pev = label.get("prediction_event_id")
-    ok11 = (pev is None or str(pev) == str(prediction_event_id)) and str(label.get("symbol")) == sym and str(label.get("horizon")) == hor
+    # Missing binding is not acceptable: the mature label must point to its original event.
+    ok11 = (bool(pev) and str(pev) == str(prediction_event_id)
+            and str(label.get("symbol")) == sym and str(label.get("horizon")) == hor)
     chk("F11_label_event_bound", ok11)
     if not ok11:
         fail("LABEL_EVENT_BIND_MISMATCH")

@@ -13,7 +13,7 @@ from . import repository, schemas
 DEFAULT_MIN_SAMPLES = 20
 
 GROUP_DIMS = ("symbol", "horizon", "model_name", "model_version",
-              "feature_version", "calibration_version")
+              "feature_version", "calibration_version", "model_artifact_id")
 
 
 def _mean(vals):
@@ -44,40 +44,84 @@ def _percentile(vals, p):
     return round(xs[lo] + (xs[hi] - xs[lo]) * (k - lo), 6)
 
 
-def _mae_risk_stats(recs):
-    """§四：在真实 OOS ELIGIBLE 样本上，除平均 MAE 外提供 P75/P90/P95 风险分位；
-    每个统计值带样本量/时间范围/计算版本；样本不足(<MIN)不提供分位（不用小样本冒充风险分位）。
-    只消费真实 evaluation 记录的 path_mae（不新建 MAE 库）。止损采用哪个分位由风险参数显式指定。
+IDENTITY_DIMS = ("symbol", "horizon", "model_name", "model_version", "feature_version",
+                 "calibration_version", "model_artifact_id")
+_REQUIRED_QUANTILE_IDENTITY = ("symbol", "horizon", "model_name", "model_version",
+                               "feature_version", "model_artifact_id")
 
-    P0（本轮）：增加计算版本一致性校验——跨计算版本样本一律拒绝合并（风险分位置空），
-    避免把不同计算版本的 MAE 混在一起冒充单一分位。"""
+
+def _norm_identity(value):
+    return None if value in (None, "") else str(value)
+
+
+def _mae_identity(recs, expected=None):
+    """Bind MAE statistics to one complete model/artifact/horizon identity."""
+    expected = expected or {}
+    mismatches = []
+    bound = {}
+    for dim in IDENTITY_DIMS:
+        values = {_norm_identity(r.get(dim)) for r in recs}
+        if expected:
+            exp = _norm_identity(expected.get(dim))
+            actual = next(iter(values)) if len(values) == 1 else None
+            if dim in _REQUIRED_QUANTILE_IDENTITY and exp is None:
+                mismatches.append("%s_missing" % dim)
+            if len(values) != 1 or actual != exp:
+                mismatches.append("%s_mixed_or_mismatched" % dim)
+            bound[dim] = exp
+        else:
+            if len(values) > 1:
+                mismatches.append("%s_mixed" % dim)
+            bound[dim] = next(iter(values)) if len(values) == 1 else None
+    bound["artifact_id"] = bound.get("model_artifact_id")
+    return bound, mismatches
+
+
+def _mae_risk_stats(recs, identity=None):
+    """P0: real OOS path-MAE mean plus P75/P90/P95 risk quantiles.
+
+    Quantiles are null unless there are at least 20 MAE samples, every MAE row has one
+    calculation_version, and the complete symbol/model/artifact/horizon identity is consistent.
+    The mean remains available for legacy display, but is never labelled as a quantile.
+    """
     mae_recs = [r for r in recs if r.get("path_mae") is not None]
     vals = [r.get("path_mae") for r in mae_recs]
     n = len(vals)
     versions = sorted({str(r.get("calculation_version")) for r in mae_recs
                        if r.get("calculation_version") not in (None, "")})
-    # P0（本轮）：所有有效 MAE 样本必须具备非空 calculation_version；缺失/混合 → 不提供风险分位。
-    # 绝不用默认版本冒充真实版本；仍保留 MIN_SAMPLES_FOR_RISK_QUANTILE=20 门槛。
     any_missing_version = any(r.get("calculation_version") in (None, "") for r in mae_recs)
     version_consistent = (not any_missing_version) and (len(versions) == 1)
-    calc_version = (versions[0] if version_consistent else None)
-    reliable = (n >= MIN_SAMPLES_FOR_RISK_QUANTILE) and version_consistent
-    note = ("平均 MAE 与风险分位 MAE；样本不足(%d<%d)时风险分位为 null，避免用小样本冒充风险分位"
-            % (n, MIN_SAMPLES_FOR_RISK_QUANTILE))
+    calc_version = versions[0] if version_consistent else None
+    bound_identity, identity_issues = _mae_identity(mae_recs, identity)
+    identity_consistent = not identity_issues
+    sample_period = _period(mae_recs)
+    sample_period_complete = bool(mae_recs) and all(
+        r.get("sample_date") not in (None, "") for r in mae_recs)
+    reliable = (n >= MIN_SAMPLES_FOR_RISK_QUANTILE and version_consistent
+                and identity_consistent and sample_period_complete)
+    note = ("mean MAE and P75/P90/P95 risk MAE; quantiles are null when samples<%d, "
+            "calculation versions are missing/mixed, or model identity/artifact is inconsistent"
+            % MIN_SAMPLES_FOR_RISK_QUANTILE)
     if any_missing_version and n > 0:
         note = "存在缺失 calculation_version 的 MAE 样本：风险分位置空（不用默认版本冒充真实版本）"
     elif len(versions) > 1:
-        note = ("跨计算版本样本%s拒绝合并：风险分位置空，避免跨版本混算" % (versions,))
+        note = "跨计算版本样本拒绝合并：风险分位置空 %s" % (versions,)
+    elif identity_issues:
+        note = "MAE 身份/制品不一致或缺失：风险分位置空 %s" % identity_issues
     return {
         "mean": _mean(vals),
         "p75": (_percentile(vals, 75) if reliable else None),
         "p90": (_percentile(vals, 90) if reliable else None),
         "p95": (_percentile(vals, 95) if reliable else None),
         "sample_count": n,
-        "sample_period": _period(recs),
+        "sample_period": sample_period,
+        "sample_period_complete": sample_period_complete,
         "calculation_version": calc_version,
         "calculation_versions": versions,
         "version_consistent": version_consistent,
+        "identity": bound_identity,
+        "identity_issues": identity_issues,
+        "identity_consistent": identity_consistent,
         "quantile_reliable": reliable,
         "min_samples_for_quantile": MIN_SAMPLES_FOR_RISK_QUANTILE,
         "quantile_mapping": {"p75": 75, "p90": 90, "p95": 95},
@@ -123,11 +167,12 @@ def _market_state_dist(recs):
     return dist or None
 
 
-def _summarize(recs):
+def _summarize(recs, identity=None):
     """P0-02：统一指标汇总（供 aggregate 与 aggregate_model_comparison 共用）。"""
+    risk = _mae_risk_stats(recs, identity=identity)
     return {
         "path_mae": _mean([r.get("path_mae") for r in recs]),
-        "path_mae_risk": _mae_risk_stats(recs),
+        "path_mae_risk": risk,
         "path_mfe": _mean([r.get("path_mfe") for r in recs]),
         "high_mae": _mean([r.get("high_mae") for r in recs]),
         "low_mae": _mean([r.get("low_mae") for r in recs]),
@@ -139,7 +184,7 @@ def _summarize(recs):
         "executable_return": _mean([r.get("executable_return") for r in recs]),
         "pinball_loss": _pinball_mean(recs),
         "market_state_distribution": _market_state_dist(recs),
-        "calculation_version": (recs[0].get("calculation_version") if recs else None),
+        "calculation_version": risk.get("calculation_version"),
     }
 
 
@@ -152,13 +197,22 @@ def aggregate(symbol=None, horizon=None, model_name=None, model_version=None,
         model_artifact_id=model_artifact_id,
         eligibility_status=schemas.ELIGIBLE, include_fixtures=include_fixtures)
     n = len(recs)
-    metrics = _summarize(recs)
+    identity = {
+        "symbol": symbol, "horizon": horizon, "model_name": model_name,
+        "model_version": model_version, "feature_version": feature_version,
+        "calibration_version": calibration_version,
+        "model_artifact_id": model_artifact_id,
+    }
+    metrics = _summarize(recs, identity=identity)
     ok = (n >= min_samples and metrics["path_mae"] is not None)
+    risk = metrics.get("path_mae_risk") or {}
     return {
         "status": "OK" if ok else ("INSUFFICIENT" if n > 0 else "BLOCKED"),
         "sample_count": n,
         "min_samples": int(min_samples),
         "sample_period": _period(recs),
+        "identity": identity,
+        "identity_consistent": bool(risk.get("identity_consistent")),
         "evaluation_ids": [r.get("evaluation_id") for r in recs][:200],
         "model_versions": sorted({r.get("model_version") for r in recs if r.get("model_version")}),
         "feature_versions": sorted({r.get("feature_version") for r in recs if r.get("feature_version")}),
@@ -236,7 +290,7 @@ def aggregate_model_comparison(symbol=None, horizon=None, min_samples=DEFAULT_MI
                                include_fixtures=False):
     """P0-02（增量13.9）：模型 OOS 评价对比。
 
-    按 (model_name, model_version, feature_version, calibration_version) 独立分组，
+    按 (symbol, horizon, model_name, model_version, feature_version, calibration_version, model_artifact_id) 独立分组，
     每组给出 MAE/MFE/Pinball/覆盖率/区间宽度/样本量/样本区间/状态；样本不足→INSUFFICIENT，
     无样本→BLOCKED。不同模型/版本绝不混合（LightGBM/XGBoost/ARIMA/GARCH/HMM/MonteCarlo/Ensemble）。
     """
@@ -245,22 +299,28 @@ def aggregate_model_comparison(symbol=None, horizon=None, min_samples=DEFAULT_MI
                                        include_fixtures=include_fixtures)
     buckets = {}
     for r in recs:
-        key = (r.get("model_name"), r.get("model_version"),
-               r.get("feature_version"), r.get("calibration_version"))
+        key = (r.get("symbol"), r.get("horizon"), r.get("model_name"), r.get("model_version"),
+               r.get("feature_version"), r.get("calibration_version"),
+               r.get("model_artifact_id"))
         buckets.setdefault(key, []).append(r)
     models = []
     for key, rs in buckets.items():
         n = len(rs)
-        m = _summarize(rs)
+        identity = {"symbol": key[0], "horizon": key[1], "model_name": key[2],
+                    "model_version": key[3], "feature_version": key[4],
+                    "calibration_version": key[5], "model_artifact_id": key[6]}
+        m = _summarize(rs, identity=identity)
         status = ("OK" if (n >= min_samples and m.get("path_mae") is not None)
                   else ("INSUFFICIENT" if n > 0 else "BLOCKED"))
         models.append({
-            "model_name": key[0], "model_version": key[1], "feature_version": key[2],
-            "calibration_version": key[3], "sample_count": n, "min_samples": int(min_samples),
+            "symbol": key[0], "horizon": key[1],
+            "model_name": key[2], "model_version": key[3], "feature_version": key[4],
+            "calibration_version": key[5], "model_artifact_id": key[6],
+            "artifact_id": key[6], "sample_count": n, "min_samples": int(min_samples),
             "sample_period": _period(rs), "status": status, "metrics": m,
         })
     models.sort(key=lambda x: (str(x["model_name"]), str(x["model_version"])))
     return {"symbol": symbol, "horizon": horizon, "min_samples": int(min_samples),
             "model_count": len(models), "models": models,
-            "note": "每个 model_name+model_version+feature_version+calibration_version 独立聚合，绝不混算；"
+            "note": "每个 symbol+horizon+model/version/feature/calibration/artifact 独立聚合，绝不混算；"
                     "无合格真实 OOS 样本的模型为 INSUFFICIENT/BLOCKED，不填充虚构数据。"}

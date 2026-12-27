@@ -83,6 +83,9 @@ def analyze(hpred: dict, risk_params: dict | None = None, require_provenance: bo
         elif _qre.get("version_consistent") is False:
             reasons.append("mae_calculation_version_inconsistent")
             mae = None
+        elif _qre.get("identity_consistent") is False:
+            reasons.append("mae_identity_or_artifact_inconsistent")
+            mae = None
         elif not _qre.get("quantile_reliable"):
             reasons.append("mae_quantile_insufficient_samples")
             mae = None

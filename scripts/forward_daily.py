@@ -123,59 +123,321 @@ def _warmup_pre_activation(data_as_of, activation):
     return bool(act_day) and str(data_as_of) < act_day
 
 
-def _mature_pending(code, qfq, end, today):
-    """P0-02：对历史 pending 标签，若目标交易日已到达(<=end)且当前真实行情覆盖目标日，
-    用【原始预测事件绑定的快照/证据】+ 已实现目标日行情 重算标签→幂等保存→回查→Forward Validator。
-    绝不修改历史预测输入、绝不伪造采集时间、绝不把当前快照冒充历史快照。"""
+def _mature_pending(code, qfq, end, today, label_snapshot_id=None, label_capture_evidence_id=None,
+                    snapshot_id=None, local_capture_evidence_id=None, data_snapshot_id=None):
+    """Mature historical pending labels without rewriting the prediction event.
+
+    The label snapshot/evidence must come from the current real capture and must contain
+    the target trading day's OHLC.  The original label row and prediction_event_id are kept;
+    its original calendar_version_id is mandatory and recoverable.  No in-memory label is
+    ever validated as persisted evidence.
+    """
+    sid = label_snapshot_id or snapshot_id or data_snapshot_id
+    eid = label_capture_evidence_id or local_capture_evidence_id
     out = []
+    stats = {"matured": 0, "already_eligible": 0, "failed": 0,
+             "eligible": 0, "BLOCKED": 0, "REJECTED": 0}
+
+    def record(lb, status, **extra):
+        row = {"anchor": lb.get("anchor_date"), "horizon": lb.get("horizon"),
+               "target_date": lb.get("target_date"), "status": status}
+        row.update(extra)
+        out.append(row)
+        return row
+
     try:
-        pend = ps.list_multitarget_labels(symbol=code, status="pending", limit=1000)
+        labels = ps.list_multitarget_labels(symbol=code, limit=1000)
     except Exception as e:
-        return {"error": "list_labels:%s" % type(e).__name__, "attempts": []}
-    qfq_dates = set(str(pd.Timestamp(x).date()) for x in qfq["date"])
-    ev_by = {}
+        return {"error": "list_labels:%s" % type(e).__name__, "attempts": [], **stats}
+
+    pending = []
+    for lb in labels or []:
+        st = str(lb.get("label_status") or "")
+        if st == "pending":
+            pending.append(lb)
+        elif (st == "mature" and
+              str(lb.get("label_availability_source") or "") == "forward_daily_target_snapshot_v1"):
+            # A previous attempt may have committed maturity but failed verification/readback.
+            pending.append(lb)
+
     try:
-        for ev in pe.list_prediction_events(symbol=code, limit=2000):
-            if str(ev.get("prediction_status")) != "produced":
-                continue
-            ev_by[(str(ev.get("data_as_of")), str(ev.get("horizon")))] = ev
+        events = pe.list_prediction_events(symbol=code, limit=2000)
+    except Exception:
+        events = []
+    ev_by = {}
+    for ev in events or []:
+        if str(ev.get("prediction_status")) != "produced":
+            continue
+        key = (str(ev.get("data_as_of") or "")[:10], str(ev.get("horizon") or ""))
+        ev_by.setdefault(key, []).append(ev)
+
+    qfq_dates = set()
+    try:
+        qfq_dates = {str(pd.Timestamp(x).date()) for x in qfq["date"]}
     except Exception:
         pass
-    for lb in pend:
-        anchor = str(lb.get("anchor_date")); h = str(lb.get("horizon")); tgt = str(lb.get("target_date") or "")
+    snap_cache = {}
+
+    for lb in pending:
+        lid = lb.get("label_id")
+        anchor = str(lb.get("anchor_date") or "")
+        h = str(lb.get("horizon") or "")
+        tgt = str(lb.get("target_date") or "")
+        was_mature = str(lb.get("label_status")) == "mature"
         if not tgt or tgt > str(end):
-            continue  # 目标日尚未到达（正常前向等待，不成熟）
-        if tgt not in qfq_dates:
-            out.append({"anchor": anchor, "horizon": h, "status": "pending_missing_target_bar", "target_date": tgt})
             continue
-        ev = ev_by.get((anchor, h))
-        if not ev:
-            out.append({"anchor": anchor, "horizon": h, "status": "pending_no_bound_event", "target_date": tgt})
+        if not sid:
+            if tgt not in qfq_dates:
+                record(lb, "pending_missing_target_bar")
+            else:
+                record(lb, "label_snapshot_missing")
+            stats["failed"] += 1
+            continue
+
+        event_id = str(lb.get("prediction_event_id") or "")
+        ev = None
+        try:
+            if event_id:
+                ev = pe.get_prediction_event(event_id)
+            else:
+                candidates = ev_by.get((anchor, h), [])
+                if len(candidates) == 1:
+                    ev = candidates[0]
+                    event_id = str(ev.get("prediction_event_id") or "")
+                elif len(candidates) > 1:
+                    record(lb, "pending_event_ambiguous", candidates=len(candidates))
+                    stats["failed"] += 1
+                    continue
+        except Exception as e:
+            record(lb, "event_resolve_error", error=type(e).__name__)
+            stats["failed"] += 1
+            continue
+        if not ev or not event_id:
+            record(lb, "pending_no_bound_event")
+            stats["failed"] += 1
+            continue
+        if (str(ev.get("symbol") or "") != str(code) or str(ev.get("horizon") or "") != h
+                or str(ev.get("data_as_of") or "")[:10] != anchor
+                or str(ev.get("prediction_status") or "") != "produced"):
+            record(lb, "prediction_event_identity_mismatch", prediction_event_id=event_id)
+            stats["failed"] += 1
+            continue
+
+        try:
+            claimed = ps.get_forward_oos_eligible(prediction_event_id=event_id, label_id=lid)
+        except Exception:
+            claimed = []
+        if claimed:
+            record(lb, "already_eligible", verify=fcv.FORWARD_OOS_ELIGIBLE,
+                   prediction_event_id=event_id, label_id=lid)
+            stats["already_eligible"] += 1
+            stats["eligible"] += 1
+            continue
+
+        cvid = str(lb.get("calendar_version_id") or "")
+        if not cvid:
+            record(lb, "calendar_version_missing")
+            stats["failed"] += 1
             continue
         try:
+            days = ps.reconstruct_calendar_days(cvid)
+        except Exception:
+            days = None
+        if not days:
+            record(lb, "calendar_version_unrecoverable", calendar_version_id=cvid)
+            stats["failed"] += 1
+            continue
+
+        if sid not in snap_cache:
+            try:
+                snap = ps.reconstruct_snapshot_df(sid)
+                meta = ps.get_data_snapshot_content(sid) or {}
+                if snap is not None and len(snap):
+                    snap = snap.copy()
+                    attrs = dict(getattr(snap, "attrs", {}) or {})
+                    if meta.get("adjust_factor_version"):
+                        attrs["adjust_factor_version"] = meta.get("adjust_factor_version")
+                    if meta.get("source"):
+                        attrs["source"] = meta.get("source")
+                    snap.attrs = attrs
+                snap_cache[sid] = (snap, meta, None)
+            except Exception as e:
+                snap_cache[sid] = (None, {}, "%s:%s" % (type(e).__name__, str(e)[:160]))
+        snap, meta, snap_error = snap_cache[sid]
+        if snap_error:
+            record(lb, "label_snapshot_unreconstructable", error=snap_error, snapshot_id=sid)
+            stats["failed"] += 1
+            continue
+        if snap is None or len(snap) == 0 or "date" not in snap.columns:
+            record(lb, "label_snapshot_unreconstructable", snapshot_id=sid)
+            stats["failed"] += 1
+            continue
+        try:
+            dates = pd.to_datetime(snap["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            rows = snap[dates == tgt]
+        except Exception:
+            rows = snap.iloc[0:0]
+        if len(rows) == 0:
+            record(lb, "label_target_not_in_snapshot", snapshot_id=sid, target_date=tgt)
+            stats["failed"] += 1
+            continue
+        target_row = rows.iloc[-1]
+        ohlc_ok = True
+        for col in ("open", "high", "low", "close"):
+            try:
+                value = float(target_row[col])
+                if pd.isna(value) or value <= 0:
+                    ohlc_ok = False
+            except Exception:
+                ohlc_ok = False
+        if not ohlc_ok:
+            record(lb, "label_target_ohlc_incomplete", snapshot_id=sid, target_date=tgt)
+            stats["failed"] += 1
+            continue
+
+        if not eid:
+            record(lb, "label_capture_evidence_missing", snapshot_id=sid)
+            stats["failed"] += 1
+            continue
+        try:
+            lev = ps.get_local_capture_evidence(evidence_id=eid)
+        except Exception:
+            lev = None
+        if not lev:
+            record(lb, "label_capture_evidence_missing", evidence_id=eid)
+            stats["failed"] += 1
+            continue
+        if str(lev.get("data_snapshot_id") or "") != str(sid) or str(lev.get("symbol") or "") != str(code):
+            record(lb, "label_capture_evidence_binding_mismatch",
+                   evidence_id=eid, snapshot_id=sid)
+            stats["failed"] += 1
+            continue
+        pred_completed = timeutil.to_aware(ev.get("prediction_completed_at"))
+        lev_captured = timeutil.to_aware(lev.get("captured_at"))
+        if pred_completed is None or lev_captured is None:
+            record(lb, "label_capture_or_prediction_time_missing", evidence_id=eid)
+            stats["failed"] += 1
+            continue
+        if lev_captured < pred_completed:
+            record(lb, "label_captured_before_prediction", evidence_id=eid,
+                   prediction_event_id=event_id)
+            stats["failed"] += 1
+            continue
+
+        try:
             labs = LE.compute_multitarget_labels(
-                code, qfq, [anchor], horizon_ids=[h], today=str(today),
-                snapshot_id=ev.get("input_data_snapshot_id"),
-                local_capture_evidence_id=ev.get("source_record_id"))
+                code, snap, [anchor], horizon_ids=[h], today=str(today),
+                snapshot_id=sid, calendar_version=cvid,
+                provider=str(meta.get("source") or lev.get("provider") or "baostock"),
+                dataset="ohlcv", data_vintage_id=lev.get("data_vintage_id"),
+                local_capture_evidence_id=eid)
         except Exception as e:
-            out.append({"anchor": anchor, "horizon": h, "status": "compute_error", "error": type(e).__name__})
+            record(lb, "compute_error", error="%s:%s" % (type(e).__name__, str(e)[:160]),
+                   calendar_version_id=cvid)
+            stats["failed"] += 1
             continue
         lab = labs[0] if labs else None
         if not lab or str(lab.get("label_status")) != "mature":
-            continue  # 仍未成熟
+            record(lb, "compute_not_mature",
+                   reason=(lab or {}).get("label_reason") or "no_label")
+            stats["failed"] += 1
+            continue
+        if str(lab.get("target_date") or "") != tgt:
+            record(lb, "computed_target_mismatch", computed_target=lab.get("target_date"),
+                   expected_target=tgt)
+            stats["failed"] += 1
+            continue
+        if str(lab.get("calendar_version_id") or "") != cvid:
+            record(lb, "computed_calendar_mismatch", calendar_version_id=cvid)
+            stats["failed"] += 1
+            continue
+
+        # Keep the original pending-label identity, not a newly generated content-addressed row.
+        lab["label_id"] = lid
+        lab["prediction_event_id"] = event_id
+        lab["snapshot_id"] = sid
+        lab["local_capture_evidence_id"] = eid
         try:
-            ps.save_multitarget_labels([lab])
-        except Exception:
-            pass
-        persisted = ps.get_multitarget_label(lab.get("label_id")) or lab
-        try:
-            v = fcv.validate_forward_oos(ev.get("prediction_event_id"), persisted.get("label_id"))
-            out.append({"anchor": anchor, "horizon": h, "status": "matured",
-                        "verify": v.get("status"),
-                        "codes": sorted({x.get("code") for x in (v.get("reasons") or [])})})
+            counts = ps.save_multitarget_labels([lab])
+            if not isinstance(counts, dict) or int(counts.get("rejected_count") or 0) > 0:
+                errors = (counts or {}).get("errors") or []
+                detail = errors[0].get("error") if errors else counts
+                raise RuntimeError("label_save_rejected:%s" % detail)
         except Exception as e:
-            out.append({"anchor": anchor, "horizon": h, "status": "matured_verify_error", "error": type(e).__name__})
-    return {"attempts": out, "count": len(out)}
+            record(lb, "label_save_failed", error="%s:%s" % (type(e).__name__, str(e)[:160]))
+            stats["failed"] += 1
+            continue
+
+        matured_at = ((lb.get("label_matured_at") if was_mature else None)
+                     or timeutil.now_iso())
+        try:
+            evidence_updated = ps.set_label_forward_evidence(
+                lid,
+                label_availability_source="forward_daily_target_snapshot_v1",
+                label_matured_at=matured_at,
+                local_capture_evidence_id=eid,
+                prediction_event_id=event_id,
+                snapshot_id=sid)
+        except Exception as e:
+            record(lb, "label_evidence_bind_failed",
+                   error="%s:%s" % (type(e).__name__, str(e)[:160]))
+            stats["failed"] += 1
+            continue
+        if evidence_updated is not True:
+            record(lb, "label_evidence_bind_failed", reason="set_label_forward_evidence_false")
+            stats["failed"] += 1
+            continue
+
+        try:
+            persisted = ps.get_multitarget_label(lid)
+        except Exception as e:
+            record(lb, "persisted_label_readback_failed",
+                   error="%s:%s" % (type(e).__name__, str(e)[:160]), label_id=lid)
+            stats["failed"] += 1
+            continue
+        if not persisted:
+            record(lb, "persisted_label_missing", label_id=lid)
+            stats["failed"] += 1
+            continue
+        binding_ok = (
+            str(persisted.get("label_id") or "") == str(lid)
+            and str(persisted.get("label_status") or "") == "mature"
+            and persisted.get("target_close") is not None
+            and str(persisted.get("snapshot_id") or "") == str(sid)
+            and str(persisted.get("local_capture_evidence_id") or "") == str(eid)
+            and str(persisted.get("prediction_event_id") or "") == str(event_id)
+            and str(persisted.get("calendar_version_id") or "") == str(cvid)
+            and timeutil.to_aware(persisted.get("label_matured_at")) is not None
+        )
+        if not binding_ok:
+            record(lb, "persisted_label_binding_mismatch", label_id=lid,
+                    prediction_event_id=event_id, snapshot_id=sid,
+                    capture_evidence_id=eid, calendar_version_id=cvid)
+            stats["failed"] += 1
+            continue
+
+        try:
+            v = fcv.validate_forward_oos(event_id, lid)
+        except Exception as e:
+            record(lb, "matured_verify_error", label_id=lid,
+                   prediction_event_id=event_id, error=type(e).__name__)
+            stats["failed"] += 1
+            continue
+        vstatus = str(v.get("status") or "")
+        if vstatus == fcv.FORWARD_OOS_ELIGIBLE:
+            stats["eligible"] += 1
+        elif vstatus == fcv.REJECTED:
+            stats["REJECTED"] += 1
+        else:
+            stats["BLOCKED"] += 1
+        if not was_mature:
+            stats["matured"] += 1
+        record(lb, "matured" if not was_mature else "retry_validated",
+               verify=vstatus, label_id=lid, prediction_event_id=event_id,
+               snapshot_id=sid, capture_evidence_id=eid, calendar_version_id=cvid,
+               codes=sorted({x.get("code") for x in (v.get("reasons") or []) if x.get("code")}))
+
+    return {"attempts": out, "count": stats["matured"], "attempt_count": len(out), **stats}
 
 
 def run_symbol(code, end):
@@ -235,8 +497,16 @@ def run_symbol(code, end):
         r["events"] = events
         # 标签（T+1/2/3 目标日未到 → pending；复用 Label Engine）
         try:
+            cal_info = tcal.calendar_info()
+            cvid = ps.save_calendar_version(cal_info)
             labs = LE.compute_multitarget_labels(code, qfq, [data_as_of],
-                                                 horizon_ids=["T+1", "T+2", "T+3"], today=timeutil.today_str())
+                                                 horizon_ids=["T+1", "T+2", "T+3"], today=timeutil.today_str(),
+                                                 calendar_version=cvid)
+            event_by_horizon = {hid: eid for hid, eid in events if isinstance(eid, str)}
+            for lab in labs:
+                # Bind the exact event produced in this run from the outset. Historical
+                # unbound pending rows still use the unique-match fallback in _mature_pending.
+                lab["prediction_event_id"] = event_by_horizon.get(lab.get("horizon"))
             ps.save_multitarget_labels(labs)
             r["labels"] = [{"horizon": l["horizon"], "target_date": l.get("target_date"),
                             "label_status": l["label_status"]} for l in labs]
@@ -264,7 +534,9 @@ def run_symbol(code, end):
         r["verdicts"] = verdicts
         # P0-02：持续成熟——回填此前 pending 且目标日已到达的历史标签
         try:
-            r["matured_pending"] = _mature_pending(code, qfq, end, timeutil.today_str())
+            r["matured_pending"] = _mature_pending(code, qfq, end, timeutil.today_str(),
+                                             label_snapshot_id=d.get("data_snapshot_id"),
+                                             label_capture_evidence_id=obs.get("local_capture_evidence_id"))
         except Exception as e:
             r["matured_pending"] = {"error": "%s:%s" % (type(e).__name__, str(e)[:140])}
     except Exception as e:

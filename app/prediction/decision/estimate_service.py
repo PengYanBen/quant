@@ -26,7 +26,7 @@ HORIZONS = [("T+1", 1), ("T+3", 3), ("T+5", 5)]
 CAPITALS = [10000, 30000, 50000]
 _QKEYS = ("p10", "p25", "p50", "p75", "p90")
 REQUIRED_MODELS = ["lightgbm", "xgboost", "arima", "garch", "hmm", "ensemble"]
-_VALID_PRED_STATUS = {"ok", "done", "valid", "success", "completed", "ready"}
+_VALID_PRED_STATUS = {"ok", "done", "valid", "success", "completed", "ready", "produced"}
 _HISTORICAL_USAGE = "HISTORICAL_REPLAY"
 
 
@@ -185,13 +185,33 @@ def _model_oos(symbol, horizon, model_name, model_version, feature_version=None,
                             include_fixtures=False)
         if res.get("status") == "OK":
             m = res.get("metrics") or {}
+            risk = m.get("path_mae_risk") or {}
+            if res.get("identity_consistent") is False or risk.get("identity_consistent") is False:
+                return {"status": "INSUFFICIENT", "sample_count": res.get("sample_count"),
+                        "sample_period": res.get("sample_period"),
+                        "reason": "mae_identity_or_artifact_inconsistent",
+                        "mae_risk_stats": risk}
+            if risk and (risk.get("version_consistent") is False
+                         or not risk.get("calculation_version")):
+                return {"status": "INSUFFICIENT", "sample_count": res.get("sample_count"),
+                        "sample_period": res.get("sample_period"),
+                        "reason": "mae_calculation_version_missing_or_inconsistent",
+                        "mae_risk_stats": risk}
             return {"status": "OK", "sample_count": res.get("sample_count"),
                     "sample_period": res.get("sample_period"),
-                    "model_versions": res.get("model_versions"), "feature_versions": res.get("feature_versions"),
-                    "mae": m.get("path_mae"), "mfe": m.get("path_mfe")}
+                    "model_versions": res.get("model_versions"),
+                    "feature_versions": res.get("feature_versions"),
+                    "mae": m.get("path_mae"), "mfe": m.get("path_mfe"),
+                    "calculation_version": risk.get("calculation_version"),
+                    "mae_risk_stats": risk,
+                    "identity": res.get("identity"),
+                    "evaluation_ids": res.get("evaluation_ids")}
         return {"status": res.get("status"), "sample_count": res.get("sample_count"),
                 "sample_period": res.get("sample_period"),
-                "model_versions": res.get("model_versions"), "feature_versions": res.get("feature_versions")}
+                "model_versions": res.get("model_versions"),
+                "feature_versions": res.get("feature_versions"),
+                "mae_risk_stats": ((res.get("metrics") or {}).get("path_mae_risk")
+                                   if isinstance(res.get("metrics"), dict) else None)}
     except Exception:
         return {"status": "BLOCKED", "sample_count": 0}
 
@@ -199,7 +219,9 @@ def _model_oos(symbol, horizon, model_name, model_version, feature_version=None,
 def _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cfg, risk_params,
                       capital, trade_date, mae, mfe, model_name, model_version, probs, base_time,
                       mae_source="historical_path_computed", calibration_status="nominal_uncalibrated",
-                      pit_status="not_strict", path_meta=None):
+                      pit_status="not_strict", path_meta=None, oos=None,
+                      feature_version=None, calibration_version=None, artifact_id=None,
+                      prediction_event_id=None):
     cq = targets["close"]
     try:
         tgt_date = trading_calendar.next_trading_day(trade_date, h)
@@ -208,12 +230,36 @@ def _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cf
     hpred = {
         "horizon": label, "horizon_days": h, "target_date": tgt_date,
         "p10": cq["p10"], "p25": cq["p25"], "p50": cq["p50"], "p75": cq["p75"], "p90": cq["p90"],
-        "model_name": model_name, "model_version": model_version, "feature_version": "n/a",
+        "model_name": model_name, "model_version": model_version,
+        "feature_version": feature_version or "n/a",
+        "calibration_version": calibration_version,
+        "artifact_id": artifact_id, "model_artifact_id": artifact_id,
+        "prediction_event_id": prediction_event_id,
         "calibration_status": calibration_status, "pit_status": pit_status, "base_time": base_time,
-        "expected_mae": (None if mae is None else round(mae, 6)),
-        "expected_mfe": (None if mfe is None else round(mfe, 6)),
-        "mae_horizon": label, "mae_source": mae_source, "sample_count": None, "sample_period": None,
+        "expected_mae": (None if mae is None else round(abs(float(mae)), 6)),
+        "expected_mfe": (None if mfe is None else round(float(mfe), 6)),
+        "mae_horizon": label, "mfe_horizon": label,
+        "mae_source": mae_source, "mfe_source": mae_source,
+        "sample_count": None, "sample_period": None,
     }
+    if mae_source == "oos" and isinstance(oos, dict) and oos.get("status") == "OK":
+        risk_stats = oos.get("mae_risk_stats") or {}
+        calc_version = oos.get("calculation_version")
+        hpred.update({
+            "sample_count": oos.get("sample_count"),
+            "mae_sample_count": oos.get("sample_count"),
+            "mae_sample_period": oos.get("sample_period"),
+            "mae_oos_status": "valid", "oos_status": "valid",
+            "label_maturity_status": "mature",
+            "mae_pit_qualification": "strict_pit", "pit_qualification": "strict_pit",
+            "mae_calculation_version": calc_version, "calculation_version": calc_version,
+            "mae_risk_stats": risk_stats,
+            "mae_model_name": model_name, "mae_model_version": model_version,
+            "mae_feature_version": feature_version,
+            "mae_calibration_version": calibration_version,
+            "mae_artifact_id": artifact_id,
+            "oos_evaluation_ids": oos.get("evaluation_ids") or [],
+        })
     risk = risk_analyzer.analyze(hpred, risk_params, require_provenance=False)
     buy = decision_builder.build_buy(cur_price, hpred, risk, risk_params, cfg,
                                      cost_evidence=None, market_rule_evidence=None,
@@ -236,7 +282,18 @@ def _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cf
     return {
         "status": buy.get("decision_status"), "target_date": tgt_date, "horizon_days": h,
         "quantiles": targets, "probabilities": probs, "path_meta": path_meta,
-        "risk": {"mae": (None if mae is None else round(mae, 6)), "mfe": (None if mfe is None else round(mfe, 6)),
+        "prediction_event_id": prediction_event_id,
+        "risk": {"status": risk.get("status"),
+                 "mae": risk.get("mae"), "mae_mean": (None if mae is None else round(abs(float(mae)), 6)),
+                 "mfe": risk.get("mfe"),
+                 "mae_quantile_used": risk.get("mae_quantile_used"),
+                 "mae_quantile_value": risk.get("mae_quantile_value"),
+                 "mae_is_risk_quantile": risk.get("mae_is_risk_quantile"),
+                 "mae_sample_count": risk.get("mae_sample_count"),
+                 "mae_sample_period": risk.get("mae_sample_period"),
+                 "mae_calculation_version": risk.get("mae_calculation_version"),
+                 "reasons": risk.get("reasons"),
+                 "provenance": risk.get("provenance"),
                  "volatility": risk.get("volatility"), "risk_reward_ratio": risk.get("risk_reward_ratio"),
                  "mae_source": mae_source, "provenance_ok": risk.get("provenance_ok")},
         "buy": {"feasible": bool(buy.get("feasible")), "decision_status": buy.get("decision_status"),
@@ -488,16 +545,28 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
                             calibration_version=ev.get("calibration_version"), artifact_id=aid)
         mae = oos.get("mae"); mfe = oos.get("mfe")
         if mae is None:
+            _oos_reason = oos.get("reason") or "missing_eligible_oos_mae"
             horizons[label] = {"status": "INSUFFICIENT", "target_date": None, "horizon_days": h,
                                "quantiles": targets, "buy": None, "sell": None, "capital_pnls": [],
-                               "risk": {"mae": None, "mfe": None, "mae_source": "oos_missing"},
+                               "risk": {"mae": None, "mfe": mfe, "mae_source": "oos_missing",
+                                        "mae_risk_stats": oos.get("mae_risk_stats"),
+                                        "mae_calculation_version": oos.get("calculation_version")},
+                               "oos_provenance": {
+                                   "source": "oos_aggregation", "status": oos.get("status"),
+                                   "sample_count": oos.get("sample_count"),
+                                   "sample_period": oos.get("sample_period"),
+                                   "calculation_version": oos.get("calculation_version"),
+                                   "mae_risk_stats": oos.get("mae_risk_stats")},
                                "calibration_status": cal_status,
-                               "reason": "该模型缺合格 OOS MAE/MFE，风险不可量化 → INSUFFICIENT"}
+                               "reason": "OOS MAE/MFE unavailable: %s; decision INSUFFICIENT" % _oos_reason}
             any_pred = True
             continue
         hd = _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cfg, risk_params,
                                capital, trade_date, mae, mfe, model_name, model_version, {}, base_time,
-                               mae_source="oos", calibration_status=cal_status, path_meta={"intraday_available": False})
+                               mae_source="oos", calibration_status=cal_status,
+                               path_meta={"intraday_available": False}, oos=oos,
+                               feature_version=fv, calibration_version=ev.get("calibration_version"),
+                               artifact_id=aid, prediction_event_id=ev.get("prediction_event_id"))
         hd["calibration_status"] = cal_status
         hd["evidence_mode"] = emode
         hd["pit_strict"] = bool(pit_strict)
@@ -508,8 +577,11 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
             "sample_count": oos.get("sample_count"), "sample_period": oos.get("sample_period"),
             "eligibility": "ELIGIBLE", "include_fixtures": False,
             "agg_model_versions": oos.get("model_versions"), "agg_feature_versions": oos.get("feature_versions"),
+            "calculation_version": oos.get("calculation_version"),
+            "mae_risk_stats": oos.get("mae_risk_stats"),
             "identity": {"symbol": symbol, "horizon": label, "model_name": model_name,
-                         "model_version": model_version, "artifact_id": aid, "feature_version": fv},
+                         "model_version": model_version, "artifact_id": aid, "feature_version": fv,
+                         "calibration_version": ev.get("calibration_version")},
         }
         horizons[label] = hd
         any_pred = True
