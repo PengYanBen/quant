@@ -117,6 +117,67 @@ def _dist(qfq, code):
         return None
 
 
+def _warmup_pre_activation(data_as_of, activation):
+    """P0-03：判断本次采集数据是否早于系统激活日（激活前历史仅作模型预热，不产生有效前向样本）。"""
+    act_day = str((activation or {}).get("activation_at_utc") or "")[:10]
+    return bool(act_day) and str(data_as_of) < act_day
+
+
+def _mature_pending(code, qfq, end, today):
+    """P0-02：对历史 pending 标签，若目标交易日已到达(<=end)且当前真实行情覆盖目标日，
+    用【原始预测事件绑定的快照/证据】+ 已实现目标日行情 重算标签→幂等保存→回查→Forward Validator。
+    绝不修改历史预测输入、绝不伪造采集时间、绝不把当前快照冒充历史快照。"""
+    out = []
+    try:
+        pend = ps.list_multitarget_labels(symbol=code, status="pending", limit=1000)
+    except Exception as e:
+        return {"error": "list_labels:%s" % type(e).__name__, "attempts": []}
+    qfq_dates = set(str(pd.Timestamp(x).date()) for x in qfq["date"])
+    ev_by = {}
+    try:
+        for ev in pe.list_prediction_events(symbol=code, limit=2000):
+            if str(ev.get("prediction_status")) != "produced":
+                continue
+            ev_by[(str(ev.get("data_as_of")), str(ev.get("horizon")))] = ev
+    except Exception:
+        pass
+    for lb in pend:
+        anchor = str(lb.get("anchor_date")); h = str(lb.get("horizon")); tgt = str(lb.get("target_date") or "")
+        if not tgt or tgt > str(end):
+            continue  # 目标日尚未到达（正常前向等待，不成熟）
+        if tgt not in qfq_dates:
+            out.append({"anchor": anchor, "horizon": h, "status": "pending_missing_target_bar", "target_date": tgt})
+            continue
+        ev = ev_by.get((anchor, h))
+        if not ev:
+            out.append({"anchor": anchor, "horizon": h, "status": "pending_no_bound_event", "target_date": tgt})
+            continue
+        try:
+            labs = LE.compute_multitarget_labels(
+                code, qfq, [anchor], horizon_ids=[h], today=str(today),
+                snapshot_id=ev.get("input_data_snapshot_id"),
+                local_capture_evidence_id=ev.get("source_record_id"))
+        except Exception as e:
+            out.append({"anchor": anchor, "horizon": h, "status": "compute_error", "error": type(e).__name__})
+            continue
+        lab = labs[0] if labs else None
+        if not lab or str(lab.get("label_status")) != "mature":
+            continue  # 仍未成熟
+        try:
+            ps.save_multitarget_labels([lab])
+        except Exception:
+            pass
+        persisted = ps.get_multitarget_label(lab.get("label_id")) or lab
+        try:
+            v = fcv.validate_forward_oos(ev.get("prediction_event_id"), persisted.get("label_id"))
+            out.append({"anchor": anchor, "horizon": h, "status": "matured",
+                        "verify": v.get("status"),
+                        "codes": sorted({x.get("code") for x in (v.get("reasons") or [])})})
+        except Exception as e:
+            out.append({"anchor": anchor, "horizon": h, "status": "matured_verify_error", "error": type(e).__name__})
+    return {"attempts": out, "count": len(out)}
+
+
 def run_symbol(code, end):
     r = {"code": code}
     try:
@@ -141,6 +202,12 @@ def run_symbol(code, end):
                                                       hfq_df=hfq, af_df=af, div_df=div, cal_df=cal,
                                                       start=START, end=end)
         r["verify_status"] = vres.get("verify_status")
+        # P0-03：冷启动区分——激活前历史仅作模型预热，不产生有效前向预测事件
+        if _warmup_pre_activation(data_as_of, ps.get_collector_activation()):
+            r["predict_status"] = "WARMUP_PRE_ACTIVATION"
+            r["predict_reason"] = "data_as_of(%s) < 激活日：激活前历史仅作模型预热，不产生有效前向样本" % data_as_of
+            r["events"] = []
+            return r
         dist = _dist(qfq, code)
         if not dist:
             # P0-01：预测分布无效 → NO_PREDICTION，绝不创建空分布的正常事件
@@ -195,6 +262,11 @@ def run_symbol(code, end):
         except Exception as e:
             verdicts.append({"error": "%s:%s" % (type(e).__name__, str(e)[:140])})
         r["verdicts"] = verdicts
+        # P0-02：持续成熟——回填此前 pending 且目标日已到达的历史标签
+        try:
+            r["matured_pending"] = _mature_pending(code, qfq, end, timeutil.today_str())
+        except Exception as e:
+            r["matured_pending"] = {"error": "%s:%s" % (type(e).__name__, str(e)[:140])}
     except Exception as e:
         r["error"] = "%s:%s" % (type(e).__name__, str(e)[:220])
     return r
