@@ -26,6 +26,9 @@ from app.prediction.oos_evaluation import forward_capture_validator as fcv
 CLOSE_HOUR = int(os.getenv("FORWARD_DATA_CLOSE_HOUR", "15"))
 PUBLISH_BUFFER_MIN = int(os.getenv("FORWARD_DATA_PUBLISH_BUFFER_MIN", "30"))
 
+class _CalendarUnavailable(RuntimeError):
+    """交易日历不可用（P0-04：禁止静默回退 weekday）。"""
+
 
 def _pick_end_trading_day(now, is_trading_day, close_hour=15, publish_buffer_min=30):
     """纯函数：返回 (最新已完成交易日 'YYYY-MM-DD', 选择依据)。
@@ -34,8 +37,8 @@ def _pick_end_trading_day(now, is_trading_day, close_hour=15, publish_buffer_min
     cutoff = now.replace(hour=close_hour, minute=publish_buffer_min, second=0, microsecond=0)
     try:
         td_today = bool(is_trading_day(today))
-    except Exception:
-        td_today = now.weekday() < 5
+    except Exception as e:  # P0-04：日历异常禁止静默回退 weekday，fail-closed
+        raise _CalendarUnavailable("is_trading_day(%s) failed: %s" % (today, type(e).__name__))
     if td_today and now >= cutoff:
         return today, "today_trading_day_after_close_plus_publish_buffer(%02d:%02d)" % (close_hour, publish_buffer_min)
     d = now
@@ -44,8 +47,8 @@ def _pick_end_trading_day(now, is_trading_day, close_hour=15, publish_buffer_min
         ds = d.strftime("%Y-%m-%d")
         try:
             ok = bool(is_trading_day(ds))
-        except Exception:
-            ok = d.weekday() < 5
+        except Exception as e:  # P0-04：日历异常禁止静默回退 weekday，fail-closed
+            raise _CalendarUnavailable("is_trading_day(%s) failed: %s" % (ds, type(e).__name__))
         if ok:
             return ds, "previous_completed_trading_day(before_close_or_non_trading_day)"
     return today, "fallback_today_no_calendar"
@@ -72,13 +75,44 @@ def _afv(af):
     return ("af:" + hashlib.sha256(af.to_csv(index=False).encode()).hexdigest()[:16]) if len(af) else "af:empty"
 
 
+def _validate_dist_targets(tgt):
+    """P0-01：校验预测分布——high/low/close 三键各含有限且单调递增的 p10..p90，且 high.p50>=close.p50>=low.p50。无效返回 None。"""
+    import math
+    if not isinstance(tgt, dict):
+        return None
+    out = {}
+    for k in ("high", "low", "close"):
+        q = tgt.get(k)
+        if not isinstance(q, dict):
+            return None
+        vals = [q.get(x) for x in ("p10", "p25", "p50", "p75", "p90")]
+        if any(v is None for v in vals):
+            return None
+        try:
+            vals = [float(v) for v in vals]
+        except Exception:
+            return None
+        if any(not math.isfinite(v) for v in vals):
+            return None
+        if any(vals[i] > vals[i + 1] for i in range(len(vals) - 1)):
+            return None
+        out[k] = q
+    try:
+        if not (float(out["high"]["p50"]) >= float(out["close"]["p50"]) >= float(out["low"]["p50"])):
+            return None
+    except Exception:
+        return None
+    return out
+
+
 def _dist(qfq, code):
     try:
         from app.prediction.models.statistical.baseline import predict_statistical
         from app.prediction.models import runner as RUN
         rule, _ = RUN.build_rule(code, float(qfq["close"].iloc[-1]))
         mc = predict_statistical(qfq, code, mc_sims=300, rule=rule)
-        return {k: mc[k] for k in ("high", "low", "close") if k in mc}
+        # P0-01：真实分布位于 mc["targets"]；旧实现误取 mc["high"/"low"/"close"（不存在）→ 恒返回 {} 空分布。
+        return _validate_dist_targets(mc.get("targets") if isinstance(mc, dict) else None)
     except Exception:
         return None
 
@@ -108,6 +142,12 @@ def run_symbol(code, end):
                                                       start=START, end=end)
         r["verify_status"] = vres.get("verify_status")
         dist = _dist(qfq, code)
+        if not dist:
+            # P0-01：预测分布无效 → NO_PREDICTION，绝不创建空分布的正常事件
+            r["predict_status"] = "NO_PREDICTION"
+            r["predict_reason"] = "distribution_invalid(missing/non-finite/non-monotonic/ill-ordered)"
+            r["events"] = []
+            return r
         events = []
         for hid in ("T+1", "T+2", "T+3"):
             try:
@@ -166,7 +206,11 @@ def main():
     ap.add_argument("--end", default=None,
                     help="结束交易日 YYYY-MM-DD；缺省=最新已完成交易日（当日需过收盘+数据发布缓冲，否则取上一交易日）")
     a = ap.parse_args()
-    end, end_basis = _resolve_end(a.end)
+    try:
+        end, end_basis = _resolve_end(a.end)
+    except _CalendarUnavailable as e:  # P0-04：日历不可用 → BLOCKED，不静默回退、不创建事件
+        print(json.dumps({"status": "CALENDAR_UNAVAILABLE", "reason": str(e)}, ensure_ascii=False))
+        sys.exit(2)
     ps.init_phase1_tables(); pe.init_prediction_event_tables()
     act = ps.record_collector_activation(host="forward_daily")
     symbols = [x.strip() for x in a.symbols.split(",") if x.strip()]
