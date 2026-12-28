@@ -90,7 +90,7 @@ def _compact_strategy(result):
         "closed_trade_net_pnl_p50", "closed_trade_net_pnl_p90",
         "closed_trade_net_return_p10", "closed_trade_net_return_p50",
         "closed_trade_net_return_p90", "exit_reason_counts", "costs_closed_trades",
-        "decision_scenario_medians", "execution_price_basis", "portfolio_semantics",
+        "decision_scenario_medians", "execution_price_basis", "trading_data_source", "portfolio_semantics",
     ]
     return {k: m.get(k) for k in keep}
 
@@ -127,6 +127,22 @@ def run_code(code, args, session):
     })
     if bad_ohlc or integrity["null_ohlc_rows"] or integrity["duplicate_dates"]:
         return {"code": code, "status": "BLOCKED_DATA_INTEGRITY", "integrity": integrity}
+
+    # P0-01：交易成交/持仓/资金账本必须使用原始未复权 OHLC(raw) + 公司行为(分红送转)；
+    # 无法取得真实原始行情或公司行为 -> 阻断完整交易收益结论，不拿 qfq 冒充真实成交口径。
+    raw = baostock.fetch_kline(code, args.data_start, args.end, adjust="raw", session=session)
+    if raw is None or raw.empty:
+        return {"code": code, "status": "BLOCKED_TRADING_DATA",
+                "reason": "raw_ohlc_unavailable", "integrity": integrity}
+    raw_df = raw.reset_index(drop=True).copy()
+    raw_df["date"] = pd.to_datetime(raw_df["date"])
+    try:
+        _sy = int(str(args.data_start)[:4]); _ey = int(str(args.end)[:4])
+        div_df = baostock.fetch_dividends_range(code, _sy, _ey, session=session)
+    except Exception as e:  # noqa: BLE001
+        return {"code": code, "status": "BLOCKED_TRADING_DATA",
+                "reason": "corp_actions_unavailable:%s" % type(e).__name__, "integrity": integrity}
+    corp_actions = {code: ho.build_corp_actions(code, div_df)}
 
     pred_start = _date_index(df, args.warmup_prediction_start)
     if pred_start is None:
@@ -180,6 +196,7 @@ def run_code(code, args, session):
         workers=args.workers,
         decision_checkpoint=decision_checkpoint,
         use_decision_cache=args.use_decision_cache,
+        raw_df=raw_df, corp_actions=corp_actions,
     )
     eval_samples = replay["evaluation_samples"]
     accuracy_samples, accuracy_alignment = ho.common_date_evaluation_samples(eval_samples)
@@ -217,6 +234,14 @@ def run_code(code, args, session):
             "actual_date_min": str(df["date"].iloc[0])[:10], "actual_date_max": latest,
             "rows_total_including_warmup": int(len(df)),
             "sha256": hashlib.sha256(df.to_csv(index=False).encode("utf-8")).hexdigest(),
+            "raw_adjust": raw.attrs.get("adjust"),
+            "raw_date_min": str(raw_df["date"].iloc[0])[:10],
+            "raw_date_max": str(raw_df["date"].iloc[-1])[:10],
+            "raw_sha256": hashlib.sha256(raw_df.to_csv(index=False).encode("utf-8")).hexdigest(),
+            "raw_rows": int(len(raw_df)),
+            "dividend_source": (div_df.attrs.get("source") if hasattr(div_df, "attrs") else None),
+            "dividend_rows": int(len(div_df)),
+            "corp_actions": corp_actions.get(code, []),
             "fetched_at_unix": qfq.attrs.get("fetched_at"),
             "baostock_version": qfq.attrs.get("baostock_version"),
             "calendar_and_integrity": integrity,

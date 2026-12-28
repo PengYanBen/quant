@@ -13,6 +13,8 @@ from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from typing import Iterable
 
+import pandas as pd
+
 from ..decision import decision_builder, risk_analyzer
 from ..decision import formulas as F
 from ..models.statistical import baseline
@@ -38,6 +40,49 @@ RESEARCH_RISK_PARAMS = {
     "min_stop_dist": 0.005,
     "max_acceptable_loss_ratio": 0.08,
 }
+
+
+def build_corp_actions(code, dividends_df) -> list:
+    """P0-01：把 baostock 分红送转表转成 portfolio 需要的公司行为列表。
+
+    返回 [{ex_date, share_multiplier, cash_per_share}]；送股(dividStocksPs)+转增(dividReserveToStockPs)
+    并入 share_multiplier；现金分红(dividCashPsBeforeTax, 每股税前) 记 cash_per_share，实际派现税由组合层扣除。
+    取到但无分红 -> 返回 []（合法：无公司行为）。取数失败由调用方在拿到 None/异常时区分并阻断。
+    """
+    if dividends_df is None or len(dividends_df) == 0:
+        return []
+    out = []
+    seen = set()
+
+    def _f(x):
+        try:
+            v = float(x)
+            return v if v == v else 0.0
+        except Exception:
+            return 0.0
+
+    for _, r in dividends_df.iterrows():
+        ex = r.get("dividOperateDate")
+        if ex is None:
+            continue
+        try:
+            ex_ds = str(pd.Timestamp(ex).date())
+        except Exception:
+            continue
+        if ex_ds in ("NaT", "None", ""):
+            continue
+        cash = _f(r.get("dividCashPsBeforeTax"))
+        stocks = _f(r.get("dividStocksPs"))
+        reserve = _f(r.get("dividReserveToStockPs"))
+        mult = 1.0 + stocks + reserve
+        key = (ex_ds, round(cash, 8), round(mult, 8))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"ex_date": ex_ds, "share_multiplier": round(mult, 8),
+                    "cash_per_share": round(cash, 8)})
+    out.sort(key=lambda a: a["ex_date"])
+    return out
 
 
 def _mean(values: Iterable[float | None]) -> float | None:
@@ -83,10 +128,17 @@ def enrich_samples(samples: list[dict], df, mc_sims: int) -> list[dict]:
         s["path_max_return"] = None
         s["path_mae"] = None
         s["path_mfe"] = None
-        s["planned_exit_date"] = None
-        exit_i = max(t + h, t + 2)
-        if exit_i < n:
-            s["planned_exit_date"] = str(df["date"].iloc[exit_i])[:10]
+        # P0-02：预测目标日与计划退出日必须严格一致，或明确 BLOCKED。
+        # 买入=预测日次一交易日(t+1)；T+1 规则下最早卖出=t+2。故 horizon=1 的目标日(t+1)=买入日，
+        # 不可当日卖出、也无与退出日匹配的预测分布 -> 不可交易。仅 horizon>=2 时 目标日(t+h)>=t+2。
+        s["prediction_target_date"] = str(df["date"].iloc[t + h])[:10] if (t + h) < n else None
+        s["entry_date"] = s.get("execution_date")
+        s["earliest_exit_date"] = str(df["date"].iloc[t + 2])[:10] if (t + 2) < n else None
+        s["prediction_horizon"] = int(h)
+        s["holding_horizon"] = int(h - 1) if h >= 2 else None
+        s["tradable"] = bool(h >= 2 and (t + h) < n)
+        s["planned_exit_date"] = (str(df["date"].iloc[t + h])[:10]
+                                  if (h >= 2 and (t + h) < n) else None)
         if t + 1 < n and t + h < n:
             entry_open = float(df["open"].iloc[t + 1])
             path = df.iloc[t + 1:t + h + 1]
@@ -222,6 +274,13 @@ def decide_sample(s: dict, stats: dict, quantile: str, capital: float,
         "p10_net_profit": None, "p50_net_profit": None, "p90_net_profit": None,
         "p10_risk_ok": None, "solver_status": None, "buy_reason": None,
         "cost_breakdown": None, "sell": None,
+        "prediction_horizon": s.get("prediction_horizon"),
+        "holding_horizon": s.get("holding_horizon"),
+        "prediction_target_date": s.get("prediction_target_date"),
+        "entry_date_planned": s.get("execution_date"),
+        "earliest_exit_date": s.get("earliest_exit_date"),
+        "planned_exit_date": s.get("planned_exit_date"),
+        "tradable": s.get("tradable"),
     }
     if risk.get("status") != "OK":
         out["buy_reason"] = "risk_evidence_insufficient"
@@ -262,12 +321,9 @@ def decide_sample(s: dict, stats: dict, quantile: str, capital: float,
     if not approved:
         return out
 
-    # The forecast target for T+1 is the entry day, which cannot be sold due to
-    # T+1.  The execution deadline is max(t+h, t+2); pass that explicit exit date
-    # to the existing sell builder instead of labelling entry day as sellable.
-    sell_hpred = dict(hpred)
-    if s.get("planned_exit_date"):
-        sell_hpred["target_date"] = s["planned_exit_date"]
+    # P0-02：卖出情景必须使用与计划退出日一致的同一条预测分布，禁止仅改 target_date 沿用不匹配分布。
+    # 卖出情景（build_sell）总是构建，便于审计；是否允许进入成交模拟由下方 tradable/date-match 门控制。
+    sell_hpred = hpred
     sell = decision_builder.build_sell(
         float(buy["buy_high"]), sell_hpred, int(buy["order_shares"]),
         F.TradingCostConfig(), buy.get("stop_ref"), trade_date=s["prediction_date"],
@@ -293,6 +349,18 @@ def decide_sample(s: dict, stats: dict, quantile: str, capital: float,
         "exit_tranches": sell.get("exit_tranches"),
         "risk_notes": sell.get("risk_notes"),
     }
+    # P0-02 交易(模拟)批准门：可交易周期(horizon>=2，满足 T+1) 且 计划退出日==预测目标日；
+    # 任一不满足 -> 只作情景展示，不进入成交模拟（禁止用不匹配分布当作该退出日的卖出预测）。
+    _tradable = bool(s.get("tradable", int(s["horizon"]) >= 2))
+    _date_match = ((not s.get("planned_exit_date"))
+                   or (str(s["planned_exit_date"]) == str(s.get("prediction_target_date"))))
+    if not _tradable:
+        out["approved_for_simulation"] = False
+        out["buy_reason"] = "t_plus_1_prediction_not_tradable_same_day_no_matching_exit_distribution"
+    elif not _date_match:
+        out["approved_for_simulation"] = False
+        out["buy_reason"] = ("planned_exit(%s)!=prediction_target(%s):refuse_mismatched_exit_distribution"
+                             % (s.get("planned_exit_date"), s.get("prediction_target_date")))
     return out
 
 
@@ -318,40 +386,82 @@ def _cost_totals(trades: list[dict], cfg) -> dict:
     return {k: round(v, 2) for k, v in totals.items()}
 
 
-def simulate_decisions(code: str, df, decisions: list[dict], cfg, cash: float) -> dict:
-    """Simulate approved max-price orders in the existing shared-cash portfolio."""
-    orders = []
+def simulate_decisions(code: str, df, decisions: list[dict], cfg, cash: float,
+                       raw_df=None, corp_actions=None) -> dict:
+    """Simulate approved max-price orders in the existing shared-cash portfolio.
+
+    P0-01：执行/持仓/资金账本使用**原始未复权 OHLC**(raw_df) + 公司行为(corp_actions)；
+    qfq(df) 仅用于生成预测/决策价水平，按预测日 qfq→raw 比例换算成真实价格后再撮合。
+    raw_df 缺省时退回 legacy qfq 面板(conv=1)，metrics 标注 execution_price_basis。
+    """
+    use_raw = raw_df is not None and len(raw_df) > 0
+    panel_df = raw_df if use_raw else df
     entry_skips = Counter()
+    qfq_close_by_date = {}
+    for _, r in df.iterrows():
+        qfq_close_by_date[str(pd.Timestamp(r["date"]))[:10]] = float(r["close"])
+    raw_bar_by_date = {}
+    if use_raw:
+        for _, r in raw_df.iterrows():
+            raw_bar_by_date[str(pd.Timestamp(r["date"]))[:10]] = {
+                "open": float(r["open"]), "high": float(r["high"]),
+                "low": float(r["low"]), "close": float(r["close"]),
+                "volume": float(r.get("volume", 0.0) or 0.0)}
+    corp = corp_actions if corp_actions is not None else {}
+    orders = []
     for d in decisions:
         if not d.get("approved_for_simulation"):
             continue
-        t = int(d["t_index"])
-        h = int(d["horizon"])
-        if t + 1 >= len(df) or max(t + h, t + 2) >= len(df):
+        t = int(d["t_index"]); h = int(d["horizon"])
+        if t + 1 >= len(df) or (t + h) >= len(df):
             entry_skips["no_mature_exit_bar"] += 1
             continue
-        row = df.iloc[t + 1]
-        open_price = float(row["open"])
-        low_price = float(row["low"])
-        max_buy = float(d["buy_high"])
+        pred_date = str(pd.Timestamp(df["date"].iloc[t]))[:10]
+        entry_date = str(pd.Timestamp(df["date"].iloc[t + 1]))[:10]
+        deadline_date = str(pd.Timestamp(df["date"].iloc[max(t + h, t + 2)]))[:10]
+        earliest_exit = str(pd.Timestamp(df["date"].iloc[t + 2]))[:10]
+        conv = 1.0
+        if use_raw:
+            rc = raw_bar_by_date.get(pred_date, {}).get("close")
+            qc = qfq_close_by_date.get(pred_date)
+            if not rc or not qc:
+                entry_skips["raw_qfq_unavailable_at_prediction"] += 1
+                continue
+            conv = float(rc) / float(qc)
+            bar_e = raw_bar_by_date.get(entry_date)
+            if bar_e is None:
+                entry_skips["raw_entry_bar_missing"] += 1
+                continue
+            open_price = bar_e["open"]; low_price = bar_e["low"]
+        else:
+            row = df.iloc[t + 1]
+            open_price = float(row["open"]); low_price = float(row["low"])
+        max_buy = float(d["buy_high"]) * conv
         if open_price > max_buy + 1e-9:
             if low_price <= max_buy + 1e-9:
                 entry_skips["open_above_max_buy_touch_not_assumed_fill"] += 1
             else:
                 entry_skips["open_above_max_buy_no_touch"] += 1
             continue
+        _tp = (d.get("sell") or {}).get("take_profit_1")
+        _stop = d.get("stop_ref")
         orders.append({
             "code": code, "strategy": "%s|T+%d|%s" % (d["model"], h, d["risk_quantile"]),
             "horizon": h, "prediction_date": d["prediction_date"],
-            "sample_id": d["sample_id"], "entry_date": str(row["date"])[:10],
-            "deadline_date": str(df["date"].iloc[max(t + h, t + 2)])[:10],
-            "entry_open_raw": open_price, "tp": (d.get("sell") or {}).get("take_profit_1"),
-            "stop": d.get("stop_ref"), "entry_ok": True,
+            "sample_id": d["sample_id"], "entry_date": entry_date,
+            "deadline_date": deadline_date,
+            "entry_open_raw": open_price,
+            "tp": (float(_tp) * conv if _tp is not None else None),
+            "stop": (float(_stop) * conv if _stop is not None else None),
+            "entry_ok": True,
             "prediction_label_date": d.get("label_date"),
-            "earliest_exit_date": str(df["date"].iloc[t + 2])[:10],
+            "prediction_target_date": d.get("prediction_target_date"),
+            "planned_exit_date": d.get("planned_exit_date"),
+            "earliest_exit_date": earliest_exit,
             "algorithm_version": d.get("model_version"),
             "decision_shares_at_max_buy": d.get("order_shares"),
-            "decision_buy_high": max_buy,
+            "decision_buy_high": float(d["buy_high"]),
+            "qfq_to_raw_conv": round(conv, 6),
         })
 
     if not orders:
@@ -361,7 +471,7 @@ def simulate_decisions(code: str, df, decisions: list[dict], cfg, cash: float) -
                             "n_entries": 0, "fill_rate": None}}
     else:
         port = portfolio.simulate_portfolio(
-            orders, {code: df}, {code: []}, cfg, initial_cash=cash, max_positions=1,
+            orders, {code: panel_df}, corp, cfg, initial_cash=cash, max_positions=1,
             liquidate_at_end=True, allocation_mode="equal_weight_strict",
             equal_weight_targets=1,
         )
@@ -376,6 +486,11 @@ def simulate_decisions(code: str, df, decisions: list[dict], cfg, cash: float) -
     entry_fill_rate = metrics.get("fill_rate")
     approved_fill_rate = (round(n_entries / approved_count, 4)
                           if approved_count else None)
+    basis = ("raw 未复权 OHLC + 公司行为(现金分红入现金/送转调整持股与止盈止损); "
+             "qfq 仅用于预测; 决策价按预测日 qfq->raw 比例换算真实价格后撮合"
+             if use_raw else
+             "qfq OHLC(fallback, 未接入 raw/公司行为); next-open entry only when open<=buy_high; "
+             "intraday touch after higher open is not assumed filled")
     metrics.update({
         "decision_count": len(decisions),
         "approved_decision_count": approved_count,
@@ -397,10 +512,11 @@ def simulate_decisions(code: str, df, decisions: list[dict], cfg, cash: float) -
                                                 if approved_fill_rate is not None else None),
         "unfilled_rate_of_entry_orders": (round(1.0 - entry_fill_rate, 4)
                                           if entry_fill_rate is not None else None),
-        "execution_price_basis": "qfq OHLC; next-open entry only when open<=buy_high; "
-                                  "intraday touch after a higher open is not assumed filled",
-        "portfolio_semantics": "one shared 100k cash account, max one position, qfq panel; "
-                                "not independent full-cash overlapping trades",
+        "execution_price_basis": basis,
+        "trading_data_source": ("raw+corphandled" if use_raw else "qfq_fallback"),
+        "portfolio_semantics": ("one shared cash account, max one position, %s panel; "
+                                "not independent full-cash overlapping trades"
+                                % ("raw+corp" if use_raw else "qfq")),
     })
     scenarios = {}
     for key in ("p10_net_return", "p50_net_return", "p90_net_return",
@@ -408,9 +524,6 @@ def simulate_decisions(code: str, df, decisions: list[dict], cfg, cash: float) -
         scenarios[key] = execution._quantile([d.get(key) for d in decisions if d.get(key) is not None],
                                              0.50)
     if not trades and not opens and metrics.get("final_equity") is None:
-        # No order reached the shared-cash portfolio, so this independent
-        # strategy account stayed in cash.  Zero PnL is factual; win rate,
-        # profit factor and annualized return remain not applicable.
         metrics.update({
             "initial_cash": round(float(cash), 2),
             "final_equity": round(float(cash), 2),
@@ -546,7 +659,8 @@ def run_code_samples(code: str, df, samples: list[dict], evaluation_start: str,
                      capital: float = 100000.0, quantiles=RISK_QUANTILES,
                      progress=None, workers: int = 1,
                      decision_checkpoint: str | None = None,
-                     use_decision_cache: bool = False) -> dict:
+                     use_decision_cache: bool = False,
+                     raw_df=None, corp_actions=None) -> dict:
     """Run causal MAE binding, decisions and portfolio simulations for one code."""
     valid = [s for s in samples if s.get("pred_targets")]
     eval_samples = [s for s in valid if str(s["prediction_date"]) >= evaluation_start]
@@ -600,7 +714,8 @@ def run_code_samples(code: str, df, samples: list[dict], evaluation_start: str,
         by_strategy[(d["model"], d["horizon"], d["risk_quantile"])].append(d)
     for (model, h, q), rows in sorted(by_strategy.items()):
         key = "%s|T+%d|%s" % (model, h, q)
-        strategies[key] = simulate_decisions(code, df, rows, cfg, capital)
+        strategies[key] = simulate_decisions(code, df, rows, cfg, capital,
+                                             raw_df=raw_df, corp_actions=corp_actions)
 
     return {
         "evaluation_samples": eval_samples,

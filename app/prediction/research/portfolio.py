@@ -40,6 +40,21 @@ def _corp_on(actions, d):
     return [a for a in actions if a["ex_date"] == d]
 
 
+def _exrights_ref(prev_close, actions_today):
+    """P0-01：除权除息日的涨跌停/可成交参考价须用「除权参考价」而非常规前收，
+    否则 2:1 拆股(价格减半)会被误判为一字跌停、送转后也无法正常撮合。
+    公式：ref = (prev_close - 现金分红) / share_multiplier （share_multiplier == 1 + 送转比例）。
+    无公司行为时原样返回（对既有行为零影响）。"""
+    if prev_close is None:
+        return None
+    ref = float(prev_close)
+    for a in (actions_today or []):
+        cash = float(a.get("cash_per_share") or 0.0)
+        mult = float(a.get("share_multiplier") or 1.0) or 1.0
+        ref = (ref - cash) / mult
+    return ref
+
+
 class RawIndex:
     """把原始行情按 code -> {date -> row(dict)} 建索引，并提供全局交易日序列。"""
     def __init__(self, raw_panel: dict):
@@ -131,10 +146,14 @@ def resolve_order_exit(order, idx: RawIndex, corp_actions: dict, cfg, div_tax=0.
             if a["share_multiplier"] != 1.0:
                 if tp: tp = tp / a["share_multiplier"]
                 if stop: stop = stop / a["share_multiplier"]
+            _cash_ps = float(a.get("cash_per_share") or 0.0)
+            if _cash_ps:
+                if tp: tp = max(0.0, tp - _cash_ps)
+                if stop: stop = max(0.0, stop - _cash_ps)
             div_ps += a["cash_per_share"] * (1 - div_tax) * shares_mult
             shares_mult *= a["share_multiplier"]
         bar = idx.bar(code, d)
-        pc = idx.prev_close(code, d)
+        pc = _exrights_ref(idx.prev_close(code, d), _corp_on(acts, d))
         rule = trading_rules.get_rule(code, trade_date=d, reference_price=(bar["close"] if bar else entry))
         deadline_hit = (d == deadline_d)
         hold_days = sum(1 for x in days if x <= d)
@@ -273,6 +292,11 @@ def simulate_portfolio(orders, raw_panel, corp_actions, cfg, initial_cash=30000.
                     pos["shares"] = int(round(old_sh * a["share_multiplier"]))
                     if pos["tp"]: pos["tp"] = pos["tp"] / a["share_multiplier"]
                     if pos["stop"]: pos["stop"] = pos["stop"] / a["share_multiplier"]
+                _cash_ps = float(a.get("cash_per_share") or 0.0)
+                if _cash_ps:
+                    # P0-01：现金分红除权日价格下移，止盈/止损价须同步下移相同金额（否则误触/漏触）
+                    if pos["tp"]: pos["tp"] = max(0.0, pos["tp"] - _cash_ps)
+                    if pos["stop"]: pos["stop"] = max(0.0, pos["stop"] - _cash_ps)
                 pos["div_cash"] += old_sh * a["cash_per_share"] * (1 - div_tax)
                 cash += old_sh * a["cash_per_share"] * (1 - div_tax)
         # 2) 退出
@@ -281,7 +305,7 @@ def simulate_portfolio(orders, raw_panel, corp_actions, cfg, initial_cash=30000.
             if d <= pos["entry_date"]:
                 still.append(pos); continue
             bar = idx.bar(pos["code"], d)
-            pc = idx.prev_close(pos["code"], d)
+            pc = _exrights_ref(idx.prev_close(pos["code"], d), _corp_on(corp_actions.get(pos["code"], []), d))
             rule = trading_rules.get_rule(pos["code"], trade_date=d,
                                           reference_price=(bar["close"] if bar else pos["entry_price"]))
             lim_dn = rule.limit_down_pct
@@ -324,7 +348,7 @@ def simulate_portfolio(orders, raw_panel, corp_actions, cfg, initial_cash=30000.
             if bar is None or bar["volume"] <= 0:
                 unfilled["suspended_entry"] = unfilled.get("suspended_entry", 0) + 1
                 _allocation_skip(code, d, "suspended_entry"); continue
-            pc = idx.prev_close(code, d)
+            pc = _exrights_ref(idx.prev_close(code, d), _corp_on(corp_actions.get(code, []), d))
             rule = trading_rules.get_rule(code, trade_date=d, reference_price=bar["close"])
             if _limit_locked(bar["high"], bar["low"], pc, rule.limit_up_pct, tick, up=True):
                 unfilled["limit_up_locked"] = unfilled.get("limit_up_locked", 0) + 1
@@ -384,7 +408,7 @@ def simulate_portfolio(orders, raw_panel, corp_actions, cfg, initial_cash=30000.
         remaining = []
         for pos in positions:
             bar = idx.bar(pos["code"], d)
-            pc = idx.prev_close(pos["code"], d)
+            pc = _exrights_ref(idx.prev_close(pos["code"], d), _corp_on(corp_actions.get(pos["code"], []), d))
             rule = trading_rules.get_rule(pos["code"], trade_date=d,
                                           reference_price=(bar["close"] if bar else pos["entry_price"]))
             hold_days = sum(1 for x in idx.all_dates if pos["entry_date"] < x <= d)
