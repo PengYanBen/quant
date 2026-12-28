@@ -1,7 +1,182 @@
 {% extends "base.html" %}
-{% block title %}预测中心 · InStock{% endblock %}
-{% block pagetitle %}预测中心 · 多周期价格概率预测{% endblock %}
+{% block title %}预测与交易决策 · InStock{% endblock %}
+{% block pagetitle %}预测决策工作台{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/decision_ux.css">{% endblock %}
 {% block content %}
+<div class="ux-page">
+  <div class="ux-modebar">
+    <div>
+      <div class="ux-eyebrow">DECISION WORKBENCH</div>
+      <h1>先看买卖结论，再看历史依据</h1>
+      <p>按“选股票 → 选基准日 → 选周期 → 输入资金”的顺序查看。所有价格、股数、费用和盈亏均来自后端；没有验证的字段会明确阻断，不会用示例数字补齐。</p>
+    </div>
+    <div class="ux-switch" role="tablist" aria-label="页面模式">
+      <button id="uxSimpleBtn" class="active" type="button" onclick="UX.setMode('simple')">普通用户模式</button>
+      <button id="uxProBtn" type="button" onclick="UX.setMode('pro')">专业分析模式</button>
+    </div>
+  </div>
+
+  <section id="uxSimpleView" aria-label="普通用户决策视图">
+    <form id="uxForm" class="card ux-setup" onsubmit="return UX.analyze(event)">
+      <div class="ux-step-head">
+        <span class="ux-step-num">1–4</span>
+        <h2>设置本次分析条件</h2>
+        <span>预测与交易计划使用同一股票、基准日、周期和资金</span>
+      </div>
+      <div class="ux-form-grid">
+        <div class="ux-field">
+          <label for="uxSymbol">① 股票代码</label>
+          <input id="uxSymbol" value="600000" inputmode="numeric" maxlength="6" pattern="\d{6}" placeholder="如 600000" autocomplete="off">
+          <small>6 位 A 股代码，例如 600000</small>
+        </div>
+        <div class="ux-field">
+          <label for="uxBaseDate">② 预测基准日</label>
+          <input id="uxBaseDate" type="date" list="uxDateList">
+          <datalist id="uxDateList"></datalist>
+          <small id="uxDateNote">留空 = 最新交易日；历史日为 qfq 截断估算</small>
+        </div>
+        <div class="ux-field">
+          <label>③ 预测周期 <button type="button" class="ux-term" data-term="horizon">?</button></label>
+          <div class="ux-hz-seg" id="uxHorizonSeg">
+            <button type="button" data-hz="T+1" class="active" onclick="UX.setHorizon('T+1')">T+1</button>
+            <button type="button" data-hz="T+2" onclick="UX.setHorizon('T+2')">T+2</button>
+            <button type="button" data-hz="T+3" onclick="UX.setHorizon('T+3')">T+3</button>
+          </div>
+          <small>目标为基准日后第 N 个交易日</small>
+        </div>
+        <div class="ux-field">
+          <label for="uxCapital">④ 计划投入资金（元）</label>
+          <input id="uxCapital" type="number" value="30000" min="1000" step="1000">
+          <small>用于后端计算整手股数和费用</small>
+        </div>
+        <div class="ux-field">
+          <label for="uxMaeQuantile">风险口径 <button type="button" class="ux-term" data-term="mae">?</button></label>
+          <select id="uxMaeQuantile">
+            <option value="">均值 MAE（默认）</option>
+            <option value="p50">MAE P50</option>
+            <option value="p75">MAE P75</option>
+            <option value="p90">MAE P90</option>
+            <option value="p95">MAE P95</option>
+          </select>
+          <small>高分位证据不足时会阻断，不回退均值</small>
+        </div>
+        <button id="uxAnalyzeBtn" class="btn primary ux-analyze" type="submit">生成决策计划</button>
+      </div>
+      <div class="ux-form-foot">
+        <span class="ux-disclaimer">仅用于研究学习，不连接券商、不产生委托，也不构成投资建议。</span>
+        <span id="uxStatus" class="ux-inline-status">准备就绪</span>
+      </div>
+    </form>
+
+    <div id="uxFeedback" class="ux-feedback" hidden></div>
+    <div id="uxLoading" class="ux-loading" hidden><span class="spinner"></span>正在读取行情并运行后端决策计算，请稍候…</div>
+
+    <div id="uxContent" hidden>
+      <div class="ux-section-title">
+        <div><h2><span class="ux-step-chip">5</span>当前决策</h2><p>先看状态和理由，再看具体价格；估算不等于已验证信号。</p></div>
+        <button class="btn sm" type="button" onclick="UX.openGlossary()">术语词典</button>
+      </div>
+      <section id="uxDecisionHero" class="card ux-hero"></section>
+
+      <div class="ux-section-title">
+        <div><h2><span class="ux-step-chip">6–8</span>买入、卖出、收益与风险</h2><p>每个数字旁都有术语解释和后端字段来源。</p></div>
+        <span id="uxPlanHorizon" class="ux-pill info"></span>
+      </div>
+      <div class="ux-decision-grid">
+        <article id="uxBuyCard" class="card ux-plan"></article>
+        <article id="uxSellCard" class="card ux-plan"></article>
+        <article id="uxReturnCard" class="card ux-plan"></article>
+      </div>
+      <section id="uxScenarioCard" class="card ux-scenario-wrap"></section>
+
+      <div class="ux-section-title">
+        <div><h2>价格预测可视化</h2><p>实际历史价格与未来预测分开标识；分位数不是触达概率。</p></div>
+        <div class="ux-hz-seg" id="uxChartHzSeg" style="width:180px">
+          <button type="button" data-hz="T+1" class="active" onclick="UX.setHorizon('T+1')">T+1</button>
+          <button type="button" data-hz="T+2" onclick="UX.setHorizon('T+2')">T+2</button>
+          <button type="button" data-hz="T+3" onclick="UX.setHorizon('T+3')">T+3</button>
+        </div>
+      </div>
+      <div class="ux-chart-grid">
+        <article class="card ux-chart-card">
+          <div class="ux-chart-head"><div><h3>历史实际收盘价与未来收盘预测</h3><p>单位：元 · 日期为交易日 · 预测目标日以后端返回为准</p></div></div>
+          <div id="uxHistoryChart" class="ux-chart"></div>
+          <div id="uxHistoryCaption" class="ux-chart-caption"></div>
+        </article>
+        <article class="card ux-chart-card">
+          <div class="ux-chart-head"><div><h3>最高 / 收盘 / 最低价预测分布</h3><p>单位：元 · P10 / P50 / P90 · 非价格触达概率</p></div></div>
+          <div id="uxDistributionChart" class="ux-chart"></div>
+          <div id="uxDistributionCaption" class="ux-chart-caption"></div>
+        </article>
+      </div>
+
+      <div class="ux-section-title">
+        <div><h2><span class="ux-step-chip">9</span>历史 Walk-forward 验证依据</h2><p>预测准确率与策略盈利能力分开呈现；历史模拟成交不是真实券商委托。</p></div>
+        <button class="btn sm" type="button" onclick="UX.loadWalkforward()">刷新历史数据</button>
+      </div>
+      <section class="card ux-validation">
+        <div id="uxWfFeedback" class="ux-alert info">正在读取已提交的真实回放数据…</div>
+        <div id="uxWfContent" hidden>
+          <div class="ux-wf-controls">
+            <div class="ux-field"><label for="uxWfModel">模型</label><select id="uxWfModel" onchange="UX.wfChanged()"></select></div>
+            <div class="ux-field"><label for="uxWfHorizon">预测周期</label><select id="uxWfHorizon" onchange="UX.wfChanged()"></select></div>
+            <div class="ux-field"><label for="uxWfRisk">MAE 风险口径</label><select id="uxWfRisk" onchange="UX.wfChanged()"></select></div>
+            <button class="btn sm" type="button" onclick="UX.loadWalkforward()">重载</button>
+          </div>
+          <div id="uxWfSummary" class="ux-wf-summary"></div>
+          <div id="uxWfAccuracy" class="ux-accuracy"></div>
+          <div class="ux-acc-note" id="uxWfNote"></div>
+          <div class="ux-wf-chart-grid">
+            <article class="ux-chart-card">
+              <div class="ux-chart-head"><div><h3>历史预测收盘与实际收盘对照</h3><p>单位：元 · qfq 口径 · 每个点对应一个已到期的历史预测</p></div><span id="uxValidationSource"></span></div>
+              <div id="uxValidationChart" class="ux-chart"></div>
+              <div id="uxValidationCaption" class="ux-chart-caption"></div>
+            </article>
+            <article class="ux-chart-card">
+              <div class="ux-chart-head"><div><h3>预测误差与 80% 区间覆盖</h3><p>MAE / RMSE 单位：元 · 覆盖率为实际落入 P10–P90 的样本比例</p></div><span id="uxAccuracySource"></span></div>
+              <div id="uxAccuracyChart" class="ux-chart"></div>
+              <div id="uxAccuracyCaption" class="ux-chart-caption"></div>
+            </article>
+          </div>
+          <div class="ux-table-tools">
+            <h3>逐笔模拟交易与期末持仓</h3>
+            <div class="ux-table-search">
+              <input id="uxTradeSearch" placeholder="搜索日期 / 模型 / 状态" oninput="UX.tradeFilterChanged()">
+              <select id="uxTradeStatus" onchange="UX.tradeFilterChanged()"><option value="">全部状态</option><option value="CLOSED">已平仓</option><option value="OPEN_AT_END">期末未平仓</option></select>
+            </div>
+          </div>
+          <div class="table-wrap"><table class="ux-trade-table"><thead><tr>
+            <th>预测日期 / 股票</th><th>模型 / 版本 <button type="button" class="ux-term" data-term="model_version">?</button></th>
+            <th>周期 / 风险口径 <button type="button" class="ux-term" data-term="horizon">?</button></th>
+            <th>预测买入价 <button type="button" class="ux-term" data-term="predicted_buy">?</button></th>
+            <th>实际买入 / 股数 <button type="button" class="ux-term" data-term="actual_trade">?</button></th>
+            <th>实际卖出 / 股数 <button type="button" class="ux-term" data-term="actual_trade">?</button></th>
+            <th>交易成本 <button type="button" class="ux-term" data-term="fees">?</button></th>
+            <th>净盈亏 / 收益率 <button type="button" class="ux-term" data-term="net_pnl">?</button><button type="button" class="ux-term" data-term="net_return">?</button></th>
+            <th>状态 / 退出原因 <button type="button" class="ux-term" data-term="decision_status">?</button></th>
+          </tr></thead><tbody id="uxTradeBody"></tbody></table></div>
+          <div id="uxTradeEmpty" class="ux-empty" hidden></div>
+          <div class="ux-pagination">
+            <button class="btn sm" type="button" onclick="UX.tradePage(-1)">上一页</button>
+            <span id="uxPageInfo"></span>
+            <button class="btn sm" type="button" onclick="UX.tradePage(1)">下一页</button>
+          </div>
+          <div id="uxWfSkipReasons" class="ux-skip-reasons"></div>
+        </div>
+      </section>
+
+      <details class="card ux-glossary">
+        <summary>专业术语中文解释</summary>
+        <p>点击任意指标旁的“?”也可打开对应解释。P10/P50/P90 是分位数，不是上涨或触达概率。</p>
+        <input id="uxGlossarySearch" class="ux-glossary-search" placeholder="搜索术语，如 P10、回撤、滑点" oninput="UX.renderGlossaryList()">
+        <div id="uxGlossaryList" class="ux-glossary-list"></div>
+      </details>
+    </div>
+  </section>
+
+  <section id="uxProView" hidden aria-label="专业分析模式">
+    <div class="ux-alert info ux-pro-note"><strong>专业分析模式：</strong>以下完整保留多股票预测、原始模型结果、风险统计、OOS/PIT、模型制品、计算 trace、预测记录和评估诊断。普通模式不替代这些审计信息。<button class="btn sm" type="button" onclick="UX.openGlossary()">查询术语词典</button></div>
+
 <style>
   .pc-step{margin-bottom:14px}
   .pc-step-title{font-weight:600;margin-bottom:8px;font-size:14px;color:var(--txt)}
@@ -169,6 +344,19 @@
   </div>
   <div id="pcTabBody"><div class="muted tiny">切换标签页加载数据。</div></div>
 </div>
+  </section>
+</div>
+
+<div id="uxModal" class="ux-modal" hidden onclick="if(event.target===this)UX.closeModal()">
+  <div class="ux-modal-card" role="dialog" aria-modal="true" aria-labelledby="uxModalTitle">
+    <div class="ux-modal-head"><h2 id="uxModalTitle">说明</h2><button class="ux-close" type="button" onclick="UX.closeModal()" aria-label="关闭">×</button></div>
+    <div id="uxModalBody" class="ux-modal-body"></div>
+  </div>
+</div>
 {% endblock %}
-{% block scripts %}<script src="/static/js/prediction.js"></script>
-<script src="/static/js/decision_center.js"></script>{% endblock %}
+{% block scripts %}
+<script src="/static/js/ux_glossary.js"></script>
+<script src="/static/js/simple_decision.js"></script>
+<script src="/static/js/prediction.js"></script>
+<script src="/static/js/decision_center.js"></script>
+{% endblock %}

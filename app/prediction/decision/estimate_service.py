@@ -23,6 +23,7 @@ from . import risk_analyzer, decision_builder
 from ..models.statistical.baseline import predict_statistical
 
 HORIZONS = [("T+1", 1), ("T+3", 3), ("T+5", 5)]
+SUPPORTED_CENTER_HORIZON_DAYS = {1, 2, 3, 5}
 CAPITALS = [10000, 30000, 50000]
 _QKEYS = ("p10", "p25", "p50", "p75", "p90")
 REQUIRED_MODELS = ["lightgbm", "xgboost", "arima", "garch", "hmm", "ensemble"]
@@ -56,9 +57,9 @@ def _q(arr):
             for p, k in zip((0.10, 0.25, 0.50, 0.75, 0.90), _QKEYS)}
 
 
-def _build_rule(symbol, trade_date, ref_price, board, is_st):
+def _build_rule(symbol, trade_date, ref_price, board, is_st, st_known=True):
     """按证券状态构建交易规则（ST 走 5% 等）；规则不确定时返回 uncertainty 标记。"""
-    status = {"board": board, "is_st": bool(is_st), "is_st_known": True}
+    status = {"board": board, "is_st": bool(is_st), "is_st_known": bool(st_known)}
     try:
         rule = trading_rules.get_rule(symbol, trade_date=trade_date, reference_price=ref_price, status=status)
     except Exception:
@@ -344,11 +345,11 @@ def _apply_qhat(targets, qhat, cur_close, rule):
 
 
 def _statistical_block(df, symbol, cur_price, prev_close, board, is_st, cfg, risk_params, capital,
-                       trade_date, base_time, rule, status_uncertain):
+                       trade_date, base_time, rule, status_uncertain, horizon_specs=None):
     """P0-01（增量15.2）：统计基线统一走 baseline.predict_statistical(horizon_days)（与生产同一入口、同一算法）。
     逐周期返回终点 OHLC 分布 + 持有期路径极值分布 + 算法元数据；不再调用独立的 _simulate_path_dist。"""
     horizons = {}
-    for label, h in HORIZONS:
+    for label, h in (horizon_specs or HORIZONS):
         mc = predict_statistical(df, symbol, rule=rule, horizon_days=h)
         tgt = mc["targets"]; probs = mc.get("probabilities") or {}
         path = mc.get("path") or {}
@@ -448,14 +449,16 @@ def _select_valid_event(events, analysis_date, aid=None, model_name=None, model_
 
 
 def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price, prev_close, board,
-                       is_st, cfg, risk_params, capital, trade_date, base_time, rule, feature_version=None):
+                       is_st, cfg, risk_params, capital, trade_date, base_time, rule, feature_version=None,
+                       horizon_specs=None):
     """P1-02/03/04：真实事件→逐周期决策（有效事件校验/状态按 feasible/校准证据消费/制品一致）。"""
+    hzs = horizon_specs or HORIZONS
     from .. import prediction_events as pe
     from ..calibration import store as cal_store
     events_by_h = {l: [ev for ev in evs if not _is_historical_replay(ev)]
                    for l, evs in (events_by_h or {}).items()}
     any_ev = None
-    for l, _ in HORIZONS:
+    for l, _ in hzs:
         evs = events_by_h.get(l) or []
         if evs:
             any_ev = evs[0]; break
@@ -465,7 +468,7 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
                 "feature_version": feature_version, "source": "prediction_event", "status": "NO_PREDICTION",
                 "horizons": {l: {"status": "NO_PREDICTION", "target_date": None, "horizon_days": h,
                                  "quantiles": None, "buy": None, "sell": None, "capital_pnls": [],
-                                 "risk": None, "reason": "无该模型真实预测事件"} for l, h in HORIZONS},
+                                 "risk": None, "reason": "无该模型真实预测事件"} for l, h in hzs},
                 "oos": {"status": "NO_PREDICTION", "sample_count": 0},
                 "calibration": {"status": "nominal_uncalibrated"}, "pit_qualification": "none",
                 "decision_basis": "real_model"}
@@ -495,7 +498,7 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
                         "quantiles": None, "buy": None, "sell": None, "capital_pnls": [],
                         "risk": None,
                         "reason": "制品身份无法确认(%s) → BLOCKED；禁止使用其他制品 OOS/校准证据" % art_status}
-                    for l, h in HORIZONS}
+                    for l, h in hzs}
         return {"model_name": model_name, "model_version": model_version, "artifact_id": None,
                 "feature_version": fv, "source": "prediction_event", "status": "INSUFFICIENT",
                 "horizons": _blocked, "oos": {"status": "BLOCKED", "sample_count": 0},
@@ -506,7 +509,7 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
     horizons = {}
     any_feasible = False; strict_feasible = False; any_pred = False
     calib_used = "nominal_uncalibrated"
-    for label, h in HORIZONS:
+    for label, h in hzs:
         ev = _select_valid_event(events_by_h.get(label), trade_date, aid,
                                model_name=model_name, model_version=model_version,
                                feature_version=fv)
@@ -665,11 +668,11 @@ def _model_has_valid_oos(m):
     return any(_horizon_qualified(m, l) for l, _ in HORIZONS)
 
 
-def select_adopted_by_horizon(models):
+def select_adopted_by_horizon(models, horizon_specs=None):
     """P1-01(26.3)：按 horizon 独立采纳——每个周期只在该周期合格模型里按同周期 MAE/net_rr/net_return 择优；
     不同周期互相隔离，绝不混用跨周期指标。返回 {label: model|None}。"""
     out = {}
-    for label, _ in HORIZONS:
+    for label, _ in (horizon_specs or HORIZONS):
         cands = [m for m in models if _horizon_qualified(m, label)]
         out[label] = min(cands, key=lambda m: _horizon_adoption_key(m, label)) if cands else None
     return out
@@ -689,28 +692,85 @@ def select_adopted_model(models):
     return winners[0][1]
 
 
-def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_quantile=None):
+def normalize_center_horizons(horizon_ids=None):
+    """Return validated (label, days) pairs; None preserves the original API default."""
+    if horizon_ids is None:
+        return list(HORIZONS)
+    if isinstance(horizon_ids, str):
+        raw = [x.strip() for x in horizon_ids.split(",") if x.strip()]
+    else:
+        raw = list(horizon_ids or [])
+    if not raw:
+        return list(HORIZONS)
+    out=[]; seen=set()
+    for item in raw:
+        text=str(item).strip().upper()
+        if text.startswith("T"):
+            text=text[1:].strip()
+            if text.startswith("+"):
+                text=text[1:].strip()
+        try:
+            days=int(text)
+        except Exception:
+            raise ValueError("unsupported_horizon:%s" % item)
+        if days not in SUPPORTED_CENTER_HORIZON_DAYS:
+            raise ValueError("unsupported_horizon:%s" % item)
+        label="T+%d" % days
+        if label not in seen:
+            out.append((label, days)); seen.add(label)
+    return out
+
+
+def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_quantile=None,
+                         base_date=None, horizon_ids=None):
     symbol = str(symbol or "").strip()
     try:
         capital = float(capital)
     except Exception:
         capital = 30000.0
+    try:
+        hzs = normalize_center_horizons(horizon_ids)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
     df = em_client.kline(symbol, period="daily", adjust="qfq", beg="20220101", end="20500101")
     if df is None or len(df) < 60:
         return {"ok": False, "error": "行情样本不足(<60)，无法生成决策中心"}
 
-    last_date = str(df["date"].iloc[-1])[:10]
-    last_close = float(df["close"].iloc[-1])
-    secid = em_client.secid(symbol)
-    spot = em_client.spot_by_code().get(symbol) or {}
-    quote_time = _real_quote_time(symbol, secid)
-    current_price = float(spot.get("price") or last_close)
-    prev_close = float(spot.get("pre_close") or last_close)
-    name = spot.get("name") or str(df["name"].iloc[-1])
-    is_st = "ST" in str(name).upper()
+    historical_as_of = bool(base_date)
+    requested_base_date = str(base_date)[:10] if base_date else None
+    if historical_as_of:
+        try:
+            dt.date.fromisoformat(requested_base_date)
+        except Exception:
+            return {"ok": False, "error": "invalid_base_date: expected YYYY-MM-DD"}
+        df = df[df["date"].astype(str).str[:10] <= requested_base_date].copy()
+        if df is None or len(df) < 60:
+            return {"ok": False, "error": "base_date_history_insufficient(<60)"}
+        last_date = str(df["date"].iloc[-1])[:10]
+        if last_date != requested_base_date:
+            return {"ok": False, "error": "base_date_not_available_or_not_trading",
+                    "requested_base_date": requested_base_date,
+                    "latest_available_on_or_before": last_date}
+        current_price = float(df["close"].iloc[-1])
+        prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else current_price
+        spot = {}
+        quote_time = None
+        name = str(df["name"].iloc[-1]) if "name" in df.columns and len(df) else symbol
+        is_st = False
+    else:
+        last_date = str(df["date"].iloc[-1])[:10]
+        last_close = float(df["close"].iloc[-1])
+        secid = em_client.secid(symbol)
+        spot = em_client.spot_by_code().get(symbol) or {}
+        quote_time = _real_quote_time(symbol, secid)
+        current_price = float(spot.get("price") or last_close)
+        prev_close = float(spot.get("pre_close") or last_close)
+        name = spot.get("name") or str(df["name"].iloc[-1])
+        is_st = "ST" in str(name).upper()
     board = _board_of(symbol)
     cfg = _cost_cfg()
-    rule, status_uncertain = _build_rule(symbol, last_date, current_price, board, is_st)
+    rule, status_uncertain = _build_rule(symbol, last_date, current_price, board, is_st,
+                                         st_known=not historical_as_of)
     risk_params = {"r_min": 0.005, "dd_max_ratio": 0.10, "rr_min": 1.0, "alpha": 1.5,
                    "gap_ratio": 0.01, "min_stop_dist": 0.005, "max_acceptable_loss_ratio": 0.08}
     # §三（本轮）：风险偏好显式输入——只有显式选定 p75/p90/p95 才使用真实 OOS MAE 分位（否则沿用均值，明确标注）。
@@ -720,11 +780,12 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
 
     models = []
     stat_block = _statistical_block(df, symbol, current_price, prev_close, board, is_st, cfg,
-                                    risk_params, capital, last_date, quote_time, rule, status_uncertain)
+                                    risk_params, capital, last_date, quote_time, rule, status_uncertain,
+                                    horizon_specs=hzs)
     models.append(stat_block)
     try:
         from .. import prediction_events as pe
-        all_events = pe.list_prediction_events(symbol=symbol) or []
+        all_events = [] if historical_as_of else (pe.list_prediction_events(symbol=symbol) or [])
     except Exception:
         all_events = []
     grouped = {}
@@ -733,7 +794,8 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
         grouped.setdefault(key, {}).setdefault(str(ev.get("horizon")), []).append(ev)
     for (mn, mv), byh in grouped.items():
         models.append(_event_model_block(mn, mv, byh, symbol, current_price, prev_close, board,
-                                         is_st, cfg, risk_params, capital, last_date, quote_time, rule))
+                                         is_st, cfg, risk_params, capital, last_date, quote_time, rule,
+                                         horizon_specs=hzs))
     present = set(str(k[0]) for k in grouped.keys())
     for rm in REQUIRED_MODELS:
         if rm not in present:
@@ -754,16 +816,16 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
                            "source": "prediction_event", "status": _st, "feature_version": None,
                            "horizons": {l: {"status": _st, "horizon_days": h, "quantiles": None,
                                             "buy": None, "sell": None, "capital_pnls": [], "risk": None,
-                                            "reason": _rsn} for l, h in HORIZONS},
+                                            "reason": _rsn} for l, h in hzs},
                            "oos": {"status": _st, "sample_count": 0},
                            "calibration": {"status": "nominal_uncalibrated"}, "decision_basis": "none"})
 
     # P1-01(26.3)：按 horizon 独立采纳模型（每个周期只与同周期指标比较，绝不跨周期混合指标）
-    adopted_by_h = select_adopted_by_horizon(models)
+    adopted_by_h = select_adopted_by_horizon(models, horizon_specs=hzs)
     horizons = {}
     adopted_detail = {}
     real_any = False
-    for label, _ in HORIZONS:
+    for label, _ in hzs:
         _m = adopted_by_h.get(label)
         if _m is not None:
             horizons[label] = (_m.get("horizons") or {}).get(label) or (stat_block["horizons"].get(label))
@@ -776,7 +838,7 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
             adopted_detail[label] = {"model_name": "statistical_mc", "model_version": stat_block["model_version"],
                                      "artifact_id": None, "feature_version": None,
                                      "source": "computed_estimate_on_real_kline"}
-    stat_feasible = any(((stat_block["horizons"].get(l) or {}).get("buy") or {}).get("feasible") for l, _ in HORIZONS)
+    stat_feasible = any(((stat_block["horizons"].get(l) or {}).get("buy") or {}).get("feasible") for l, _ in hzs)
     if real_any:
         decision_basis = "real_model"
     elif stat_feasible:
@@ -786,7 +848,7 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
     adopted_model = None  # est_best 确定后按具体 horizon 追溯设置
 
     ranking = []
-    for label, h in HORIZONS:
+    for label, h in hzs:
         b = (horizons.get(label) or {}).get("buy") or {}
         if b.get("feasible") and b.get("net_return") is not None:
             ranking.append({"horizon": label, "net_return": b.get("net_return")})
@@ -831,25 +893,36 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
         "note": "decision_basis=real_model 时为真实模型结论；statistical_baseline_only 仅为统计估算基线（非多模型结论）；none=无合格模型。周期排序为未验证估算排序。",
     }
 
+    reliability = ({"status": "BLOCKED", "models": [],
+                    "note": "历史基准日估算不接入基准日之后的 OOS 聚合；请查看下方独立 Walk-forward 历史验证。"}
+                   if historical_as_of else _model_reliability(symbol))
     evidence = {
-        "price_class": "LATEST_MARKET_QUOTE" if quote_time else "UNKNOWN",
+        "price_class": ("HISTORICAL_QFQ_CLOSE" if historical_as_of else
+                         ("LATEST_MARKET_QUOTE" if quote_time else "UNKNOWN")),
         "quote_time_available": bool(quote_time),
         "rule_uncertain": bool(status_uncertain),
         "cost_status": cfg.cost_status,
         "cost_note": "server_managed_default 公开标准费率（程序内置估算，非 user_confirmed、非 broker_verified）",
-        "oos_status": _model_reliability(symbol).get("status"),
+        "oos_status": reliability.get("status"),
         "calibration_status": "nominal_uncalibrated",
         "grade": "ESTIMATE",
-        "not_live_ready_reason": ("行情报价时间缺失(UNKNOWN)" if not quote_time else "最新行情非实时可执行盘口") +
-                                 " + 成本未券商核验 + 无 OOS/校准证据",
-        "block_reasons": ([] if quote_time else ["quote_time=UNKNOWN"]) +
-                         ["oos_sample=0", "cost=server_managed_default", "price=LATEST_MARKET_QUOTE"] +
-                         (["rule_uncertain"] if status_uncertain else []),
+        "historical_as_of": historical_as_of,
+        "pit_status": "HISTORICAL_QFQ_NOT_ARCHIVED_STRICT_PIT" if historical_as_of else "LATEST_ESTIMATE",
+        "not_live_ready_reason": (("历史 qfq 截断估算，非归档 Strict PIT，不可当作当时可执行回放；" if historical_as_of else
+                                   ("行情报价时间缺失(UNKNOWN)" if not quote_time else "最新行情非实时可执行盘口")) +
+                                 " + 成本未券商核验 + 无匹配的 OOS/校准证据"),
+        "block_reasons": ((["historical_qfq_not_archived_strict_pit", "historical_oos_not_joined"] if historical_as_of else
+                           ([] if quote_time else ["quote_time=UNKNOWN"])) +
+                         ["oos_sample=0", "cost=server_managed_default",
+                          "price=" + ("HISTORICAL_QFQ_CLOSE" if historical_as_of else "LATEST_MARKET_QUOTE")] +
+                         (["rule_uncertain"] if status_uncertain else [])),
     }
 
     calc_trace = {
         "input": {"current_price": current_price, "prev_close": prev_close, "quote_time": quote_time,
-                  "quote_time_source": "eastmoney_f86" if quote_time else "UNKNOWN",
+                  "base_date": requested_base_date,
+                  "quote_time_source": ("HISTORICAL_QFQ_CUTOFF" if historical_as_of else
+                                        ("eastmoney_f86" if quote_time else "UNKNOWN")),
                   "history_last_date": last_date, "history_bars": int(len(df))},
         "cost": {**cfg.to_dict(), "source": "server_managed_default(program_builtin)", "confirmed_at": None},
         "models": [{"model_name": m["model_name"], "model_version": m["model_version"],
@@ -864,10 +937,16 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
 
     return {
         "ok": True, "symbol": symbol, "name": name, "board": board, "is_st": is_st,
+        "base_date": requested_base_date,
+        "historical_as_of": historical_as_of,
+        "requested_horizons": [l for l, _ in hzs],
         "quote": {"current_price": current_price, "prev_close": prev_close,
-                  "quote_time": quote_time, "quote_time_source": "eastmoney_f86" if quote_time else "UNKNOWN",
-                  "price_class": "LATEST_MARKET_QUOTE" if quote_time else "UNKNOWN",
-                  "source": "eastmoney spot + qfq daily"},
+                  "quote_time": quote_time,
+                  "quote_time_source": ("HISTORICAL_QFQ_CUTOFF" if historical_as_of else
+                                        ("eastmoney_f86" if quote_time else "UNKNOWN")),
+                  "price_class": ("HISTORICAL_QFQ_CLOSE" if historical_as_of else
+                                  ("LATEST_MARKET_QUOTE" if quote_time else "UNKNOWN")),
+                  "source": "qfq daily truncated at base_date" if historical_as_of else "eastmoney spot + qfq daily"},
         "cost": {**_cost_meta(cfg), "rates": cfg.to_dict()},
         "evidence": evidence,
         "overview": overview,
@@ -876,6 +955,6 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
         "chart": {"history": history, "current_price": current_price,
                   "horizons": {k: {"target_date": v["target_date"], "close": (v.get("quantiles") or {}).get("close")}
                                for k, v in horizons.items()}},
-        "model_reliability": _model_reliability(symbol),
+        "model_reliability": reliability,
         "calc_trace": calc_trace,
     }

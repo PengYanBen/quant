@@ -17,6 +17,8 @@ router = APIRouter(prefix="/api/prediction", tags=["prediction"])
 # 多周期（Multi-Horizon PIT）路由并入同一 /api/prediction 前缀，复用认证中间件
 from . import multi_horizon_api as _mh_api  # noqa: E402
 router.include_router(_mh_api.router)
+from .research import walkforward_api as _wf_api
+router.include_router(_wf_api.router)
 
 # Phase 1：特征快照 / 六周期标签 / 数据质量 / PIT 校验路由（同一 /api/prediction 前缀）
 from . import phase1_api as _p1_api  # noqa: E402

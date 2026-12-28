@@ -105,6 +105,11 @@ def build_decision_card(center_payload, grade_resolver=None):
     overview = payload.get("overview") or {}
     capital = overview.get("capital")
     models = payload.get("models") or []
+    requested = payload.get("requested_horizons")
+    if requested:
+        hzs = [(str(x), int(str(x)[2:])) for x in requested]
+    else:
+        hzs = HORIZONS
 
     models_out, comp = [], []
     for m in models:
@@ -112,14 +117,17 @@ def build_decision_card(center_payload, grade_resolver=None):
         mn, mv = m.get("model_name"), m.get("model_version")
         grades = []
         identity_map = {}
-        for label, _h in HORIZONS:
+        for label, _h in hzs:
             hd = (m.get("horizons") or {}).get(label) or {}
             buy = hd.get("buy") or {}
             sell = hd.get("sell") or {}
             cq = (hd.get("quantiles") or {}).get("close") or {}
             identity = _identity_for(m, hd)
             identity_map[label] = identity
-            if mn:
+            if payload.get("historical_as_of"):
+                g = {"grade": "INSUFFICIENT_EVIDENCE",
+                     "reasons": ["historical_as_of_oos_not_joined", "historical_qfq_not_archived_strict_pit"]}
+            elif mn:
                 try:
                     g = _resolve(grade_resolver, symbol, label, mn, mv, identity)
                 except Exception:
@@ -158,6 +166,9 @@ def build_decision_card(center_payload, grade_resolver=None):
         og = {"grade": EG.CANNOT_VERIFY,
               "reasons": ["no_adopted_model" if overview.get("decision_basis") == "none"
                           else "no_selected_horizon"]}
+    elif payload.get("historical_as_of"):
+        og = {"grade": "INSUFFICIENT_EVIDENCE",
+              "reasons": ["historical_as_of_oos_not_joined", "historical_qfq_not_archived_strict_pit"]}
     else:
         adopted_identity = {}
         for mo in models_out:

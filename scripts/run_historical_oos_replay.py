@@ -28,6 +28,10 @@ if ROOT not in sys.path:
 
 from app.prediction.research import baostock_source as baostock
 from app.prediction.research import core, historical_oos as ho, lgbm_research as lgbm
+from app.prediction.research.walkforward_ui import (
+    build_trade_details,
+    build_validation_series,
+)
 
 
 def _json_default(obj):
@@ -266,6 +270,8 @@ def run_code(code, args, session):
             "capital": args.capital, "risk_params": ho.RESEARCH_RISK_PARAMS,
             "risk_quantiles": list(ho.RISK_QUANTILES),
             "cost_config": F_dict(),
+            "prediction_data_source": "qfq",
+            "trading_data_source": "raw_unadjusted_ohlc_plus_corporate_actions",
             "decision_semantics": ("max acceptable buy only; validated_entry_low absent so buy_low and "
                                    "recommended range remain BLOCKED; exit_tranches ratios remain BLOCKED"),
         },
@@ -304,7 +310,7 @@ def run_code(code, args, session):
         "research_limitations": [
             "Current qfq history was downloaded after the historical dates; vendor availability timestamps are unavailable, so this is not archived Strict PIT.",
             "Earlier increments examined overlapping 600000 history and existing defaults; this round did not retune on final returns, but the study is not a pristine untouched holdout and meta-research bias remains.",
-            "Portfolio execution uses the qfq panel rather than a raw-order/corporate-action ledger. Dividend/split effects are embedded in adjusted prices and are not booked as separate cash/share events.",
+            "Portfolio execution uses raw unadjusted OHLC and the recorded corporate-action ledger; qfq is used for prediction inputs and prediction-accuracy comparison. Vendor corporate-action history may still be incomplete, and no order-book queue position or market impact is simulated.",
             "Daily OHLC cannot establish intraday touch order or queue position. A higher open followed by a limit-price touch is conservatively treated as no fill; same-day stop/tie cases use the existing stop-first rule.",
             "Sell tranche ratios are not validated and remain BLOCKED. Simulated PnL uses a whole-position stop/TP1/time exit, not a claimed optimal batch split.",
         ],
@@ -316,6 +322,8 @@ def run_code(code, args, session):
         "elapsed_sec": round(time.time() - started, 1),
     }
     details = {"decisions": decisions, "strategies": replay["strategies"]}
+    report["trade_details"] = build_trade_details(report, details)
+    report["validation_series"] = build_validation_series(decisions, df)
     return {"report": report, "details": details, "df": df}
 
 

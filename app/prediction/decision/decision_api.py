@@ -288,12 +288,13 @@ def history(symbol: str | None = None, limit: int = 100):
     return {"ok": True, "count": len(rows), "decisions": rows}
 
 
-def _build_card_payload(symbol, capital, mae_quantile=None):
+def _build_card_payload(symbol, capital, mae_quantile=None, base_date=None, horizons=None):
     """Increment 26：在既有 /center payload 之上追加归一化验证等级 + 模型×周期对比（向后兼容超集）。
     §三（本轮）：mae_quantile ∈ {None(均值),p75,p90,p95} 作为显式风险偏好输入传给后端。"""
     from . import estimate_service, decision_card as _dc
     try:
-        payload = estimate_service.build_center_payload(symbol=symbol, capital=capital, mae_quantile=mae_quantile)
+        payload = estimate_service.build_center_payload(symbol=symbol, capital=capital, mae_quantile=mae_quantile,
+                                                        base_date=base_date, horizon_ids=horizons)
         if not isinstance(payload, dict) or not payload.get("ok"):
             return payload if isinstance(payload, dict) else {"ok": False, "error": "center_payload_failed"}
         try:
@@ -308,15 +309,17 @@ def _build_card_payload(symbol, capital, mae_quantile=None):
 
 
 @router.get("/center")
-def decision_center(symbol: str = "600000", capital: float = 30000, mae_quantile: str = None):
-    """决策中心：真实行情+实时报价 → 决策面板 payload；增补验证等级与模型×周期对比。§三 支持显式风险偏好 mae_quantile。"""
-    return _build_card_payload(symbol, capital, mae_quantile)
+def decision_center(symbol: str = "600000", capital: float = 30000, mae_quantile: str = None,
+                    base_date: str = None, horizons: str = None):
+    """决策中心 payload；默认周期/最新行情保持兼容，可选 base_date 与 T+1,T+2,T+3 研究视图。"""
+    return _build_card_payload(symbol, capital, mae_quantile, base_date=base_date, horizons=horizons)
 
 
 @router.get("/card")
-def decision_card_view(symbol: str = "600000", capital: float = 30000, mae_quantile: str = None):
+def decision_card_view(symbol: str = "600000", capital: float = 30000, mae_quantile: str = None,
+                       base_date: str = None, horizons: str = None):
     """Increment 26 交易决策 MVP 决策卡：买入区间/最高买价/卖出/止盈止损/成本后收益与风险收益比 + 模型×周期对比 + 归一化验证等级（诚实标注；ELIGIBLE=0 时绝不为 VERIFIED_OOS）。"""
-    return _build_card_payload(symbol, capital, mae_quantile)
+    return _build_card_payload(symbol, capital, mae_quantile, base_date=base_date, horizons=horizons)
 
 
 @router.get("/{decision_id}")

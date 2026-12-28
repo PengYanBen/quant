@@ -243,7 +243,11 @@ LOG_LEVEL=INFO
 
 新增独立的研究型 walk-forward 回放：`statistical_mc / naive / LightGBM` 按时间生成样本，MAE 风险分位只使用当时已成熟且同制品的历史标签，并复用正式买入约束、T+1 次日开盘成交、成本和共用现金组合模拟。它**不写入生产预测事件或 Forward OOS**，也不会自动更新模型。
 
-完整参数、输出字段和本次结果解读见 **[历史 OOS 回测与历史数据预测指南](docs/historical_oos/README.md)**。最快开始：
+完整参数、输出字段、网页逐笔交易说明和本次结果解读见 **[历史 OOS 回测与历史数据预测指南](docs/historical_oos/README.md)**。UI 数据来源、缺失字段、术语和截图见 **[预测决策工作台 UI 审查与改造记录](docs/ui/DECISION_UX_AUDIT.md)**。
+
+普通用户启动后访问 `/prediction`，默认进入“普通用户模式”：依次选择股票、基准日、T+1/T+2/T+3 和资金，即可查看后端给出的决策状态、最高可接受买价、股数、止盈止损、退出日、情景收益、费用和 Walk-forward 模拟交易。买入下限、TP2 或卖出比例未验证时会明确显示 BLOCKED / INSUFFICIENT_EVIDENCE；切换“专业分析模式”可查看完整 OOS/PIT、模型制品、trace 和评估诊断。
+
+最快开始：
 
 ```powershell
 # 回测：只跑 MC + naive，结果写入 docs/historical_oos/600000_summary.json
