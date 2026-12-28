@@ -1,0 +1,99 @@
+{
+  "decision_count": 21545,
+  "unique_sample_count": 4309,
+  "approved_count": 0,
+  "risk_status_counts": {
+    "INSUFFICIENT_EVIDENCE": 2510,
+    "OK": 19035
+  },
+  "buy_feasible_counts": {
+    "False": 2510,
+    "True": 19035
+  },
+  "approval_block_counts": {
+    "EXIT_DISTRIBUTION_MISMATCH": 12645,
+    "BLOCKED_HORIZON_T1": 6390,
+    "MAE_SAMPLE_INSUFFICIENT": 1824,
+    "MAE_EVIDENCE_MISSING": 502,
+    "MAE_VERSION_INCONSISTENT": 184
+  },
+  "by_model": {
+    "lightgbm": {
+      "EXIT_DISTRIBUTION_MISMATCH": 3075,
+      "MAE_SAMPLE_INSUFFICIENT": 1824,
+      "BLOCKED_HORIZON_T1": 1600,
+      "MAE_EVIDENCE_MISSING": 502,
+      "MAE_VERSION_INCONSISTENT": 184
+    },
+    "naive": {
+      "EXIT_DISTRIBUTION_MISMATCH": 4785,
+      "BLOCKED_HORIZON_T1": 2395
+    },
+    "statistical_mc": {
+      "EXIT_DISTRIBUTION_MISMATCH": 4785,
+      "BLOCKED_HORIZON_T1": 2395
+    }
+  },
+  "by_horizon": {
+    "T+1": {
+      "BLOCKED_HORIZON_T1": 6390,
+      "MAE_SAMPLE_INSUFFICIENT": 608,
+      "MAE_EVIDENCE_MISSING": 160,
+      "MAE_VERSION_INCONSISTENT": 32
+    },
+    "T+2": {
+      "EXIT_DISTRIBUTION_MISMATCH": 6350,
+      "MAE_SAMPLE_INSUFFICIENT": 608,
+      "MAE_EVIDENCE_MISSING": 167,
+      "MAE_VERSION_INCONSISTENT": 60
+    },
+    "T+3": {
+      "EXIT_DISTRIBUTION_MISMATCH": 6295,
+      "MAE_SAMPLE_INSUFFICIENT": 608,
+      "MAE_EVIDENCE_MISSING": 175,
+      "MAE_VERSION_INCONSISTENT": 92
+    }
+  },
+  "by_risk_quantile": {
+    "mean": {
+      "EXIT_DISTRIBUTION_MISMATCH": 2529,
+      "BLOCKED_HORIZON_T1": 1278,
+      "MAE_EVIDENCE_MISSING": 502
+    },
+    "p50": {
+      "EXIT_DISTRIBUTION_MISMATCH": 2529,
+      "BLOCKED_HORIZON_T1": 1278,
+      "MAE_SAMPLE_INSUFFICIENT": 456,
+      "MAE_VERSION_INCONSISTENT": 46
+    },
+    "p75": {
+      "EXIT_DISTRIBUTION_MISMATCH": 2529,
+      "BLOCKED_HORIZON_T1": 1278,
+      "MAE_SAMPLE_INSUFFICIENT": 456,
+      "MAE_VERSION_INCONSISTENT": 46
+    },
+    "p90": {
+      "EXIT_DISTRIBUTION_MISMATCH": 2529,
+      "BLOCKED_HORIZON_T1": 1278,
+      "MAE_SAMPLE_INSUFFICIENT": 456,
+      "MAE_VERSION_INCONSISTENT": 46
+    },
+    "p95": {
+      "EXIT_DISTRIBUTION_MISMATCH": 2529,
+      "BLOCKED_HORIZON_T1": 1278,
+      "MAE_SAMPLE_INSUFFICIENT": 456,
+      "MAE_VERSION_INCONSISTENT": 46
+    }
+  },
+  "risk_reason_counts": {
+    "mae_quantile_insufficient_samples": 1824,
+    "mae_evidence_missing": 502,
+    "mae_calculation_version_inconsistent": 184
+  },
+  "date_mismatch_detail": {
+    "prediction_target_date_null_in_stale_sample_cache": 12645
+  },
+  "cache_diagnosis": "Old flat export lacks prediction_target_date even for T+2/T+3; cached samples predating the date contract were reused without schema invalidation. This is the primary zero-approval cause.",
+  "label": "before-cache-contract-fix",
+  "source_details": "data\\research\\historical_oos\\hist_oos_20261228T051214Z\\600000\\details.json"
+}

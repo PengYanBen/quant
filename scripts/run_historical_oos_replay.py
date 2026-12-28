@@ -163,6 +163,17 @@ def run_code(code, args, session):
         with open(cache_path, "rb") as f:
             samples = pickle.load(f)
         print("[%s] reused cached samples=%d" % (code, len(samples)), flush=True)
+        stale_contract = any(
+            str(s.get("date_contract_version")) != ho.SAMPLE_DATE_CONTRACT_VERSION
+            for s in samples)
+        if stale_contract:
+            # Cached prediction inputs remain valid, but derived entry/exit date
+            # fields and path labels must follow the current trading contract.
+            samples = ho.enrich_samples(samples, df, args.mc_sims)
+            with open(cache_path, "wb") as f:
+                pickle.dump(samples, f, protocol=pickle.HIGHEST_PROTOCOL)
+            print("[%s] re-enriched stale sample date contract=%s"
+                  % (code, ho.SAMPLE_DATE_CONTRACT_VERSION), flush=True)
     if samples is None:
         base = core.generate_samples(
             df, code, "hist_oos_" + str(int(time.time())), horizons=horizons,
@@ -192,6 +203,8 @@ def run_code(code, args, session):
         "risk_quantiles": list(ho.RISK_QUANTILES),
         "calculation_version": ho.CALCULATION_VERSION,
         "calibration_version": ho.CALIBRATION_VERSION,
+        "sample_date_contract_version": ho.SAMPLE_DATE_CONTRACT_VERSION,
+        "decision_diagnostics_version": ho.DECISION_DIAGNOSTICS_VERSION,
     }, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     decision_checkpoint = cache_path + ".decisions-" + decision_key + ".pkl"
     replay = ho.run_code_samples(
@@ -285,6 +298,7 @@ def run_code(code, args, session):
         },
         "accuracy": accuracy,
         "risk_quantile_groups": replay["risk_groups"],
+        "decision_diagnostics": replay["decision_diagnostics"],
         "mae_quantile_sensitivity": ho.quantile_sensitivity(decisions),
         "training_artifacts": training,
         "strategies": {k: _compact_strategy(v) for k, v in replay["strategies"].items()},

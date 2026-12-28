@@ -134,3 +134,23 @@ P10/P50/P90 的解释明确为预测分布分位数，**不是价格触达概率
 - 未删除专业诊断，也未把研究回测包装成实盘业绩。
 - 未新增分支、PR 或 force push。
 - 未连接券商、未自动下单。
+
+
+## 8. 字段级阻断与历史结果补强（2026-12-28 续）
+
+本轮没有改变上一轮的信息架构，而是修复“只显示英文状态或笼统未验证”的问题：
+
+- 每个核心字段读取后端 `field_status` / `blocked_fields`，在指标下方显示中文 `message_zh`、`reason_code` 和 `required_evidence`；来源弹窗展示实际状态 JSON。
+- 上游 MAE 风险失败会保留 `upstream_reason_code`，不再把卖出对象缺失简单归为普通 `NOT_AVAILABLE`。
+- T+1 明确显示“T 日预测、T+1 入场、最早 T+2 卖出”，并隐藏不能作为正式建议的 T+1 卖出数值。
+- 计划入场日、最早可卖日、预测目标日和持有期进入决策摘要；T+2/T+3 日期不匹配显示 `EXIT_DISTRIBUTION_MISMATCH`。
+- TP2 未验证时普通模式继续隐藏数值，专业模式保留审计值；卖出比例读取后端验证状态，不用前端固定比例替代。
+- P50 收益改标为“中性情景，非概率加权期望”；概率加权期望收益缺少完整分布时单独阻断。
+- Walk-forward 汇总区分 `NO_FILLED_TRADES`、`NO_CLOSED_TRADES` 和 `EVALUATED`。无成交/无平仓时不把空仓现金曲线的 0 元与 0% 胜率当作交易绩效。
+- Walk-forward 增加当前报告的首道批准门、模型/周期/风险分位阻断统计；600000 与 600036 的来源和执行口径继续分开。
+
+真实数据修复前后：600000 旧缓存日期缺失导致 12,645 条 T+2/T+3 被误判为退出分布不匹配、批准数为 0；日期契约修复后批准数为 12,645，T+1 的 6,390 条和 MAE 的 2,510 条阻断保持不变。新 raw 账本的 45 个独立策略中 14 个各有 1 笔已平仓交易，不与 600036 的 24 笔旧 qfq 模拟成交混算。
+
+详细字段原因和验证计数见 [`../historical_oos/DECISION_FIELD_DIAGNOSTICS.md`](../historical_oos/DECISION_FIELD_DIAGNOSTICS.md)。
+
+验证：相关决策、API、缓存、MAE 接线、历史闭环和退出批次测试共 **61 passed**；`node --check web/static/js/simple_decision.js` 与 `git diff --check` 通过。项目仍无 npm/Webpack 构建链，因此没有可执行的 `npm run build`；未宣称全量 Windows 测试套件通过。

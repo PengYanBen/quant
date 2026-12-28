@@ -595,6 +595,7 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
                         "price_limit_rules_confirmed": price_limit_confirmed}
     trace = {"cap": round(cap, 6), "lower": round(lower, 6), "tick": tick, "steps": 0,
              "evaluated": 0, "found": False, "verified": False,
+             "rejection_counts": {}, "last_rejection": None,
              "monotonic": "net_return_decreasing_in_buy_price"}
     if cap < lower:
         return _infeasible("no_price_band: cap<lower", None, trace, price_limit_info, cfg,
@@ -656,6 +657,7 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
             b -= step; continue
         trace["evaluated"] += 1
         n = size_at(bb)
+        rejection = None
         if n > 0:
             bc = order_buy_cost(n, bb, cfg)
             if bc.get("valid") and not (cap_capital is not None and bc["total_cost"] > cap_capital + 1e-9):
@@ -669,6 +671,19 @@ def solve_buy_range(p0, p50, p10, r_min, dd_max_ratio, vol_h, alpha=1.5, rr_min=
                             buy_high = bb; chosen = {"b": bb, "n": n, "nr": nr, "rr": rr, "st": st, "bc": bc}
                             trace["found"] = True
                             break
+                        rejection = "net_rr_below_min"
+                    else:
+                        rejection = "stop_distance_or_max_loss_infeasible"
+                else:
+                    rejection = "p50_net_return_below_min"
+            else:
+                rejection = "order_cost_invalid_or_capital_exceeded"
+        else:
+            rejection = "zero_round_lot_shares"
+        if rejection:
+            counts = trace["rejection_counts"]
+            counts[rejection] = int(counts.get(rejection, 0)) + 1
+            trace["last_rejection"] = rejection
         b -= step
     if buy_high is None:
         return _infeasible("no_feasible_buy_price: 无法同时满足净收益/最大亏损/净RR/最小止损/整手/tick/资金",

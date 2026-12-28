@@ -1,0 +1,165 @@
+{
+  "decision_count": 21545,
+  "unique_sample_count": 4309,
+  "approved_count": 12645,
+  "risk_status_counts": {
+    "INSUFFICIENT_EVIDENCE": 2510,
+    "OK": 19035
+  },
+  "buy_feasible_counts": {
+    "False": 2510,
+    "True": 19035
+  },
+  "approval_block_counts": {
+    "APPROVED": 12645,
+    "BLOCKED_HORIZON_T1": 6390,
+    "MAE_SAMPLE_INSUFFICIENT": 1824,
+    "MAE_EVIDENCE_MISSING": 502,
+    "MAE_VERSION_INCONSISTENT": 184
+  },
+  "by_model": {
+    "lightgbm": {
+      "APPROVED": 3075,
+      "MAE_SAMPLE_INSUFFICIENT": 1824,
+      "BLOCKED_HORIZON_T1": 1600,
+      "MAE_EVIDENCE_MISSING": 502,
+      "MAE_VERSION_INCONSISTENT": 184
+    },
+    "naive": {
+      "APPROVED": 4785,
+      "BLOCKED_HORIZON_T1": 2395
+    },
+    "statistical_mc": {
+      "APPROVED": 4785,
+      "BLOCKED_HORIZON_T1": 2395
+    }
+  },
+  "by_horizon": {
+    "T+1": {
+      "BLOCKED_HORIZON_T1": 6390,
+      "MAE_SAMPLE_INSUFFICIENT": 608,
+      "MAE_EVIDENCE_MISSING": 160,
+      "MAE_VERSION_INCONSISTENT": 32
+    },
+    "T+2": {
+      "APPROVED": 6350,
+      "MAE_SAMPLE_INSUFFICIENT": 608,
+      "MAE_EVIDENCE_MISSING": 167,
+      "MAE_VERSION_INCONSISTENT": 60
+    },
+    "T+3": {
+      "APPROVED": 6295,
+      "MAE_SAMPLE_INSUFFICIENT": 608,
+      "MAE_EVIDENCE_MISSING": 175,
+      "MAE_VERSION_INCONSISTENT": 92
+    }
+  },
+  "by_risk_quantile": {
+    "mean": {
+      "APPROVED": 2529,
+      "BLOCKED_HORIZON_T1": 1278,
+      "MAE_EVIDENCE_MISSING": 502
+    },
+    "p50": {
+      "APPROVED": 2529,
+      "BLOCKED_HORIZON_T1": 1278,
+      "MAE_SAMPLE_INSUFFICIENT": 456,
+      "MAE_VERSION_INCONSISTENT": 46
+    },
+    "p75": {
+      "APPROVED": 2529,
+      "BLOCKED_HORIZON_T1": 1278,
+      "MAE_SAMPLE_INSUFFICIENT": 456,
+      "MAE_VERSION_INCONSISTENT": 46
+    },
+    "p90": {
+      "APPROVED": 2529,
+      "BLOCKED_HORIZON_T1": 1278,
+      "MAE_SAMPLE_INSUFFICIENT": 456,
+      "MAE_VERSION_INCONSISTENT": 46
+    },
+    "p95": {
+      "APPROVED": 2529,
+      "BLOCKED_HORIZON_T1": 1278,
+      "MAE_SAMPLE_INSUFFICIENT": 456,
+      "MAE_VERSION_INCONSISTENT": 46
+    }
+  },
+  "risk_reason_counts": {
+    "mae_quantile_insufficient_samples": 1824,
+    "mae_evidence_missing": 502,
+    "mae_calculation_version_inconsistent": 184
+  },
+  "blocked_field_reason_counts": {
+    "buy.expected_net_return": {
+      "EXPECTED_RETURN_DISTRIBUTION_INSUFFICIENT": 21545
+    },
+    "buy.max_acceptable_buy_price": {
+      "MAE_SAMPLE_INSUFFICIENT": 1824,
+      "MAE_EVIDENCE_MISSING": 502,
+      "MAE_VERSION_INCONSISTENT": 184
+    },
+    "buy.order_shares": {
+      "MAE_SAMPLE_INSUFFICIENT": 1824,
+      "MAE_EVIDENCE_MISSING": 502,
+      "MAE_VERSION_INCONSISTENT": 184
+    },
+    "buy.preferred_entry_price": {
+      "ENTRY_LOW_NOT_VALIDATED": 19035,
+      "MAE_SAMPLE_INSUFFICIENT": 1824,
+      "MAE_EVIDENCE_MISSING": 502,
+      "MAE_VERSION_INCONSISTENT": 184
+    },
+    "buy.reasonable_buy_low": {
+      "ENTRY_LOW_NOT_VALIDATED": 19035,
+      "MAE_SAMPLE_INSUFFICIENT": 1824,
+      "MAE_EVIDENCE_MISSING": 502,
+      "MAE_VERSION_INCONSISTENT": 184
+    },
+    "calibration.status": {
+      "CALIBRATION_NOT_VALIDATED": 21545
+    },
+    "oos.sample_count": {
+      "OOS_SAMPLE_INSUFFICIENT": 21545
+    },
+    "risk.mae": {
+      "MAE_SAMPLE_INSUFFICIENT": 1824,
+      "MAE_EVIDENCE_MISSING": 502,
+      "MAE_VERSION_INCONSISTENT": 184
+    },
+    "sell.exit_tranches.recommended_ratio": {
+      "EXIT_RATIO_NOT_VALIDATED": 21545
+    },
+    "sell.net_profit_breakdown": {
+      "BLOCKED_HORIZON_T1": 7190,
+      "BLOCKED_BY_ENTRY": 1710
+    },
+    "sell.scenario_pnl": {
+      "BLOCKED_HORIZON_T1": 7190,
+      "BLOCKED_BY_ENTRY": 1710
+    },
+    "sell.stop_loss_price": {
+      "BLOCKED_HORIZON_T1": 7190,
+      "BLOCKED_BY_ENTRY": 1710
+    },
+    "sell.take_profit_1": {
+      "BLOCKED_HORIZON_T1": 7190,
+      "BLOCKED_BY_ENTRY": 1710
+    },
+    "sell.take_profit_2": {
+      "TP2_TOUCH_EVIDENCE_INSUFFICIENT": 12645,
+      "BLOCKED_HORIZON_T1": 7190,
+      "BLOCKED_BY_ENTRY": 1710
+    },
+    "sell.time_exit_date": {
+      "BLOCKED_HORIZON_T1": 7190,
+      "BLOCKED_BY_ENTRY": 1710
+    }
+  },
+  "infeasible_solver_rejection_counts": {},
+  "semantics": "approval_block_counts identifies the first terminal gate; a decision may also have independent lower-bound/TP2/ratio blockers",
+  "label": "after-cache-contract-and-structured-reasons",
+  "source_details": "data\\research\\historical_oos\\hist_oos_20261228T091157Z\\600000\\details.json",
+  "reprojected_field_diagnostics_version": "field_diagnostics_v1",
+  "diagnostics_semantics": "Only field-level reason metadata was recomputed from stored risk/buy/sell outputs; approval counts, prices, orders, fills and P&L are unchanged."
+}

@@ -19,7 +19,7 @@ import numpy as np
 from ... import em_client
 from .. import trading_rules, trading_calendar
 from . import formulas as F
-from . import risk_analyzer, decision_builder
+from . import risk_analyzer, decision_builder, field_diagnostics as FD
 from ..models.statistical.baseline import predict_statistical
 
 HORIZONS = [("T+1", 1), ("T+3", 3), ("T+5", 5)]
@@ -228,21 +228,48 @@ def _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cf
         tgt_date = trading_calendar.next_trading_day(trade_date, h)
     except Exception:
         tgt_date = None
+    try:
+        entry_date_planned = trading_calendar.next_trading_day(trade_date, 1)
+    except Exception:
+        entry_date_planned = None
+    try:
+        earliest_exit_date = trading_calendar.next_trading_day(trade_date, 2)
+    except Exception:
+        earliest_exit_date = None
+    date_contract = {
+        "prediction_date": str(trade_date)[:10] if trade_date is not None else None,
+        "entry_date": entry_date_planned,
+        "entry_date_planned": entry_date_planned,
+        "earliest_exit_date": earliest_exit_date,
+        "prediction_target_date": tgt_date,
+        "planned_exit_date": tgt_date if h >= 2 else None,
+        "prediction_horizon": int(h),
+        "holding_horizon": int(h - 1) if h >= 2 else None,
+        "tradable": bool(h >= 2 and tgt_date),
+        "date_match": bool(h >= 2 and tgt_date),
+        "rule": "T 日收盘预测；T+1 开盘入场；A股 T+1 最早 T+2 卖出；退出分布必须与预测目标日一致",
+    }
     hpred = {
         "horizon": label, "horizon_days": h, "target_date": tgt_date,
+        "base_time": base_time, "date_contract": date_contract,
+        "entry_date_planned": entry_date_planned, "earliest_exit_date": earliest_exit_date,
+        "planned_exit_date": date_contract["planned_exit_date"],
+        "holding_horizon": date_contract["holding_horizon"],
+        "tradable": date_contract["tradable"], "date_match": date_contract["date_match"],
         "p10": cq["p10"], "p25": cq["p25"], "p50": cq["p50"], "p75": cq["p75"], "p90": cq["p90"],
         "model_name": model_name, "model_version": model_version,
         "feature_version": feature_version or "n/a",
         "calibration_version": calibration_version,
         "artifact_id": artifact_id, "model_artifact_id": artifact_id,
         "prediction_event_id": prediction_event_id,
-        "calibration_status": calibration_status, "pit_status": pit_status, "base_time": base_time,
+        "calibration_status": calibration_status, "pit_status": pit_status,
         "expected_mae": (None if mae is None else round(abs(float(mae)), 6)),
         "expected_mfe": (None if mfe is None else round(float(mfe), 6)),
         "mae_horizon": label, "mfe_horizon": label,
         "mae_source": mae_source, "mfe_source": mae_source,
         "sample_count": None, "sample_period": None,
     }
+    hpred["oos_provenance"] = oos or {}
     if mae_source == "oos" and isinstance(oos, dict) and oos.get("status") == "OK":
         risk_stats = oos.get("mae_risk_stats") or {}
         calc_version = oos.get("calculation_version")
@@ -269,9 +296,13 @@ def _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cf
     plan = buy.get("buy_price_plan") or {}
     sell = None
     capital_pnls = []
-    if buy.get("feasible"):
+    if buy.get("feasible") and buy.get("order_shares"):
         shares = buy.get("order_shares")
-        sell = decision_builder.build_sell(buy["buy_high"], hpred, shares, cfg, buy.get("stop_ref"), trade_date=trade_date)
+        sell = decision_builder.build_sell(
+            buy["buy_high"], hpred, shares, cfg, buy.get("stop_ref"),
+            trade_date=trade_date, risk=risk, buy=buy,
+            date_contract=date_contract, oos=oos,
+            calibration={"status": calibration_status})
         for cap in CAPITALS:
             n = F.round_lot(cap / buy["buy_high"], cfg.lot_size)
             if n <= 0:
@@ -280,44 +311,88 @@ def _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cf
             if pnl.get("valid"):
                 capital_pnls.append({"capital": cap, "shares": n, "gross": pnl["gross_pnl"],
                                      "net": pnl["net_pnl"], "net_return": pnl["net_return"]})
+    risk_view = {
+        "status": risk.get("status"),
+        "mae": risk.get("mae"), "mae_mean": (None if mae is None else round(abs(float(mae)), 6)),
+        "mfe": risk.get("mfe"),
+        "mae_quantile_used": risk.get("mae_quantile_used"),
+        "mae_quantile_value": risk.get("mae_quantile_value"),
+        "mae_is_risk_quantile": risk.get("mae_is_risk_quantile"),
+        "mae_sample_count": risk.get("mae_sample_count"),
+        "mae_sample_period": risk.get("mae_sample_period"),
+        "mae_calculation_version": risk.get("mae_calculation_version"),
+        "reasons": risk.get("reasons"),
+        "provenance": risk.get("provenance"),
+        "volatility": risk.get("volatility"), "risk_reward_ratio": risk.get("risk_reward_ratio"),
+        "mae_source": mae_source, "provenance_ok": risk.get("provenance_ok"),
+    }
+    buy_view = {
+        "feasible": bool(buy.get("feasible")), "decision_status": buy.get("decision_status"),
+        "buy_high": buy.get("buy_high"), "order_shares": buy.get("order_shares"),
+        "max_acceptable_buy_price": plan.get("max_acceptable_buy_price"),
+        "reasonable_buy_high": plan.get("reasonable_buy_high"),
+        "reasonable_buy_low": plan.get("reasonable_buy_low"),
+        "reasonable_buy_low_reason": plan.get("reasonable_buy_low_reason"),
+        "legal_price_limit_low": plan.get("legal_price_limit_low"),
+        "legal_price_limit_high": plan.get("legal_price_limit_high"),
+        "preferred_entry_price": plan.get("preferred_entry_price"),
+        "net_return": buy.get("net_return"), "net_rr": buy.get("net_rr"),
+        "expected_net_return": buy.get("expected_net_return"),
+        "expected_net_profit": buy.get("expected_net_profit"),
+        "expected_basis": buy.get("expected_basis"),
+        "stop_ref": buy.get("stop_ref"), "loss_amt": buy.get("loss_amt"),
+        "reason": buy.get("reason"), "basis": plan.get("basis"),
+        "executable": buy.get("executable"), "executable_reasons": buy.get("executable_reasons"),
+        "p10_risk": buy.get("p10_risk"), "solve_trace": buy.get("solve_trace"),
+        "scenarios": buy.get("scenarios") or {}, "cost_breakdown": buy.get("cost_breakdown"),
+        "field_status": buy.get("field_status") or {},
+        "blocked_fields": buy.get("blocked_fields") or {},
+        "date_contract": date_contract,
+    }
+    sell_view = None if sell is None else {
+        "status": sell.get("status"), "reasons": sell.get("reasons"),
+        "preferred_sell_price": sell.get("preferred_sell_price"),
+        "take_profit_1": sell.get("take_profit_1"), "take_profit_2": sell.get("take_profit_2"),
+        "take_profit_2_verified": sell.get("take_profit_2_verified"),
+        "tp2_validation_status": sell.get("tp2_validation_status"),
+        "stop_loss_price": sell.get("stop_loss_price"), "breakeven_sell_price": sell.get("breakeven_sell_price"),
+        "time_exit_date": sell.get("time_exit_date"), "time_exit_price": sell.get("time_exit_price"),
+        "scenario_pnl": sell.get("scenario_pnl"), "net_profit_breakdown": sell.get("net_profit_breakdown"),
+        "exit_tranches": sell.get("exit_tranches"),
+        "risk_notes": sell.get("risk_notes"),
+        "field_status": sell.get("field_status") or {},
+        "blocked_fields": sell.get("blocked_fields") or {},
+        "date_contract": date_contract,
+    }
+    diag = FD.diagnose_fields(
+        risk=risk, buy={**buy, **plan}, sell=sell_view or {}, horizon=h,
+        date_contract=date_contract, oos=oos or {},
+        calibration={"status": calibration_status},
+        expected_distribution=bool(buy.get("distribution_method")
+                                   and buy.get("distribution_weights")))
     return {
         "status": buy.get("decision_status"), "target_date": tgt_date, "horizon_days": h,
         "quantiles": targets, "probabilities": probs, "path_meta": path_meta,
         "prediction_event_id": prediction_event_id,
-        "risk": {"status": risk.get("status"),
-                 "mae": risk.get("mae"), "mae_mean": (None if mae is None else round(abs(float(mae)), 6)),
-                 "mfe": risk.get("mfe"),
-                 "mae_quantile_used": risk.get("mae_quantile_used"),
-                 "mae_quantile_value": risk.get("mae_quantile_value"),
-                 "mae_is_risk_quantile": risk.get("mae_is_risk_quantile"),
-                 "mae_sample_count": risk.get("mae_sample_count"),
-                 "mae_sample_period": risk.get("mae_sample_period"),
-                 "mae_calculation_version": risk.get("mae_calculation_version"),
-                 "reasons": risk.get("reasons"),
-                 "provenance": risk.get("provenance"),
-                 "volatility": risk.get("volatility"), "risk_reward_ratio": risk.get("risk_reward_ratio"),
-                 "mae_source": mae_source, "provenance_ok": risk.get("provenance_ok")},
-        "buy": {"feasible": bool(buy.get("feasible")), "decision_status": buy.get("decision_status"),
-                "buy_high": buy.get("buy_high"), "order_shares": buy.get("order_shares"),
-                "max_acceptable_buy_price": plan.get("max_acceptable_buy_price"),
-                "reasonable_buy_high": plan.get("reasonable_buy_high"),
-                "reasonable_buy_low": plan.get("reasonable_buy_low"),
-                "reasonable_buy_low_reason": plan.get("reasonable_buy_low_reason"),
-                "legal_price_limit_low": plan.get("legal_price_limit_low"),
-                "legal_price_limit_high": plan.get("legal_price_limit_high"),
-                "preferred_entry_price": plan.get("preferred_entry_price"),
-                "net_return": buy.get("net_return"), "net_rr": buy.get("net_rr"),
-                "stop_ref": buy.get("stop_ref"), "loss_amt": buy.get("loss_amt"),
-                "reason": buy.get("reason"), "basis": plan.get("basis"),
-                "scenarios": buy.get("scenarios") or {}, "cost_breakdown": buy.get("cost_breakdown")},
-        "sell": None if sell is None else {
-            "preferred_sell_price": sell.get("preferred_sell_price"),
-            "take_profit_1": sell.get("take_profit_1"), "take_profit_2": sell.get("take_profit_2"),
-            "stop_loss_price": sell.get("stop_loss_price"), "breakeven_sell_price": sell.get("breakeven_sell_price"),
-            "time_exit_date": sell.get("time_exit_date"), "time_exit_price": sell.get("time_exit_price"),
-            "scenario_pnl": sell.get("scenario_pnl"), "net_profit_breakdown": sell.get("net_profit_breakdown"),
-            "risk_notes": sell.get("risk_notes")},
+        "prediction_date": date_contract["prediction_date"],
+        "entry_date_planned": entry_date_planned,
+        "earliest_exit_date": earliest_exit_date,
+        "prediction_target_date": tgt_date,
+        "planned_exit_date": date_contract["planned_exit_date"],
+        "holding_horizon": date_contract["holding_horizon"],
+        "tradable": date_contract["tradable"],
+        "date_match": date_contract["date_match"],
+        "date_contract": date_contract,
+        "trading_status": ("BLOCKED_HORIZON_T1" if h == 1 else
+                           buy.get("decision_status") if not buy.get("feasible") else "ESTIMATE_ONLY"),
+        "risk": risk_view,
+        "buy": buy_view,
+        "sell": sell_view,
         "capital_pnls": capital_pnls,
+        "oos_provenance": oos or {},
+        "calibration_status": calibration_status,
+        "field_status": diag["field_status"],
+        "blocked_fields": diag["blocked_fields"],
     }
 
 
@@ -547,29 +622,16 @@ def _event_model_block(model_name, model_version, events_by_h, symbol, cur_price
         oos = _model_oos(symbol, label, model_name, model_version, feature_version=fv,
                             calibration_version=ev.get("calibration_version"), artifact_id=aid)
         mae = oos.get("mae"); mfe = oos.get("mfe")
-        if mae is None:
-            _oos_reason = oos.get("reason") or "missing_eligible_oos_mae"
-            horizons[label] = {"status": "INSUFFICIENT", "target_date": None, "horizon_days": h,
-                               "quantiles": targets, "buy": None, "sell": None, "capital_pnls": [],
-                               "risk": {"mae": None, "mfe": mfe, "mae_source": "oos_missing",
-                                        "mae_risk_stats": oos.get("mae_risk_stats"),
-                                        "mae_calculation_version": oos.get("calculation_version")},
-                               "oos_provenance": {
-                                   "source": "oos_aggregation", "status": oos.get("status"),
-                                   "sample_count": oos.get("sample_count"),
-                                   "sample_period": oos.get("sample_period"),
-                                   "calculation_version": oos.get("calculation_version"),
-                                   "mae_risk_stats": oos.get("mae_risk_stats")},
-                               "calibration_status": cal_status,
-                               "reason": "OOS MAE/MFE unavailable: %s; decision INSUFFICIENT" % _oos_reason}
-            any_pred = True
-            continue
+        _oos_reason = oos.get("reason") or "missing_eligible_oos_mae"
         hd = _horizon_decision(label, h, targets, cur_price, prev_close, board, is_st, cfg, risk_params,
                                capital, trade_date, mae, mfe, model_name, model_version, {}, base_time,
-                               mae_source="oos", calibration_status=cal_status,
+                               mae_source=("oos" if mae is not None else "oos_missing"),
+                               calibration_status=cal_status,
                                path_meta={"intraday_available": False}, oos=oos,
                                feature_version=fv, calibration_version=ev.get("calibration_version"),
                                artifact_id=aid, prediction_event_id=ev.get("prediction_event_id"))
+        if mae is None:
+            hd["reason"] = "OOS MAE/MFE unavailable: %s; decision INSUFFICIENT" % _oos_reason
         hd["calibration_status"] = cal_status
         hd["evidence_mode"] = emode
         hd["pit_strict"] = bool(pit_strict)
@@ -850,7 +912,9 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
     ranking = []
     for label, h in hzs:
         b = (horizons.get(label) or {}).get("buy") or {}
-        if b.get("feasible") and b.get("net_return") is not None:
+        selected_hd = horizons.get(label) or {}
+        if (selected_hd.get("tradable") is not False and selected_hd.get("date_match") is not False
+                and b.get("feasible") and b.get("net_return") is not None):
             ranking.append({"horizon": label, "net_return": b.get("net_return")})
     ranking.sort(key=lambda x: x["net_return"], reverse=True)
     est_best = ranking[0]["horizon"] if ranking else None
@@ -887,7 +951,16 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
         "expected_sell_price": rsell.get("preferred_sell_price"),
         "take_profit": rsell.get("take_profit_1"), "take_profit_2": rsell.get("take_profit_2"),
         "stop_loss": rsell.get("stop_loss_price") or rbuy.get("stop_ref"),
-        "expected_net_return": rbuy.get("net_return"),
+        "expected_net_return": rbuy.get("expected_net_return"),
+        "expected_net_profit": rbuy.get("expected_net_profit"),
+        "expected_return_status": ("ESTIMATED" if rbuy.get("expected_net_return") is not None
+                                   else "BLOCKED"),
+        "expected_return_reason": rbuy.get("expected_basis"),
+        "p50_scenario_net_return": rbuy.get("net_return"),
+        "p50_scenario_net_profit": ((rsell.get("scenario_pnl") or {}).get("p50") or {}).get("net_pnl"),
+        "date_contract": rec.get("date_contract"),
+        "field_status": rec.get("field_status") or {},
+        "blocked_fields": rec.get("blocked_fields") or {},
         "potential_loss_rate": (None if not rbuy.get("loss_amt") or not capital else round(-abs(rbuy["loss_amt"]) / capital, 4)),
         "capital": capital,
         "note": "decision_basis=real_model 时为真实模型结论；statistical_baseline_only 仅为统计估算基线（非多模型结论）；none=无合格模型。周期排序为未验证估算排序。",
@@ -904,7 +977,7 @@ def build_center_payload(symbol="600000", capital=30000, history_days=120, mae_q
         "cost_status": cfg.cost_status,
         "cost_note": "server_managed_default 公开标准费率（程序内置估算，非 user_confirmed、非 broker_verified）",
         "oos_status": reliability.get("status"),
-        "calibration_status": "nominal_uncalibrated",
+        "calibration_status": rec.get("calibration_status") or "nominal_uncalibrated",
         "grade": "ESTIMATE",
         "historical_as_of": historical_as_of,
         "pit_status": "HISTORICAL_QFQ_NOT_ARCHIVED_STRICT_PIT" if historical_as_of else "LATEST_ESTIMATE",

@@ -155,10 +155,29 @@ def build_trade_details(report, details):
         approved = metrics.get("approved_decision_count")
         entries = metrics.get("n_entries")
         if approved is not None and entries is not None:
-            metrics["unfilled_approved_count"] = int(approved) - int(entries)
-        metrics["closed_trade_count"] = len(trades)
-        metrics["winning_trade_count"] = sum(1 for t in trades if (t.get("net_pnl") or 0) > 0)
-        metrics["losing_trade_count"] = sum(1 for t in trades if (t.get("net_pnl") or 0) < 0)
+            metrics["unfilled_approved_count"] = max(0, int(approved) - int(entries))
+        closed = [t for t in trades if t.get("status") == "CLOSED"]
+        opens = [t for t in trades if t.get("status") == "OPEN_AT_END"]
+        metrics["closed_trade_count"] = len(closed)
+        metrics["open_position_count"] = len(opens)
+        metrics["winning_trade_count"] = sum(1 for t in closed if (t.get("net_pnl") or 0) > 0)
+        metrics["losing_trade_count"] = sum(1 for t in closed if (t.get("net_pnl") or 0) < 0)
+        if not entries:
+            performance_status = "NO_FILLED_TRADES"
+        elif not closed:
+            performance_status = "NO_CLOSED_TRADES"
+        else:
+            performance_status = "EVALUATED"
+        metrics["trading_performance_status"] = performance_status
+        metrics["performance_evaluable"] = performance_status == "EVALUATED"
+        # Cash-ledger totals may legitimately remain zero, but they must not be
+        # presented as a evaluated trading P&L / 0% win rate when no trade closed.
+        metrics["evaluated_net_pnl"] = (metrics.get("total_realized_pnl")
+                                        if closed else None)
+        metrics["evaluated_max_drawdown"] = (metrics.get("max_drawdown")
+                                             if entries else None)
+        metrics["evaluated_max_drawdown_pct"] = (metrics.get("max_drawdown_pct")
+                                                 if entries else None)
         out[key] = {
             "metrics": metrics,
             "trades": trades + opens,

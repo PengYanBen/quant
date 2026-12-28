@@ -15,7 +15,7 @@ from typing import Iterable
 
 import pandas as pd
 
-from ..decision import decision_builder, risk_analyzer
+from ..decision import decision_builder, risk_analyzer, field_diagnostics as FD
 from ..decision import formulas as F
 from ..models.statistical import baseline
 from ..oos_evaluation import aggregation_service as oos_agg
@@ -23,6 +23,8 @@ from . import core, execution, portfolio
 
 TRACK = "HISTORICAL_REPLAY_OOS"
 CALCULATION_VERSION = "hist_replay_path_mae_v1"
+SAMPLE_DATE_CONTRACT_VERSION = "hist_sample_date_contract_v2"
+DECISION_DIAGNOSTICS_VERSION = "hist_decision_diagnostics_v3"
 CALIBRATION_VERSION = "uncalibrated_historical_replay_v1"
 MC_FEATURE_VERSION = "mc_ohlc_bootstrap_causal_v1"
 NAIVE_FEATURE_VERSION = "naive_last_close_v1"
@@ -108,6 +110,7 @@ def enrich_samples(samples: list[dict], df, mc_sims: int) -> list[dict]:
         s["pit_qualification"] = "HISTORICAL_BAR_CLOSE_REPLAY_NOT_ARCHIVED_STRICT_PIT"
         s["mae_calculation_version"] = CALCULATION_VERSION
         s["calculation_version"] = CALCULATION_VERSION
+        s["date_contract_version"] = SAMPLE_DATE_CONTRACT_VERSION
 
         if model == "statistical_mc":
             s["feature_version"] = MC_FEATURE_VERSION
@@ -240,7 +243,11 @@ def _hpred(s: dict, stats: dict) -> dict:
 
 def decide_sample(s: dict, stats: dict, quantile: str, capital: float,
                   risk_params: dict | None = None) -> dict:
-    """Run the production risk -> buy -> sell builders for one replay sample."""
+    """Run production risk -> buy -> sell builders for one replay sample.
+
+    Only diagnostic metadata is added here. Prices, shares, costs and P&L are
+    still produced exclusively by risk_analyzer/decision_builder/formulas.
+    """
     rp = dict(RESEARCH_RISK_PARAMS)
     if risk_params:
         rp.update(risk_params)
@@ -248,11 +255,43 @@ def decide_sample(s: dict, stats: dict, quantile: str, capital: float,
         rp["mae_quantile"] = quantile
     hpred = _hpred(s, stats)
     risk = risk_analyzer.analyze(hpred, rp, require_provenance=False)
+    h = int(s["horizon"])
+    # label_date is the core prediction target for this horizon. Accept it as
+    # a compatibility fallback for pre-contract caches, but never overwrite a
+    # conflicting explicit planned_exit_date.
+    target = s.get("prediction_target_date") or s.get("label_date")
+    planned = s.get("planned_exit_date")
+    if h >= 2 and not planned:
+        planned = target
+    earliest = s.get("earliest_exit_date")
+    holding_horizon = s.get("holding_horizon")
+    if holding_horizon is None and h >= 2:
+        holding_horizon = h - 1
+    date_match = bool(h >= 2 and target and planned and str(target) == str(planned))
+    contract = {
+        "prediction_date": s.get("prediction_date"),
+        "entry_date": s.get("execution_date"),
+        "entry_date_planned": s.get("execution_date"),
+        "earliest_exit_date": earliest,
+        "prediction_target_date": target,
+        "planned_exit_date": planned,
+        "prediction_horizon": h,
+        "holding_horizon": holding_horizon,
+        "tradable": bool(h >= 2 and target and planned and date_match),
+        "date_match": date_match,
+        "target_source": "prediction_target_date" if s.get("prediction_target_date") else "label_date_legacy",
+        "rule": "T 日预测；T+1 入场；最早 T+2 卖出；退出分布须与预测目标日一致",
+    }
+    oos_ctx = {
+        "status": "HISTORICAL_REPLAY_ONLY", "sample_count": 0,
+        "historical_replay_sample_count": stats.get("sample_count"),
+        "note": "历史 replay MAE 不是生产前向 OOS 样本",
+    }
     out = {
         "sample_id": s["sample_id"], "code": s["code"],
         "prediction_date": s["prediction_date"], "label_date": s.get("label_date"),
-        "entry_date": s.get("execution_date"), "planned_exit_date": s.get("planned_exit_date"),
-        "horizon": int(s["horizon"]), "model": s["model"],
+        "entry_date": s.get("execution_date"), "planned_exit_date": planned,
+        "horizon": h, "model": s["model"],
         "model_version": s.get("model_version"), "feature_version": s.get("feature_version"),
         "artifact_id": s.get("artifact_id"), "calibration_version": s.get("calibration_version"),
         "risk_quantile": quantile, "evidence_track": TRACK,
@@ -274,16 +313,35 @@ def decide_sample(s: dict, stats: dict, quantile: str, capital: float,
         "p10_net_profit": None, "p50_net_profit": None, "p90_net_profit": None,
         "p10_risk_ok": None, "solver_status": None, "buy_reason": None,
         "cost_breakdown": None, "sell": None,
-        "prediction_horizon": s.get("prediction_horizon"),
-        "holding_horizon": s.get("holding_horizon"),
-        "prediction_target_date": s.get("prediction_target_date"),
+        "prediction_horizon": h,
+        "holding_horizon": holding_horizon,
+        "prediction_target_date": target,
         "entry_date_planned": s.get("execution_date"),
-        "earliest_exit_date": s.get("earliest_exit_date"),
-        "planned_exit_date": s.get("planned_exit_date"),
-        "tradable": s.get("tradable"),
+        "earliest_exit_date": earliest,
+        "tradable": contract["tradable"],
+        "date_match": date_match,
+        "date_contract": contract,
+        "approval_block_reason": None,
     }
+
+    def apply_diag(buy_obj, sell_obj, block_code=None):
+        diag = FD.diagnose_fields(
+            risk=risk, buy=buy_obj, sell=sell_obj or {}, horizon=h,
+            date_contract=contract, oos=oos_ctx,
+            calibration={"status": CALIBRATION_VERSION},
+            entry_validation=hpred.get("entry_validation") or {},
+            expected_distribution=bool(buy_obj.get("distribution_method")
+                                       and buy_obj.get("distribution_weights")),
+            entry_block_code=block_code)
+        out["field_status"] = diag["field_status"]
+        out["blocked_fields"] = diag["blocked_fields"]
+        return diag
+
     if risk.get("status") != "OK":
+        code = FD.risk_reason_code((risk.get("reasons") or [None])[0])
         out["buy_reason"] = "risk_evidence_insufficient"
+        out["approval_block_reason"] = code
+        apply_diag({}, {}, code)
         return out
 
     buy = decision_builder.build_buy(
@@ -292,6 +350,13 @@ def decide_sample(s: dict, stats: dict, quantile: str, capital: float,
         prev_close=float(s["current_close"]), board="main", is_st=False,
         base_time=s["prediction_date"],
     )
+    plan = buy.get("buy_price_plan") or {}
+    diagnostic_buy = {
+        **buy, **plan,
+        "reasonable_buy_low": buy.get("buy_low"),
+        "max_acceptable_buy_price": buy.get("buy_high"),
+    }
+    trace = buy.get("solve_trace") or {}
     out.update({
         "buy_feasible": bool(buy.get("feasible")),
         "decision_status": buy.get("decision_status"),
@@ -310,6 +375,15 @@ def decide_sample(s: dict, stats: dict, quantile: str, capital: float,
         "solver_status": buy.get("solver_status"),
         "buy_reason": buy.get("reason"),
         "cost_breakdown": buy.get("cost_breakdown"),
+        "expected_net_return": buy.get("expected_net_return"),
+        "expected_net_profit": buy.get("expected_net_profit"),
+        "expected_basis": buy.get("expected_basis"),
+        "executable_reasons": buy.get("executable_reasons"),
+        "p10_risk": buy.get("p10_risk"),
+        "solve_trace_summary": {
+            k: trace.get(k) for k in
+            ("evaluated", "found", "verified", "rejection_counts", "last_rejection")
+        } if trace else None,
         "mae_risk_provenance": buy.get("mae_risk_provenance"),
     })
     approved = bool(
@@ -319,49 +393,119 @@ def decide_sample(s: dict, stats: dict, quantile: str, capital: float,
     )
     out["approved_for_simulation"] = approved
     if not approved:
+        if not buy.get("feasible") or buy.get("p10_risk_ok") is False:
+            block_code = FD.buy_failure_code(buy)
+        else:
+            block_code = "BUY_CONSTRAINTS_NOT_SATISFIED"
+        out["approval_block_reason"] = block_code
+        apply_diag(diagnostic_buy, {}, block_code)
         return out
 
-    # P0-02：卖出情景必须使用与计划退出日一致的同一条预测分布，禁止仅改 target_date 沿用不匹配分布。
-    # 卖出情景（build_sell）总是构建，便于审计；是否允许进入成交模拟由下方 tradable/date-match 门控制。
-    sell_hpred = hpred
     sell = decision_builder.build_sell(
-        float(buy["buy_high"]), sell_hpred, int(buy["order_shares"]),
-        F.TradingCostConfig(), buy.get("stop_ref"), trade_date=s["prediction_date"],
-    )
+        float(buy["buy_high"]), hpred, int(buy["order_shares"]),
+        F.TradingCostConfig(), buy.get("stop_ref"),
+        trade_date=s["prediction_date"], risk=risk, buy=buy,
+        date_contract=contract, oos=oos_ctx,
+        calibration={"status": CALIBRATION_VERSION})
     tranches = sell.get("exit_tranches")
     if isinstance(tranches, dict):
         tranches["evidence_track"] = TRACK
         tranches["recommended_shares"] = None
         tranches["quantity_status"] = "BLOCKED_NO_VALIDATED_SELL_RATIO"
         if tranches.get("status") == "BLOCKED":
-            tranches["reason"] = ("No validated sell-allocation ratio; historical replay does not "
-                                  "hardcode 50/50 or any other split. Actual backtest exits the whole "
-                                  "position by stop/T+1-compliant TP/time rule.")
+            tranches["reason"] = (
+                "No validated sell-allocation ratio; historical replay does not "
+                "hardcode 50/50 or any other split. Actual backtest exits the whole "
+                "position by stop/T+1-compliant TP/time rule.")
     out["sell"] = {
         "status": sell.get("status"),
+        "reasons": sell.get("reasons"),
         "stop_loss_price": sell.get("stop_loss_price"),
         "breakeven_sell_price": sell.get("breakeven_sell_price"),
         "preferred_sell_price": sell.get("preferred_sell_price"),
         "take_profit_1": sell.get("take_profit_1"),
         "take_profit_2": sell.get("take_profit_2"),
+        "take_profit_2_verified": sell.get("take_profit_2_verified"),
+        "tp2_validation_status": sell.get("tp2_validation_status"),
         "time_exit_date": sell.get("time_exit_date"),
         "scenario_pnl": sell.get("scenario_pnl"),
+        "net_profit_breakdown": sell.get("net_profit_breakdown"),
         "exit_tranches": sell.get("exit_tranches"),
         "risk_notes": sell.get("risk_notes"),
+        "field_status": sell.get("field_status"),
+        "blocked_fields": sell.get("blocked_fields"),
+        "date_contract": contract,
     }
-    # P0-02 交易(模拟)批准门：可交易周期(horizon>=2，满足 T+1) 且 计划退出日==预测目标日；
-    # 任一不满足 -> 只作情景展示，不进入成交模拟（禁止用不匹配分布当作该退出日的卖出预测）。
-    _tradable = bool(s.get("tradable", int(s["horizon"]) >= 2))
-    _date_match = ((not s.get("planned_exit_date"))
-                   or (str(s["planned_exit_date"]) == str(s.get("prediction_target_date"))))
-    if not _tradable:
-        out["approved_for_simulation"] = False
+
+    gate_code = None
+    if h == 1:
+        gate_code = "BLOCKED_HORIZON_T1"
         out["buy_reason"] = "t_plus_1_prediction_not_tradable_same_day_no_matching_exit_distribution"
-    elif not _date_match:
+    elif not date_match:
+        gate_code = "EXIT_DISTRIBUTION_MISMATCH"
+        out["buy_reason"] = (
+            "planned_exit(%s)!=prediction_target(%s):refuse_mismatched_exit_distribution"
+            % (planned, target))
+    if gate_code:
         out["approved_for_simulation"] = False
-        out["buy_reason"] = ("planned_exit(%s)!=prediction_target(%s):refuse_mismatched_exit_distribution"
-                             % (s.get("planned_exit_date"), s.get("prediction_target_date")))
+        out["approval_block_reason"] = gate_code
+        contract["tradable"] = False
+        contract["date_match"] = date_match
+        apply_diag(diagnostic_buy, out["sell"], None)
+        out["sell"]["field_status"] = out["field_status"]
+        out["sell"]["blocked_fields"] = {
+            k: v for k, v in out["blocked_fields"].items() if k.startswith("sell.")
+        }
+    else:
+        out["approval_block_reason"] = "APPROVED"
+        apply_diag(diagnostic_buy, out["sell"], None)
     return out
+
+
+def summarize_decision_diagnostics(decisions: list[dict]) -> dict:
+    """Aggregate exact decision gates and per-field reason codes for export."""
+    total = len(decisions)
+    risk_reasons = Counter()
+    approval = Counter()
+    by_model = defaultdict(Counter)
+    by_horizon = defaultdict(Counter)
+    by_risk_quantile = defaultdict(Counter)
+    field_reasons = defaultdict(Counter)
+    solver_rejections = Counter()
+    for d in decisions:
+        for reason in d.get("risk_reasons") or []:
+            risk_reasons[str(reason)] += 1
+        gate = str(d.get("approval_block_reason") or
+                   ("APPROVED" if d.get("approved_for_simulation") else "UNKNOWN"))
+        approval[gate] += 1
+        by_model[str(d.get("model"))][gate] += 1
+        by_horizon["T+%s" % d.get("horizon")][gate] += 1
+        by_risk_quantile[str(d.get("risk_quantile"))][gate] += 1
+        for path, item in (d.get("blocked_fields") or {}).items():
+            field_reasons[path][str(item.get("reason_code") or "UNKNOWN")] += 1
+        if not d.get("buy_feasible"):
+            counts = ((d.get("solve_trace_summary") or {}).get("rejection_counts") or {})
+            for reason, count in counts.items():
+                solver_rejections[str(reason)] += int(count)
+    return {
+        "decision_count": total,
+        "unique_sample_count": len({d.get("sample_id") for d in decisions}),
+        "approved_count": sum(1 for d in decisions if d.get("approved_for_simulation")),
+        "risk_status_counts": dict(Counter(str(d.get("risk_status")) for d in decisions)),
+        "buy_feasible_counts": dict(Counter(str(d.get("buy_feasible")) for d in decisions)),
+        "approval_block_counts": dict(approval.most_common()),
+        "by_model": {k: dict(v.most_common()) for k, v in sorted(by_model.items())},
+        "by_horizon": {k: dict(v.most_common()) for k, v in sorted(by_horizon.items())},
+        "by_risk_quantile": {k: dict(v.most_common()) for k, v in sorted(by_risk_quantile.items())},
+        "risk_reason_counts": dict(risk_reasons.most_common()),
+        "blocked_field_reason_counts": {
+            path: dict(counts.most_common())
+            for path, counts in sorted(field_reasons.items())
+        },
+        "infeasible_solver_rejection_counts": dict(solver_rejections.most_common()),
+        "semantics": ("approval_block_counts identifies the first terminal gate; "
+                      "a decision may also have independent lower-bound/TP2/ratio blockers"),
+    }
 
 
 def _cost_totals(trades: list[dict], cfg) -> dict:
@@ -722,5 +866,6 @@ def run_code_samples(code: str, df, samples: list[dict], evaluation_start: str,
         "warmup_sample_count": len(warmup),
         "decisions": decisions,
         "risk_groups": summarize_risk_groups(eval_samples),
+        "decision_diagnostics": summarize_decision_diagnostics(decisions),
         "strategies": strategies,
     }

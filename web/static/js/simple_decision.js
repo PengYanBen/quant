@@ -63,7 +63,31 @@
     t_plus_1_prediction_not_tradable_same_day_no_matching_exit_distribution:"T+1 预测缺少满足 A股 T+1 与退出日对齐条件的可交易分布。",
     planned_exit_target_mismatch:"计划退出日与预测目标日不一致，已拒绝使用不匹配分布。"
   };
-  function reasonText(code) { return REASON_CN[code] || code || "未提供具体原因"; }
+  function reasonText(code) {
+    if(!code) return "未提供具体原因";
+    if(REASON_CN[code]) return REASON_CN[code];
+    if(String(code).startsWith("planned_exit(")) return "计划退出日与预测目标日不一致，已拒绝借用不匹配的预测分布。";
+    return String(code);
+  }
+  function fieldDiag(hd,path) {
+    return ((hd&&hd.field_status)||{})[path] || null;
+  }
+  function fieldMetric(hd,path,key,value,opt) {
+    opt=Object.assign({},opt||{});
+    const d=fieldDiag(hd,path);
+    if(d) {
+      if(d.value_visible_simple===false && ["BLOCKED","INSUFFICIENT_EVIDENCE","NOT_AVAILABLE"].includes(d.status)) value=null;
+      if(value===null||value===undefined||value==="") opt.missing=statusText(d.status||"NOT_AVAILABLE");
+      if(d.message_zh) opt.note=d.message_zh;
+      opt.reasonCode=d.reason_code;
+    }
+    return metric(key,value,opt);
+  }
+  function blockerEvidence(d) {
+    if(!d) return "";
+    const req=(d.required_evidence||[]).join("；");
+    return req ? " 解除条件："+req : "";
+  }
   async function getJSON(url) {
     const r=await fetch(url,{credentials:"same-origin"});
     let j; try { j=await r.json(); } catch(e) { throw new Error("服务返回非 JSON（HTTP "+r.status+"）"); }
@@ -164,8 +188,13 @@
     const buy=hd.buy||{}, sell=hd.sell||{}, risk=hd.risk||{};
     const rawStatus=hd.status||o.decision_status||"NOT_AVAILABLE";
     let title,tone,explanation;
+    const exitDateDiag=fieldDiag(hd,"sell.time_exit_date");
+    const horizonBlocked=hd.tradable===false || (exitDateDiag&&exitDateDiag.reason_code==="BLOCKED_HORIZON_T1");
     if(!hd.quantiles) {
       title="数据不足，暂不提供交易计划"; tone="err"; explanation=hd.reason||"该周期没有有效预测分布或决策结果。";
+    } else if(horizonBlocked) {
+      title="周期不匹配：暂不形成可执行卖出计划"; tone="err";
+      explanation=(exitDateDiag&&exitDateDiag.message_zh)||"A股 T+1 买入后不能当日卖出；当前预测没有匹配的最早可卖日退出分布。";
     } else if(["INSUFFICIENT_EVIDENCE","BLOCKED","NO_VALID_MODEL_DECISION","NO_PREDICTION"].includes(rawStatus) || (buy.feasible===false && rawStatus!=="ESTIMATE_ONLY")) {
       title=rawStatus==="INSUFFICIENT_EVIDENCE"?"数据不足，暂不买入":"不建议买入 / 等待"; tone="err";
       explanation=reasonText(buy.reason||hd.reason||o.decision_status);
@@ -181,10 +210,15 @@
     $("uxDecisionHero").innerHTML='<div class="ux-hero-top"><div>'+
       '<div class="ux-hero-meta">'+pill((p.symbol||"")+" · "+(p.name||""),"info")+
       pill(p.base_date?"基准日 "+p.base_date:"最新行情",p.historical_as_of?"warn":"")+
-      pill(state.horizon+" · 目标 "+(hd.target_date||"日期未提供"),"")+
+      pill(state.horizon+" · 预测目标 "+(hd.prediction_target_date||hd.target_date||"日期未提供"),"")+
+      pill("计划入场 "+(hd.entry_date_planned||"日期未提供"),"info")+
+      pill("最早可卖 "+(hd.earliest_exit_date||"日期未提供"),"info")+
       pill(statusText(q.price_class||"NOT_AVAILABLE"),q.price_class==="HISTORICAL_QFQ_CLOSE"?"warn":"")+'</div>'+
       '<h2>'+esc(title)+'</h2><p>'+esc(explanation)+'</p>'+
-      '<p><strong>后端原因码：</strong>'+esc(reason||"未提供")+'　'+source("horizons."+state.horizon+".buy.reason")+'</p>'+
+      '<details class="ux-tech-reason"><summary>技术原因、字段状态与所需证据</summary>'+
+      '<p><strong>决策说明：</strong>'+esc(reasonText(reason))+'</p>'+
+      (exitDateDiag?'<p>'+esc(blockerEvidence(exitDateDiag))+'</p>':'')+
+      '<code>'+esc(reason||"未提供原因码")+'</code>　'+source("horizons."+state.horizon+".blocked_fields")+'</details>'+
       '<div class="ux-hero-meta">'+pill("决策状态："+statusText(rawStatus),tone)+
       pill("验证等级："+statusText(p.verification_grade||ev.grade),p.verification_grade==="VERIFIED_OOS"?"ok":"warn")+
       pill("OOS："+statusText(ev.oos_status),"warn")+pill("成本："+statusText(ev.cost_status),"")+
@@ -197,33 +231,32 @@
     const p50cost=((sell.net_profit_breakdown||{}).p50)||{};
     const hzPath="horizons."+state.horizon;
     $("uxBuyCard").innerHTML='<div class="ux-plan-head"><h3>买入计划</h3><span>后端约束求解</span></div><div class="ux-metrics">'+
-      metric("buy_low",buy.reasonable_buy_low,{label:"买入价下限",format:v=>"¥"+price(v),missing:"BLOCKED · 未验证",note:buy.reason?reasonText(buy.reason):"缺少已验证入场价值模型",source:hzPath+".buy.reasonable_buy_low"})+
-      metric("buy_high",buy.max_acceptable_buy_price,{label:"最高可接受买价",format:v=>"¥"+price(v),source:hzPath+".buy.max_acceptable_buy_price"})+
-      metric("buy_high",buy.reasonable_buy_high,{label:"估算买入参考价",format:v=>"¥"+price(v),source:hzPath+".buy.reasonable_buy_high"})+
-      metric("order_shares",buy.order_shares,{label:"建议买入股数",format:v=>integer(v)+" 股",source:hzPath+".buy.order_shares"})+
+      fieldMetric(hd,"buy.reasonable_buy_low","buy_low",buy.reasonable_buy_low,{label:"买入价下限",format:v=>"¥"+price(v),source:hzPath+".buy.reasonable_buy_low"})+
+      fieldMetric(hd,"buy.max_acceptable_buy_price","buy_high",buy.max_acceptable_buy_price,{label:"最高可接受买价",format:v=>"¥"+price(v),source:hzPath+".buy.max_acceptable_buy_price"})+
+      metric("buy_high",buy.reasonable_buy_high,{label:"估算买入参考价",format:v=>"¥"+price(v),note:"当前仅最高可接受价可计算；没有验证下限时不生成首选挂单价。",source:hzPath+".buy.reasonable_buy_high"})+
+      fieldMetric(hd,"buy.order_shares","order_shares",buy.order_shares,{label:"建议买入股数",format:v=>integer(v)+" 股",source:hzPath+".buy.order_shares"})+
       metric("horizon",o.capital,{label:"计划投入资金",format:v=>"¥"+money(v),source:"overview.capital"})+
       metric("fees",p50cost.buy_amount,{label:"P50 情景买入总支出",format:v=>"¥"+money(v),note:"含买入费用；不是资金上限",source:hzPath+".sell.net_profit_breakdown.p50.buy_amount"})+
       '</div>';
 
-    const tp2Verified=sell.take_profit_2_verified===true||sell.tp2_validation_status==="VERIFIED";
     const exitPlan=sell.exit_tranches||{};
-    const ratioVerified=exitPlan.status==="VERIFIED" && isNum(exitPlan.recommended_ratio);
-    const ratioMissing=ratioVerified?null:(exitPlan.status==="INSUFFICIENT_EVIDENCE"
-      ? "INSUFFICIENT_EVIDENCE · 卖出比例未验证" : "BLOCKED · 卖出比例未验证");
-    const ratioNote=ratioVerified?"仅展示后端已验证比例；仍不保证成交。":
-      (exitPlan.reason||"不默认 50/50；历史整仓退出仅是回测规则");
+    const ratioDiag=fieldDiag(hd,"sell.exit_tranches.recommended_ratio");
+    const ratioVerified=ratioDiag&&ratioDiag.status==="VERIFIED"&&isNum(exitPlan.recommended_ratio);
     $("uxSellCard").innerHTML='<div class="ux-plan-head"><h3>卖出计划</h3><span>止盈止损不保证成交</span></div><div class="ux-metrics">'+
-      metric("tp1",sell.take_profit_1,{label:"第一止盈价",format:v=>"¥"+price(v),note:"预测情景价，触达率未验证",source:hzPath+".sell.take_profit_1"})+
-      metric("tp2",tp2Verified?sell.take_profit_2:null,{label:"第二止盈价",missing:"BLOCKED · 未验证不展示",source:hzPath+".sell.take_profit_2"})+
-      metric("stop_loss",sell.stop_loss_price,{label:"止损价",format:v=>"¥"+price(v),note:"跳空/跌停时可能无法按此价卖出",source:hzPath+".sell.stop_loss_price"})+
-      metric("exit_date",sell.time_exit_date,{label:"计划退出日期",format:v=>esc(v),source:hzPath+".sell.time_exit_date"})+
-      metric("sell_ratio",ratioVerified?exitPlan.recommended_ratio:null,{label:"建议卖出股数 / 比例",missing:ratioMissing,
-        format:v=>pct(v),wide:true,note:ratioNote,source:hzPath+".sell.exit_tranches"})+
+      fieldMetric(hd,"sell.take_profit_1","tp1",sell.take_profit_1,{label:"第一止盈价",format:v=>"¥"+price(v),source:hzPath+".sell.take_profit_1"})+
+      fieldMetric(hd,"sell.take_profit_2","tp2",sell.take_profit_2,{label:"第二止盈价",format:v=>"¥"+price(v),source:hzPath+".sell.take_profit_2"})+
+      fieldMetric(hd,"sell.stop_loss_price","stop_loss",sell.stop_loss_price,{label:"止损价",format:v=>"¥"+price(v),source:hzPath+".sell.stop_loss_price"})+
+      fieldMetric(hd,"sell.time_exit_date","exit_date",sell.time_exit_date,{label:"计划退出日期",format:v=>esc(v),source:hzPath+".sell.time_exit_date"})+
+      fieldMetric(hd,"sell.exit_tranches.recommended_ratio","sell_ratio",ratioVerified?exitPlan.recommended_ratio:null,{
+        label:"建议卖出股数 / 比例",format:v=>pct(v),wide:true,
+        note:ratioVerified?"仅展示后端已验证比例；仍不保证成交。":"不默认 50/50；历史整仓退出只是回测规则。",
+        source:hzPath+".sell.exit_tranches"})+
       '</div>';
 
     $("uxReturnCard").innerHTML='<div class="ux-plan-head"><h3>预计收益与风险</h3><span class="ux-pill warn">ESTIMATED</span></div><div class="ux-metrics">'+
-      metric("expected_pnl",p50pnl.net_pnl,{label:"P50 预计净利润",format:v=>signed(v,x=>"¥"+money(x)),valueClass:cls(p50pnl.net_pnl),source:hzPath+".sell.scenario_pnl.p50.net_pnl"})+
-      metric("net_return",p50pnl.net_return,{label:"P50 预计净收益率",format:v=>signed(v,x=>pct(x)),valueClass:cls(p50pnl.net_return),source:hzPath+".sell.scenario_pnl.p50.net_return"})+
+      fieldMetric(hd,"sell.scenario_pnl","expected_pnl",p50pnl.net_pnl,{label:"P50 中性情景净利润（非期望）",format:v=>signed(v,x=>"¥"+money(x)),valueClass:cls(p50pnl.net_pnl),source:hzPath+".sell.scenario_pnl.p50.net_pnl"})+
+      fieldMetric(hd,"sell.scenario_pnl","net_return",p50pnl.net_return,{label:"P50 中性情景净收益率（非期望）",format:v=>signed(v,x=>pct(x)),valueClass:cls(p50pnl.net_return),source:hzPath+".sell.scenario_pnl.p50.net_return"})+
+      fieldMetric(hd,"buy.expected_net_return","expected_return",buy.expected_net_return,{label:"概率加权期望净收益率",format:v=>signed(v,x=>pct(x)),source:hzPath+".buy.expected_net_return"})+
       metric("fees",p50cost.total_cost,{label:"P50 交易成本合计",format:v=>"¥"+money(v),note:"佣金、印花税、过户费、滑点等；以明细为准",source:hzPath+".sell.net_profit_breakdown.p50.total_cost"})+
       metric("stop_loss",buy.loss_amt,{label:"止损参考亏损额",format:v=>"¥"+money(v),valueClass:"neg",source:hzPath+".buy.loss_amt"})+
       metric("mae",risk.risk_reward_ratio,{label:"风险收益比",format:v=>Number(v).toFixed(3),note:"后端风险模型输出，不是盈利概率",source:hzPath+".risk.risk_reward_ratio"})+
@@ -238,12 +271,14 @@
     const defs=[{key:"p10",name:"悲观情景",ref:"P10",term:"p10"},
       {key:"p50",name:"中性情景",ref:"P50",term:"p50"},{key:"p90",name:"乐观情景",ref:"P90",term:"p90"}];
     const hzPath="horizons."+state.horizon;
+    const pnlDiag=fieldDiag(hd,"sell.scenario_pnl");
+    const hidePnl=pnlDiag&&pnlDiag.value_visible_simple===false&&["BLOCKED","INSUFFICIENT_EVIDENCE"].includes(pnlDiag.status);
     const cards=defs.map(d=>{
-      const x=pnl[d.key]||{};
+      const x=hidePnl?{}:(pnl[d.key]||{});
       return '<div class="ux-scenario"><div class="name">'+term(d.term,d.name+" · "+d.ref)+'</div>'+
-        '<div class="price">'+(isNum(x.terminal_price)?"¥"+price(x.terminal_price):"NOT_AVAILABLE")+'</div>'+
-        '<div class="pnl '+cls(x.net_pnl)+'">'+(isNum(x.net_pnl)?signed(x.net_pnl,v=>"¥"+money(v)):"BLOCKED")+'</div>'+
-        '<div class="ret">'+(isNum(x.net_return)?signed(x.net_return,v=>pct(v)):"收益率未提供")+'</div>'+
+        '<div class="price">'+(hidePnl?"已阻断":(isNum(x.terminal_price)?"¥"+price(x.terminal_price):"暂无数据"))+'</div>'+
+        '<div class="pnl '+cls(x.net_pnl)+'">'+(hidePnl?"不展示":(isNum(x.net_pnl)?signed(x.net_pnl,v=>"¥"+money(v)):"无法计算"))+'</div>'+
+        '<div class="ret">'+(hidePnl?"周期或上游条件不满足":(isNum(x.net_return)?signed(x.net_return,v=>pct(x.net_return)):"收益率未提供"))+'</div>'+
         source(hzPath+".sell.scenario_pnl."+d.key)+'</div>';
     }).join("");
     const feeItems=[["买入佣金",costs.commission_buy],["卖出佣金",costs.commission_sell],
@@ -385,24 +420,63 @@
   }
   function wfStat(termKey,label,value,opt) {
     opt=opt||{};
-    let display=(value!=null||opt.zeroOkay)?(opt.format?opt.format(value):esc(value)):"NOT_AVAILABLE";
-    if(value==null&&opt.zeroOkay&&!opt.format) display="0";
+    let display=opt.display!=null?opt.display:((value!=null||opt.zeroOkay)?(opt.format?opt.format(value):esc(value)):"NOT_AVAILABLE");
+    if(opt.display==null&&value==null&&opt.zeroOkay&&!opt.format) display="0";
     return '<div class="ux-stat"><div class="k">'+term(termKey,label)+'</div><div class="v '+esc(opt.cls||"")+'">'+display+'</div>'+
       (opt.source?source(opt.source,"wf"):"")+'</div>';
+  }
+  const WF_BLOCK_CN={
+    APPROVED:"通过买入与日期门控",
+    BLOCKED_HORIZON_T1:"T+1 买入后不可当日卖出，且无匹配退出分布",
+    EXIT_DISTRIBUTION_MISMATCH:"计划退出日与预测目标日不匹配",
+    RISK_EVIDENCE_INSUFFICIENT:"风险证据不足",
+    MAE_SAMPLE_INSUFFICIENT:"MAE 分位样本不足",
+    MAE_EVIDENCE_MISSING:"MAE 证据缺失",
+    MAE_VERSION_INCONSISTENT:"MAE 计算版本不一致",
+    BUY_CONSTRAINTS_NOT_SATISFIED:"买入约束无可行解",
+    P10_RISK_LIMIT_FAILED:"P10 悲观情景超过亏损上限",
+    UNKNOWN:"旧导出缺少结构化阻断原因"
+  };
+  function renderWfBlockers(p) {
+    const el=$("uxWfBlockers"); if(!el) return;
+    const all=(state.wf&&state.wf.decision_diagnostics)||{};
+    const gates=((all.by_horizon)||{})[p.horizon]||{};
+    const entries=Object.entries(gates);
+    if(!entries.length) { el.innerHTML=""; return; }
+    const labels=entries.map(([code,count])=>"<span>"+esc(WF_BLOCK_CN[code]||reasonText(code))+"：<b>"+integer(count)+"</b></span>").join("");
+    el.innerHTML='<details class="ux-blocker-details"><summary>该周期决策为什么批准 / 阻断（'+esc(p.model)+'）</summary>'+
+      '<div class="ux-blocker-counts">'+labels+'</div>'+
+      '<p class="detail">计数按风险口径展开；同一样本的 mean/p50/p75/p90/p95 是不同决策记录。买入下限、TP2 和分批比例还有各自独立的证据状态，不以这里的批准数代替。</p>'+
+      '<pre>'+esc(JSON.stringify({selected_horizon:p.horizon,approval_block_counts:gates,risk_reason_counts:all.risk_reason_counts||{},blocked_field_reason_counts:all.blocked_field_reason_counts||{}},null,2))+'</pre></details>';
   }
   function renderWalkforward() {
     const wf=state.wf,key=state.wfKey; if(!wf||!key) return;
     const detail=(wf.trade_details||{})[key]||{}, m=detail.metrics||(wf.strategies||{})[key]||{}, p=parseKey(key);
+    const closedCount=m.closed_trade_count||0;
+    const noEntries=!m.n_entries;
+    const noClosed=!closedCount;
+    const performanceStatus=m.trading_performance_status;
+    const fillDisplay=isNum(m.fill_rate_of_approved_decisions)?pct(m.fill_rate_of_approved_decisions):
+      ((m.approved_decision_count||0)===0?"无批准信号":"无成交，无法计算");
+    const winDisplay=noClosed?"无已平仓，无法评价":pct(m.win_rate);
+    const pnlDisplay=performanceStatus==="EVALUATED"
+      ? signed(m.evaluated_net_pnl,v=>"¥"+money(v))
+      : (noEntries?"无成交，收益无法评价":"无已平仓，已实现收益无法评价");
+    const ddDisplay=noEntries?"无成交，无法评价":
+      (isNum(m.evaluated_max_drawdown)?"¥"+money(m.evaluated_max_drawdown):"暂无评价");
+    const ddPctDisplay=noEntries?"无成交，无法评价":
+      (isNum(m.evaluated_max_drawdown_pct)?pct(m.evaluated_max_drawdown_pct):"暂无评价");
     $("uxWfSummary").innerHTML=
-      wfStat("actual_trade","已平仓交易数",m.n_trades,{format:v=>integer(v)+" 笔",source:"strategies."+key+".n_trades",zeroOkay:true})+
+      wfStat("actual_trade","已平仓交易数",m.closed_trade_count,{format:v=>integer(v)+" 笔",source:"trade_details."+key+".metrics.closed_trade_count",zeroOkay:true})+
       wfStat("fill_rate","成交（含期末持仓）",m.n_entries,{format:v=>integer(v)+" 笔",source:"strategies."+key+".n_entries",zeroOkay:true})+
       wfStat("fill_rate","未成交批准信号",m.unfilled_approved_count,{format:v=>integer(v)+" 个",source:"trade_details."+key+".metrics.unfilled_approved_count",zeroOkay:true})+
-      wfStat("fill_rate","批准信号成交率",m.fill_rate_of_approved_decisions,{format:v=>pct(v),source:"strategies."+key+".fill_rate_of_approved_decisions"})+
-      wfStat("win_rate","盈利 / 亏损笔数",[m.winning_trade_count,m.losing_trade_count],{format:v=>(v[0]==null?"NA":v[0])+" / "+(v[1]==null?"NA":v[1]),source:"trade_details."+key+".metrics"})+
-      wfStat("win_rate","胜率（仅已平仓）",m.win_rate,{format:v=>pct(v),source:"strategies."+key+".win_rate"})+
-      wfStat("net_pnl","累计已实现净盈亏",m.total_realized_pnl,{format:v=>signed(v,x=>"¥"+money(x)),cls:cls(m.total_realized_pnl),source:"strategies."+key+".total_realized_pnl",zeroOkay:true})+
-      wfStat("max_drawdown","最大回撤金额",m.max_drawdown,{format:v=>"¥"+money(v),cls:"neg",source:"strategies."+key+".max_drawdown",zeroOkay:true})+
-      wfStat("max_drawdown","最大回撤比例",m.max_drawdown_pct,{format:v=>pct(v),cls:"neg",source:"strategies."+key+".max_drawdown_pct",zeroOkay:true});
+      wfStat("fill_rate","批准信号成交率",null,{display:fillDisplay,source:"strategies."+key+".fill_rate_of_approved_decisions"})+
+      wfStat("win_rate","盈利 / 亏损笔数",null,{display:noClosed?"无已平仓":(m.winning_trade_count+" / "+m.losing_trade_count),source:"trade_details."+key+".metrics"})+
+      wfStat("win_rate","胜率（仅已平仓）",null,{display:winDisplay,source:"strategies."+key+".win_rate"})+
+      wfStat("net_pnl","累计已实现净盈亏",null,{display:pnlDisplay,cls:cls(m.evaluated_net_pnl),source:"strategies."+key+".total_realized_pnl"})+
+      wfStat("max_drawdown","最大回撤金额",null,{display:ddDisplay,cls:"neg",source:"strategies."+key+".max_drawdown"})+
+      wfStat("max_drawdown","最大回撤比例",null,{display:ddPctDisplay,cls:"neg",source:"strategies."+key+".max_drawdown_pct"});
+    renderWfBlockers(p);
     const acc=((wf.accuracy||{})[(p.model+"|"+p.horizon)])||{}, close=acc.close||{};
     const coverage=((acc.target_intervals||{}).close||{});
     $("uxWfAccuracy").innerHTML=
@@ -524,11 +598,23 @@
   function openSource(path,scope) {
     let value;
     try { value=resolvePath(scope==="wf"?state.wf:state.payload,path); } catch(e) { value=undefined; }
+    let diag=null;
+    if(scope!=="wf" && path.startsWith("horizons.")) {
+      const hd=selectedHD();
+      const prefix="horizons."+state.horizon+".";
+      const fieldPath=path.startsWith(prefix)?path.slice(prefix.length):"";
+      const statuses=(hd&&hd.field_status)||{};
+      const exact=statuses[fieldPath];
+      const parent=Object.keys(statuses).filter(k=>fieldPath.startsWith(k+".")).sort((a,b)=>b.length-a.length)[0];
+      diag=exact||statuses[parent]||null;
+    }
     const endpoint=scope==="wf"?"/api/prediction/walkforward/report":"/api/prediction/decision/center";
     openModal("数字来源与解释",'<p class="plain">该数值由后端字段直接提供，浏览器未重新计算。</p>'+
       '<div class="ux-source-path">GET '+esc(endpoint)+'<br>'+esc(path)+'</div>'+
-      '<pre>'+esc(JSON.stringify(value===undefined?{status:"NOT_AVAILABLE"}:value,null,2))+'</pre>'+
-      '<p class="detail">若字段为 null，普通模式显示 BLOCKED / NOT_AVAILABLE，而不是填入默认数字。原始输入、公式和 trace 可在专业分析模式查看。</p>');
+      (diag?'<h4>字段状态与缺失原因</h4><p class="plain">'+esc(diag.message_zh||"")+'</p>'+
+        '<p class="detail">'+esc(blockerEvidence(diag))+'</p><pre>'+esc(JSON.stringify(diag,null,2))+'</pre>':"")+
+      '<h4>后端实际值</h4><pre>'+esc(JSON.stringify(value===undefined?{status:"NOT_AVAILABLE"}:value,null,2))+'</pre>'+
+      '<p class="detail">若字段为 null，普通模式显示阻断/证据不足，而不是填入默认数字。原始输入、公式和 trace 可在专业分析模式查看。</p>');
   }
   function openModal(title,body) { $("uxModalTitle").textContent=title; $("uxModalBody").innerHTML=body; $("uxModal").hidden=false; }
   function renderGlossaryList() {

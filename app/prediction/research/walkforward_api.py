@@ -80,6 +80,7 @@ def report(code: str = Query(..., min_length=6, max_length=6), strategy: str | N
         "accuracy_date_alignment": found.get("accuracy_date_alignment"),
         "validation_series": found.get("validation_series") or {},
         "strategies": found.get("strategies") or {},
+        "decision_diagnostics": found.get("decision_diagnostics") or {},
         "trade_details": selected if strategy else details,
         "leakage_checks": found.get("leakage_checks"),
         "research_limitations": found.get("research_limitations"),

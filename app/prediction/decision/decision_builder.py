@@ -12,6 +12,7 @@ Section 3 买卖价格拆分（本增量重点）：
 from __future__ import annotations
 
 from . import formulas as F
+from . import field_diagnostics as FD
 from .schemas import (DECISION_OK, DECISION_NA, DECISION_BLOCKED, DECISION_INSUFFICIENT, FORMULA_VERSION)
 
 
@@ -103,7 +104,7 @@ def _net_profit_breakdown(buy_price, sell_price, shares, cost_cfg):
     }
 
 
-def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
+def _build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
               market_rule_evidence, capital=None, shares=None, board=None, is_st=False,
               prev_close=None, base_time=None):
     rp = risk_params or {}
@@ -214,7 +215,49 @@ def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
     return r
 
 
-def build_sell(buy_price, hpred, shares, cost_cfg, stop_ref, trade_date=None):
+def build_buy(current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
+              market_rule_evidence, capital=None, shares=None, board=None, is_st=False,
+              prev_close=None, base_time=None):
+    """Run the unchanged solver and attach per-field evidence diagnostics."""
+    result = _build_buy(
+        current_price, hpred, risk, risk_params, cost_cfg, cost_evidence,
+        market_rule_evidence, capital=capital, shares=shares, board=board, is_st=is_st,
+        prev_close=prev_close, base_time=base_time)
+    plan = result.get("buy_price_plan") or {}
+    # Aliases are read only by diagnostics/API projection; solver values stay intact.
+    diagnostic_buy = {
+        **result,
+        "reasonable_buy_low": result.get("buy_low"),
+        "reasonable_buy_high": plan.get("reasonable_buy_high"),
+        "preferred_entry_price": plan.get("preferred_entry_price"),
+        "max_acceptable_buy_price": result.get("buy_high"),
+    }
+    contract = hpred.get("date_contract") or {
+        "entry_date": hpred.get("entry_date_planned"),
+        "earliest_exit_date": hpred.get("earliest_exit_date"),
+        "prediction_target_date": hpred.get("target_date"),
+        "planned_exit_date": hpred.get("planned_exit_date"),
+        "holding_horizon": hpred.get("holding_horizon"),
+        "tradable": hpred.get("tradable"),
+        "date_match": hpred.get("date_match"),
+    }
+    diag = FD.diagnose_fields(
+        risk=risk, buy=diagnostic_buy, sell={}, horizon=hpred.get("horizon"),
+        date_contract=contract, oos=hpred.get("oos_provenance") or {},
+        calibration={"status": hpred.get("calibration_status")},
+        entry_validation=hpred.get("entry_validation") or {},
+        expected_distribution=bool(result.get("distribution_method")
+                                   and result.get("distribution_weights")))
+    result["field_status"] = diag["field_status"]
+    result["blocked_fields"] = {
+        k: v for k, v in diag["blocked_fields"].items() if k.startswith("buy.")
+    }
+    result["date_contract"] = contract
+    return result
+
+
+def build_sell(buy_price, hpred, shares, cost_cfg, stop_ref, trade_date=None,
+               risk=None, buy=None, date_contract=None, oos=None, calibration=None):
     plan = F.build_exit_plan(
         buy_price,
         {"p50": hpred.get("p50"), "p75": hpred.get("p75"), "p90": hpred.get("p90")},
@@ -269,6 +312,33 @@ def build_sell(buy_price, hpred, shares, cost_cfg, stop_ref, trade_date=None):
     except Exception as _e:
         plan["exit_tranches"] = {"status": "error",
                                   "reason": "%s:%s" % (type(_e).__name__, str(_e)[:160])}
+    plan["take_profit_2_verified"] = bool(
+        hpred.get("take_profit_2_validation_status") == "VERIFIED")
+    plan["tp2_validation_status"] = (
+        hpred.get("take_profit_2_validation_status") or "BLOCKED")
+    contract = date_contract or hpred.get("date_contract") or {}
+    buy_plan = (buy or {}).get("buy_price_plan") or {}
+    diagnostic_buy = {
+        **(buy or {}),
+        "reasonable_buy_low": (buy or {}).get("buy_low", buy_plan.get("reasonable_buy_low")),
+        "preferred_entry_price": buy_plan.get("preferred_entry_price"),
+        "max_acceptable_buy_price": (buy or {}).get("buy_high", buy_plan.get("max_acceptable_buy_price")),
+    }
+    entry_block = None
+    if (buy or {}).get("p10_risk_ok") is False or (buy or {}).get("decision_status") in (
+            "NA", "BLOCKED", "INSUFFICIENT_EVIDENCE"):
+        entry_block = FD.buy_failure_code(buy)
+    diag = FD.diagnose_fields(
+        risk=risk or {}, buy=diagnostic_buy, sell=plan, horizon=hpred.get("horizon"),
+        date_contract=contract, oos=oos or hpred.get("oos_provenance") or {},
+        calibration=calibration or {"status": hpred.get("calibration_status")},
+        entry_validation=hpred.get("entry_validation") or {},
+        expected_distribution=bool((buy or {}).get("distribution_method")
+                                   and (buy or {}).get("distribution_weights")),
+        entry_block_code=entry_block)
+    plan["field_status"] = diag["field_status"]
+    plan["blocked_fields"] = diag["blocked_fields"]
+    plan["date_contract"] = contract
     return plan
 
 
