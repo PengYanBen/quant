@@ -238,3 +238,24 @@ LOG_LEVEL=INFO
 - 模式 A「当前模型回看」= 非严格历史回测；模式 B「严格历史模拟」= 仅用基准日之前已成熟样本（价格类）。
 - 文档：`docs/multi_horizon_pre_implementation_audit.md`、`docs/MULTI_HORIZON_ARCHITECTURE.md`、`docs/HISTORICAL_PREDICTION_MODES.md`、`docs/POINT_IN_TIME_DATA_POLICY.md`、`docs/MULTI_HORIZON_API.md`、`docs/MULTI_HORIZON_TEST_REPORT.md`、`docs/MULTI_HORIZON_MIGRATION.md`、`docs/MULTI_HORIZON_IMPLEMENTATION_REPORT.md`。
 - 启用：`.env` 设 `PREDICTION_ENABLED=1` 后重启，访问 `/prediction` 页「多周期预测」卡片。
+
+### 历史 OOS 回测与本地 CSV 预测（2026-12-28）
+
+新增独立的研究型 walk-forward 回放：`statistical_mc / naive / LightGBM` 按时间生成样本，MAE 风险分位只使用当时已成熟且同制品的历史标签，并复用正式买入约束、T+1 次日开盘成交、成本和共用现金组合模拟。它**不写入生产预测事件或 Forward OOS**，也不会自动更新模型。
+
+完整参数、输出字段和本次结果解读见 **[历史 OOS 回测与历史数据预测指南](docs/historical_oos/README.md)**。最快开始：
+
+```powershell
+# 回测：只跑 MC + naive，结果写入 docs/historical_oos/600000_summary.json
+.\.venv\Scripts\python.exe scripts\run_historical_oos_replay.py `
+  --codes 600000 --warmup-prediction-start 2024-10-01 `
+  --evaluation-start 2025-01-01 --horizons 1 2 3 --skip-lgbm `
+  --docs-output docs\historical_oos\600000_summary.json
+
+# 用导出的 qfq.csv 做截至 2026-12-24 的 T+1 离线预测（自动截断未来行）
+.\.venv\Scripts\python.exe scripts\predict_from_history.py `
+  --csv data\research\historical_oos\hist_oos_20261227T125748Z\600000\qfq.csv `
+  --code 600000 --as-of 2026-12-24 --horizon 1
+```
+
+若要在网页/API 中模拟历史某日的多周期预测，使用 `POST /api/prediction/multi-horizon` 并传 `base_date` + `prediction_mode=strict_point_in_time`；不传 `base_date` 则预测最新行情。`current_model_replay` 可能包含基准日之后的信息，不能当作严格回测。当前 qfq 数据缺少历史数据版本快照，因此即便是 strict 模式也属于价格类历史时点模拟，而非完整 Archived Strict PIT。

@@ -78,7 +78,7 @@ def _mae_identity(recs, expected=None):
 
 
 def _mae_risk_stats(recs, identity=None):
-    """P0: real OOS path-MAE mean plus P75/P90/P95 risk quantiles.
+    """P0: real OOS path-MAE mean plus P50/P75/P90/P95 risk quantiles.
 
     Quantiles are null unless there are at least 20 MAE samples, every MAE row has one
     calculation_version, and the complete symbol/model/artifact/horizon identity is consistent.
@@ -99,7 +99,7 @@ def _mae_risk_stats(recs, identity=None):
         r.get("sample_date") not in (None, "") for r in mae_recs)
     reliable = (n >= MIN_SAMPLES_FOR_RISK_QUANTILE and version_consistent
                 and identity_consistent and sample_period_complete)
-    note = ("mean MAE and P75/P90/P95 risk MAE; quantiles are null when samples<%d, "
+    note = ("mean MAE and P50/P75/P90/P95 risk MAE; quantiles are null when samples<%d, "
             "calculation versions are missing/mixed, or model identity/artifact is inconsistent"
             % MIN_SAMPLES_FOR_RISK_QUANTILE)
     if any_missing_version and n > 0:
@@ -110,6 +110,7 @@ def _mae_risk_stats(recs, identity=None):
         note = "MAE 身份/制品不一致或缺失：风险分位置空 %s" % identity_issues
     return {
         "mean": _mean(vals),
+        "p50": (_percentile(vals, 50) if reliable else None),
         "p75": (_percentile(vals, 75) if reliable else None),
         "p90": (_percentile(vals, 90) if reliable else None),
         "p95": (_percentile(vals, 95) if reliable else None),
@@ -124,7 +125,7 @@ def _mae_risk_stats(recs, identity=None):
         "identity_consistent": identity_consistent,
         "quantile_reliable": reliable,
         "min_samples_for_quantile": MIN_SAMPLES_FOR_RISK_QUANTILE,
-        "quantile_mapping": {"p75": 75, "p90": 90, "p95": 95},
+        "quantile_mapping": {"p50": 50, "p75": 75, "p90": 90, "p95": 95},
         "source": "real_oos_eligible_path_mae",
         "note": note,
     }

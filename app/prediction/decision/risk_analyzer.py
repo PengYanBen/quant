@@ -69,14 +69,14 @@ def analyze(hpred: dict, risk_params: dict | None = None, require_provenance: bo
     horizon = hpred.get("horizon")
 
     # P0（本轮）：把真实 OOS MAE 风险分位真正接入止损/买入求解。
-    # 仅当 risk_params 显式指定 mae_quantile(p75/p90/p95) 时使用风险分位；否则沿用平均 MAE(legacy，标记非分位)。
+    # 仅当 risk_params 显式指定 mae_quantile(p50/p75/p90/p95) 时使用风险分位；否则沿用平均 MAE(legacy，标记非分位)。
     # 指定了分位但样本不足/计算版本不一致/分位缺失 → 不退回平均 MAE，而是 INSUFFICIENT（fail-closed）。
     _qre = hpred.get("mae_risk_stats")
     _q_req = rp.get("mae_quantile")
     _q = str(_q_req).strip().lower() if _q_req is not None else None
     mae_quantile_used = None
     mae_quantile_value = None
-    if _q in ("p75", "p90", "p95"):
+    if _q in ("p50", "p75", "p90", "p95"):
         if not isinstance(_qre, dict) or not _qre:
             reasons.append("mae_risk_quantile_unavailable")
             mae = None

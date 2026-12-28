@@ -30,7 +30,7 @@ docs/
 | 阶段 | 状态 | 主要任务 / 功能 | 文档入口 |
 |---|---|---|---|
 | **Stage 1** | ✅ 已完成 | A股智能分析系统（仪表盘 / K线技术分析 / 智能选股 / 策略回测 / 每日数据 / 模拟交易）+ 智能选股 Agent（Phase 0–5）+ 运行期 bug 修复 | [docs/stage1/](./stage1/README.md) |
-| **Stage 2** | 🚧 进行中（迭代7） | T+1 次日价格概率预测：架构+数据/特征+统计基准+ARIMA/GARCH/HMM+LightGBM/XGBoost分位+静态融合+扩展回测指标+actuals+样本外对比数据裁定+前端ECharts图表化(预测区间/回测对比)+真实数据对比报告(8票×15日)（详见 stage2.md 与 comparison-report.md）；Stacking/动态权重/校准/更长窗口待后续 | [docs/stage2/](./stage2/README.md) · [进度](./stage2/stage2.md) |
+| **Stage 2** | 🚧 进行中（迭代7） | T+1 次日价格概率预测：架构+数据/特征+统计基准+ARIMA/GARCH/HMM+LightGBM/XGBoost分位+静态融合+扩展回测指标+actuals+样本外对比数据裁定+前端ECharts图表化(预测区间/回测对比)+真实数据对比报告(8票×15日)（详见 stage2.md 与 comparison-report.md）；Stacking/动态权重/校准/更长窗口待后续 | [docs/stage2/](./stage2/README.md) · [进度](./stage2/stage2.md) · [历史OOS回测指南](./historical_oos/README.md) |
 
 ## 三、Stage 1 里程碑（时间线）
 
@@ -53,6 +53,7 @@ docs/
 - **代码主干**：`main` 分支，最新提交含 K线卡加载 + Agent 缺模块两处运行期修复。
 - **功能**：主系统 6 页面 + 智能选股 Agent 全部可用；TA-Lib 已装（形态识别完整）；自选池 K 线已预热。
 - **已知外部限制**（非 bug，环境/数据源侧）：东财实时快照 `push2 clist` 在本环境不可达 → 仪表盘涨跌家数/涨幅榜、个股实时 PE/PB 可能显示"缓存未就绪"；K线走 `push2his` 正常，快照恢复后自动可用。
+- **历史 OOS 研究回放**：支持因果 MAE 分位、T+1 成交、成本与共用现金组合；结果隔离于生产 Forward OOS。使用方法见 [历史 OOS 回测与历史数据预测指南](./historical_oos/README.md)。
 - **Agent 开关**：`.env` 中 `AGENT_ENABLED=1` 才挂载 `/agent` 与 `/api/agent/*`。
 
 ## 五、免责声明

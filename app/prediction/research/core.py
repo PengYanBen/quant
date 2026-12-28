@@ -214,18 +214,32 @@ def evaluate_accuracy(samples: list[dict]) -> dict:
             entry[tgt] = _point_metrics(pairs)
         correct = sum(1 for r in rows if r.get("pred_direction") == r["actual_direction"])
         entry["direction_accuracy"] = round(correct / n, 4)
-        cov80 = []; cov50 = []; widths = []; pin = []
-        for r in rows:
-            a = r["actual"]["close"]; qd = r["pred_targets"]["close"]
-            cov80.append(1.0 if qd["p10"] <= a <= qd["p90"] else 0.0)
-            cov50.append(1.0 if qd["p25"] <= a <= qd["p75"] else 0.0)
-            widths.append(qd["p90"] - qd["p10"])
-            for p, k in zip(_QL, _QK):
-                pin.append(_pinball(a, qd[k], p))
-        entry["coverage80"] = round(float(np.mean(cov80)), 4)
-        entry["coverage50"] = round(float(np.mean(cov50)), 4)
-        entry["avg_width80"] = round(float(np.mean(widths)), 4)
-        entry["pinball_mean"] = round(float(np.mean(pin)), 5)
+        entry["target_intervals"] = {}
+        for tgt in ("close", "high", "low"):
+            cov80 = []; cov50 = []; widths = []; pin = []
+            pin_by_q = {k: [] for k in _QK}
+            for r in rows:
+                a = r["actual"][tgt]; qd = r["pred_targets"][tgt]
+                cov80.append(1.0 if qd["p10"] <= a <= qd["p90"] else 0.0)
+                cov50.append(1.0 if qd["p25"] <= a <= qd["p75"] else 0.0)
+                widths.append(qd["p90"] - qd["p10"])
+                for p, k in zip(_QL, _QK):
+                    loss = _pinball(a, qd[k], p)
+                    pin.append(loss)
+                    pin_by_q[k].append(loss)
+            interval = {
+                "coverage80": round(float(np.mean(cov80)), 4),
+                "coverage50": round(float(np.mean(cov50)), 4),
+                "avg_width80": round(float(np.mean(widths)), 4),
+                "pinball_mean": round(float(np.mean(pin)), 5),
+                "pinball_by_quantile": {k: round(float(np.mean(v)), 5) for k, v in pin_by_q.items()},
+            }
+            entry["target_intervals"][tgt] = interval
+            if tgt == "close":
+                entry["coverage80"] = interval["coverage80"]
+                entry["coverage50"] = interval["coverage50"]
+                entry["avg_width80"] = interval["avg_width80"]
+                entry["pinball_mean"] = interval["pinball_mean"]
         pmfe = []; pmae = []; amfe = []; amae = []; dmfe = []; dmae = []
         for r in rows:
             cur = r["current_close"]; pp = r.get("pred_path") or {}

@@ -470,20 +470,28 @@ def _portfolio_metrics(equity_curve, closed, open_positions, initial_cash, unfil
     init = float(initial_cash)
     final = float(eq[-1])
     cum_ret = final / init - 1.0
-    peak = eq[0]; peak_i = 0; mdd = 0.0; mdd_peak_i = 0; mdd_trough_i = 0
+    # The equity curve starts on the first entry date.  Include the initial
+    # cash baseline so a loss taken immediately after entry is not reported as
+    # a zero drawdown merely because no later point exceeds the first mark.
+    peak = init; peak_i = -1; peak_value = init
+    mdd = 0.0; mdd_peak_i = -1; mdd_peak_value = init; mdd_trough_i = 0
     for i, v in enumerate(eq):
         if v > peak:
-            peak = v; peak_i = i
+            peak = v; peak_i = i; peak_value = v
         dd = peak - v
         if dd > mdd:
-            mdd = dd; mdd_peak_i = peak_i; mdd_trough_i = i
-    recover_i = mdd_trough_i
-    for i in range(mdd_trough_i, len(eq)):
-        if eq[i] >= eq[mdd_peak_i]:
-            recover_i = i; break
+            mdd = dd; mdd_peak_i = peak_i
+            mdd_peak_value = peak_value; mdd_trough_i = i
+    if mdd > 0:
+        recover_i = mdd_trough_i
+        for i in range(mdd_trough_i, len(eq)):
+            if eq[i] >= mdd_peak_value:
+                recover_i = i; break
+        else:
+            recover_i = len(eq) - 1
+        mdd_dur = recover_i - mdd_peak_i
     else:
-        recover_i = len(eq) - 1
-    mdd_dur = recover_i - mdd_peak_i
+        mdd_dur = 0
     n = len(eq)
     annualized = None
     if n >= 20 and final > 0:

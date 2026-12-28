@@ -34,3 +34,9 @@
 2. **输入截断**：base 行之后的行情不参与特征/统计。
 
 并有专项回归测试：在基准日之后**追加行情**不改变模式 B 在该基准日的输出（见 `tests/test_multi_horizon.py::test_no_future_leakage_appending_rows`）；模式 A 则会随未来数据变化（符合其非严格定义）。
+
+## 相关操作入口（2026-12-28）
+
+- 命令行历史 OOS、MAE 分位、交易成本与共用现金组合回放：见 [历史 OOS 回测与历史数据预测指南](./historical_oos/README.md)。
+- 直接读取回放导出的 `qfq.csv` 做离线预测：`scripts/predict_from_history.py --csv <qfq.csv> --code <代码> --as-of <YYYY-MM-DD> --horizon <N>`。
+- 本文所述的 `strict_point_in_time` 是网页/API 的多周期历史预测模式；命令行回放使用独立证据轨道 `HISTORICAL_REPLAY_OOS`，两者都不会把研究结果自动变成生产 OOS 资格。
